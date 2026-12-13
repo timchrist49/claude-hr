@@ -1,0 +1,72 @@
+[
+  {
+    "task": "Fix a typo in a known label.",
+    "inputs": ["tiny"],
+    "expected": ["continue", "current"]
+  },
+  {
+    "task": "Find references to a renamed setting.",
+    "inputs": ["lookup"],
+    "expected": ["delegate", "haiku"]
+  },
+  {
+    "task": "Map a request with three deliverables to requirement IDs before planning.",
+    "inputs": ["requirements"],
+    "expected": ["delegate", "sonnet"]
+  },
+  {
+    "task": "Plan a staged migration with a rollback.",
+    "inputs": ["plan"],
+    "expected": ["plan", "opus"]
+  },
+  {
+    "task": "Review a consequential plan before anyone implements it.",
+    "inputs": ["plan-review"],
+    "expected": ["review", "opus"]
+  },
+  {
+    "task": "Implement an approved pagination rule.",
+    "inputs": ["build"],
+    "expected": ["implement", "sonnet"]
+  },
+  {
+    "task": "Add boundary tests for page size.",
+    "inputs": ["test"],
+    "expected": ["verify", "sonnet"]
+  },
+  {
+    "task": "Review another author's concurrency diff.",
+    "inputs": ["review"],
+    "expected": ["review", "opus"]
+  },
+  {
+    "task": "Diagnose a reproducible timezone formatting bug.",
+    "inputs": ["debug"],
+    "expected": ["delegate", "sonnet"]
+  },
+  {
+    "task": "First hypothesis failed in one component.",
+    "inputs": ["debug", "--failed-hypotheses", "1"],
+    "expected": ["delegate", "sonnet"]
+  },
+  {
+    "task": "Two different explanations failed on a persistent data mismatch.",
+    "inputs": ["debug", "--failed-hypotheses", "2"],
+    "expected": ["consult", "fable"]
+  },
+  {
+    "task": "Trace stale results across a cache, queue and worker.",
+    "inputs": ["debug", "--cross-component"],
+    "expected": ["consult", "fable"]
+  },
+  {
+    "task": "Choose ownership of a schema across services.",
+    "inputs": ["architecture"],
+    "expected": ["consult", "fable"]
+  },
+  {
+    "task": "The approved data migration plan and implementation now disagree on ownership.",
+    "inputs": ["drift"],
+    "expected": ["consult", "fable"]
+  }
+]

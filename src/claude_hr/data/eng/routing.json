@@ -1,0 +1,55 @@
+{
+  "_comment": "Read by claude_hr.eng.routing. roles: each role of the hr-engineering plugin and the model family its agent file selects (docs/ENGINEERING.md section 6). tools: what each agent file grants, so a project's [tools] deny can be checked without reading the plugin. sessions: the v8 session presets, kept for documentation only; nothing reads them (claude-hr starts sessions, and opusplan stays a useful default).",
+  "plugin": "hr-engineering",
+  "roles": {
+    "scout": "haiku",
+    "requirements-analyst": "sonnet",
+    "planner": "opus",
+    "plan-reviewer": "opus",
+    "builder": "sonnet",
+    "tester": "sonnet",
+    "reviewer": "opus",
+    "architect": "fable"
+  },
+  "tools": {
+    "scout": ["Read", "Grep", "Glob", "LSP"],
+    "requirements-analyst": ["Read", "Grep", "Glob", "LSP"],
+    "planner": ["Read", "Grep", "Glob", "LSP"],
+    "plan-reviewer": ["Read", "Grep", "Glob", "LSP"],
+    "builder": ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "LSP"],
+    "tester": ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "LSP"],
+    "reviewer": ["Read", "Grep", "Glob", "LSP"],
+    "architect": ["Read", "Grep", "Glob", "LSP"]
+  },
+  "sessions": {
+    "work": {
+      "model": "opusplan",
+      "description": "Everyday session. Sonnet executes. Enter native Plan Mode for Opus."
+    },
+    "plan": {
+      "model": "opusplan",
+      "plan": true,
+      "description": "Start in native Plan Mode with Opus. Switch to Sonnet on leaving Plan Mode."
+    },
+    "explore": {
+      "role": "scout",
+      "description": "Locate symbols and tests or answer a bounded repository question."
+    },
+    "build": {
+      "role": "builder",
+      "description": "Implement an agreed change or investigate a reproducible, local bug."
+    },
+    "test": {
+      "role": "tester",
+      "description": "Develop and run focused regression tests."
+    },
+    "review": {
+      "role": "reviewer",
+      "description": "Review another author's diff for significant defects and missing checks."
+    },
+    "architecture": {
+      "role": "architect",
+      "description": "Work through an ambiguous cross-component design or evidence-backed root-cause investigation."
+    }
+  }
+}
