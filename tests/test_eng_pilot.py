@@ -975,3 +975,35 @@ def test_the_profile_is_read_without_tomllib(tmp_path, monkeypatch, text, want):
     monkeypatch.undo()
     if want or "profile" not in text or text.startswith("# "):
         assert pilot._config_profile(SimpleNamespace(config=config)) == want
+
+
+def test_a_folder_swap_survives_a_rename_that_windows_refuses_for_a_moment(tmp_path, monkeypatch):
+    """The Windows sandbox run: renaming a freshly copied folder failed with 'Access is denied' once (a scanner holding a
+    handle). The swap tries again; a refusal that never ends is raised."""
+    src = tmp_path / "src"
+    (src / "sub").mkdir(parents=True)
+    (src / "sub" / "f.txt").write_text("new", encoding="utf-8")
+    target = tmp_path / "repo"
+    target.mkdir()
+    (target / "old.txt").write_text("old", encoding="utf-8")
+    real = os.replace
+    refused = {"left": 3}
+
+    def flaky(a, b):
+        if str(b).endswith("repo") and refused["left"] > 0:
+            refused["left"] -= 1
+            raise PermissionError(5, "Access is denied")
+        return real(a, b)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    monkeypatch.setattr(pilot.time, "sleep", lambda _s: None)
+    pilot._swap_in(src, target)
+    assert (target / "sub" / "f.txt").read_text(encoding="utf-8") == "new" and not (
+        target / "old.txt"
+    ).exists()
+    assert refused["left"] == 0
+
+    refused["left"] = 10**6
+    (src / "again.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        pilot._swap_in(src, target)

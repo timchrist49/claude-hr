@@ -1376,8 +1376,24 @@ def _take_snapshot(P: _Paths, digest: str) -> int:
         "launcher_hashes": _omni(P),
     }
     (part / "meta.json").write_text(_dumps(meta), encoding="utf-8")
-    os.replace(part, P.snapshots / str(n))
+    _replace(part, P.snapshots / str(n))
     return n
+
+
+def _replace(src: Path | str, dst: Path | str, tries: int = 14) -> None:
+    """os.replace, tried again for a few seconds when Windows refuses it ('Access is denied'): a virus scanner or the
+    search indexer that has just seen a freshly copied folder holds a handle on it, and renaming a folder with an open
+    file inside fails until it lets go. Any other error, and the last refusal, are raised."""
+    delay = 0.1
+    for attempt in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.6, 1.5)
 
 
 def _swap_in(src: Path, target: Path) -> None:
@@ -1388,8 +1404,8 @@ def _swap_in(src: Path, target: Path) -> None:
     _copytree(src, new)
     _rmtree(old)
     if os.path.lexists(target):
-        os.replace(target, old)
-    os.replace(new, target)
+        _replace(target, old)
+    _replace(new, target)
     _rmtree(old)
 
 

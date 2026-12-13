@@ -13,9 +13,10 @@
 #   HRP_KEEP=1                keep the sandbox folder afterwards
 #
 # Every user location is redirected into the sandbox (CLAUDE_HR_HOME, CLAUDE_HR_USER_HOME, CLAUDE_CONFIG_DIR, UV_TOOL_DIR,
-# UV_TOOL_BIN_DIR, XDG_*, LOCALAPPDATA, APPDATA), with no scheduled job and no launcher shim. The sha256 of the REAL uv tool
-# folder and bin folder (names, sizes and content hashes) and of the real claude-hr config and Claude settings is recorded
-# before and after; any change fails the run. The exact commands are printed at the end.
+# UV_TOOL_BIN_DIR, UV_CACHE_DIR, UV_PYTHON_INSTALL_DIR, XDG_*, LOCALAPPDATA, APPDATA), with no scheduled job and no launcher
+# shim. The sha256 of the REAL uv tool folder and bin folder (names, sizes and content hashes; bytecode caches, which any program
+# of yours writes, are left out) and of the real claude-hr config and Claude settings is recorded before and after; any change
+# fails the run. The exact commands are printed at the end.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -65,7 +66,7 @@ for root in sys.argv[1:]:
         add(".", root)
         continue
     for base, dirs, files in os.walk(root):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")  # caches: any program of yours writes them
         for name in sorted(files):
             path = os.path.join(base, name)
             add(os.path.relpath(path, root).replace(os.sep, "/"), path)
@@ -90,12 +91,14 @@ BEFORE="$(fingerprint "${REAL[@]}")"
 SB="$(mktemp -d "${TMPDIR:-/tmp}/hrp.XXXXXX")"
 export CLAUDE_HR_USER_HOME="$SB/h" CLAUDE_HR_HOME="$SB/h/.claude-hr" CLAUDE_CONFIG_DIR="$SB/h/.claude"
 export UV_TOOL_DIR="$SB/td" UV_TOOL_BIN_DIR="$SB/tb" UV_PYTHON_BIN_DIR="$SB/pb"
+# uv's own cache and its downloaded Pythons: set explicitly, so a UV_CACHE_DIR or UV_PYTHON_INSTALL_DIR of yours is not used
+export UV_CACHE_DIR="$SB/uc" UV_PYTHON_INSTALL_DIR="$SB/up"
 export XDG_CONFIG_HOME="$SB/xc" XDG_CACHE_HOME="$SB/xk" XDG_DATA_HOME="$SB/xd" XDG_STATE_HOME="$SB/xs" XDG_BIN_HOME="$SB/tb"
 export LOCALAPPDATA="$SB/la" APPDATA="$SB/ad"
 export CLAUDE_HR_PILOT_SANDBOX=1 CLAUDE_HR_NO_MODIFY_PATH=1 CLAUDE_HR_HEADROOM__PORT=18799 CLAUDE_HR_HEADROOM__FOOTPRINT=lite
 unset CLAUDE_HR_REPO CLAUDE_HR_SESSION CLAUDE_HR_PILOT_CRASH_AT
 mkdir -p "$CLAUDE_CONFIG_DIR" "$CLAUDE_HR_HOME" "$UV_TOOL_DIR" "$UV_TOOL_BIN_DIR" "$UV_PYTHON_BIN_DIR" \
-  "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$LOCALAPPDATA" "$APPDATA"
+  "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$LOCALAPPDATA" "$APPDATA" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
 export PATH="$UV_TOOL_BIN_DIR:$PATH"
 say "sandbox: $SB"
 
@@ -103,9 +106,9 @@ say "sandbox: $SB"
 git -C "$REPO" rev-parse -q --verify "$BASE_REF^{commit}" >/dev/null || BASE_REF="$(git -C "$REPO" rev-parse HEAD)"
 expect 0 "" env CLAUDE_HR_REPO_URL="$REPO" CLAUDE_HR_REF="$BASE_REF" bash "$REPO/install.sh" \
   --skip-schedule --no-headroom-install --no-modify-path
-expect 0 "" claude-hr-ctl --version
 # stop before anything else runs if the base install failed: claude-hr-ctl would then be a REAL tool of yours
 [ "$FAIL" = 0 ] && [ "$(command -v claude-hr-ctl)" = "$UV_TOOL_BIN_DIR/claude-hr-ctl" ] || { bad "the base install did not put claude-hr-ctl into the sandbox: stopping"; exit 1; }
+expect 0 "" claude-hr-ctl --version
 BASE_VERSION="$(printf '%s' "$LAST_OUT" | tail -1)"
 CONFIG_BEFORE="$(fingerprint "$CLAUDE_HR_HOME/config.toml")"
 

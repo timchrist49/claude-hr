@@ -287,7 +287,7 @@ python3 -I pilot.py rollback                                                    
 On Windows use `py -3 -I pilot.py ...`. Exit codes: 0 done, 1 failed (an apply that restored the snapshot, an unhealthy install),
 2 refused (`pilot: <code>: <reason>`). Apply refuses a wrong digest, takes a lock and a journal, snapshots `~/.claude-hr/repo`
 (with its `.git`), `config.toml`, the tool list and the plugin profile, runs the normal installer from the package
-(`install.sh --local` / `install.ps1 -Local`) and then `health`; a failed install or health check restores the snapshot by itself,
+(`install.sh --local` / `install.ps1 -Local`) and then `health` (on Windows a folder rename that the system refuses for a moment, as a virus scanner does while it looks at a freshly copied folder, is tried again for about 15 seconds); a failed install or health check restores the snapshot by itself,
 a second apply of the same digest does nothing, an interrupted apply or rollback is finished or undone by the next run. It never
 edits `config.toml` by hand, Claude Code's settings or memory, and never touches the `claudehr-omni` launcher (it only hashes it:
 `health` fails if the hash changed). After the install the worker no longer follows release tags until the next pilot or a normal

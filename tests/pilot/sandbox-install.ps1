@@ -7,9 +7,10 @@
   Python packages into the sandbox and takes several minutes. Run it from a CLEAN commit (build refuses a dirty tree):
     powershell -NoProfile -ExecutionPolicy Bypass -File tests\pilot\sandbox-install.ps1
   Every user location is redirected into a short folder under %TEMP% (CLAUDE_HR_HOME, CLAUDE_HR_USER_HOME, CLAUDE_CONFIG_DIR,
-  UV_TOOL_DIR, UV_TOOL_BIN_DIR, XDG_*, LOCALAPPDATA, APPDATA), with no scheduled task and no launcher shim. The sha256 of the
-  REAL uv tool folder and bin folder (names, sizes and content hashes) and of the real claude-hr config and Claude settings is
-  recorded before and after; any change fails the run. The exact commands are printed at the end.
+  UV_TOOL_DIR, UV_TOOL_BIN_DIR, UV_CACHE_DIR, UV_PYTHON_INSTALL_DIR, XDG_*, LOCALAPPDATA, APPDATA), with no scheduled task and no
+  launcher shim. The sha256 of the REAL uv tool folder and bin folder (names, sizes and content hashes; bytecode caches, which any
+  program of yours writes, are left out) and of the real claude-hr config and Claude settings is recorded before and after; any
+  change fails the run. The process environment is put back when the script ends. The exact commands are printed at the end.
 .PARAMETER BaseRef
   What the sandbox has installed before the pilot (a tag or commit of this repository; HEAD when it does not exist).
 .PARAMETER CrashSteps
@@ -78,7 +79,7 @@ for root in sys.argv[1:]:
         add(".", root)
         continue
     for base, dirs, files in os.walk(root):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")  # caches: any program of yours writes them
         for name in sorted(files):
             path = os.path.join(base, name)
             add(os.path.relpath(path, root).replace(os.sep, "/"), path)
@@ -97,9 +98,16 @@ $sb = Join-Path ([IO.Path]::GetTempPath()) ('hrp' + (Get-Random -Maximum 99999))
 $dirs = @{
   CLAUDE_HR_USER_HOME = "$sb\h"; CLAUDE_HR_HOME = "$sb\h\.claude-hr"; CLAUDE_CONFIG_DIR = "$sb\h\.claude"
   UV_TOOL_DIR = "$sb\td"; UV_TOOL_BIN_DIR = "$sb\tb"; UV_PYTHON_BIN_DIR = "$sb\pb"
+  UV_CACHE_DIR = "$sb\uc"; UV_PYTHON_INSTALL_DIR = "$sb\up"   # uv's cache and its downloaded Pythons
   XDG_CONFIG_HOME = "$sb\xc"; XDG_CACHE_HOME = "$sb\xk"; XDG_DATA_HOME = "$sb\xd"; XDG_STATE_HOME = "$sb\xs"; XDG_BIN_HOME = "$sb\tb"
   LOCALAPPDATA = "$sb\la"; APPDATA = "$sb\ad"
 }
+# what this script changes in the environment of its process; the `finally` below puts every one of them back, so that a run
+# that was dot-sourced or typed into your own window leaves that window as it was
+$envNames = @($dirs.Keys) + @('CLAUDE_HR_PILOT_SANDBOX', 'CLAUDE_HR_HEADROOM__PORT', 'CLAUDE_HR_HEADROOM__FOOTPRINT',
+  'CLAUDE_HR_REPO', 'CLAUDE_HR_SESSION', 'CLAUDE_HR_PILOT_CRASH_AT', 'CLAUDE_HR_FORCE_INSTALL', 'PATH')
+$envSaved = @{}
+foreach ($n in $envNames) { $envSaved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
 foreach ($k in $dirs.Keys) { New-Item -ItemType Directory -Force -Path $dirs[$k] | Out-Null; Set-Item -Path "Env:$k" -Value $dirs[$k] }
 $env:CLAUDE_HR_PILOT_SANDBOX = '1'
 $env:CLAUDE_HR_HEADROOM__PORT = '18799'
@@ -118,12 +126,12 @@ try {
   if ($LASTEXITCODE -ne 0) { $BaseRef = (& git -C $repo rev-parse HEAD) }
   $ErrorActionPreference = $prev
   Expect 0 '' $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$repo\install.ps1", '-Repo', $repo, '-Ref', $BaseRef, '-SkipSchedule', '-NoHeadroomInstall')
-  Expect 0 '' 'claude-hr-ctl' @('--version')
   # Stop before anything else runs if the base install failed: claude-hr-ctl would then resolve to a REAL tool of yours.
   $ctlPath = (Get-Command claude-hr-ctl -ErrorAction SilentlyContinue).Source
   if ($script:failures -or -not $ctlPath -or -not $ctlPath.StartsWith($dirs.UV_TOOL_BIN_DIR, [StringComparison]::OrdinalIgnoreCase)) {
     throw "the base install did not put claude-hr-ctl into the sandbox ($ctlPath): stopping before a real tool can be touched"
   }
+  Expect 0 '' 'claude-hr-ctl' @('--version')
   $baseVersion = "$($script:lastOut | Select-Object -Last 1)".Trim()
   $configBefore = Get-Fingerprint @("$($dirs.CLAUDE_HR_HOME)\config.toml")
 
@@ -174,6 +182,7 @@ try {
   $script:commands | ForEach-Object { Write-Host "  $_" }
   if ($Keep) { Say "sandbox kept: $sb" } else { Remove-Item -LiteralPath $sb -Recurse -Force -ErrorAction SilentlyContinue }
   Remove-Item -LiteralPath $fpScript -Force -ErrorAction SilentlyContinue
+  foreach ($n in $envNames) { [Environment]::SetEnvironmentVariable($n, $envSaved[$n], 'Process') }
 }
 if ($script:failures) { Say "FAILED ($($script:failures))"; exit 1 }
 Say 'PASS'
