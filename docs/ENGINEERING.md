@@ -97,7 +97,8 @@ Committing and pushing `docs/handoff/` is the developer's act: a fresh clone see
   `could_not_run` with the reason `skipped: TEXT`) and still blocks (`RECIPE_CHECK_SKIPPED`). A recipe edited since the work
   item first ran it is `CHECK_DEFINITION_CHANGED` until a review of that recipe version with the verdict `approved` is
   recorded (`eng review record --subject check-definition` stores the recipe's sha256, so a later edit needs another review; any other
-  verdict clears nothing, and the newest review of a subject decides). A recipe that was deleted after the item ran it is the same blocker; it clears when the
+  verdict clears nothing, and the newest review of a subject decides; a review event that carries no recipe sha, or is dated
+  more than five minutes ahead, approves nothing). A recipe that was deleted after the item ran it is the same blocker; it clears when the
   recipe is restored, or when an approving `eng review record ID --subject check-definition` is recorded while the recipe is
   absent and after the item last ran it (an approval from before the deletion does not cover it).
   `--only NAME` runs the named check even when its `paths` match nothing the item changed, but does not add its `needs`: name

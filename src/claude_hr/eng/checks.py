@@ -878,8 +878,11 @@ def record_review(
 def _reviews(ledger, work_id: str) -> list[dict]:
     """The approving reviews of a work item whose subject has no NEWER review that does not approve."""
     every = []
+    horizon = (
+        int(time.time()) + 300
+    )  # a review dated later than this has not happened yet: a forged or imported event
     for ev in ledger.events(work_id, _EVENT_SCAN):
-        if ev["kind"] != "review":
+        if ev["kind"] != "review" or int(ev.get("at") or 0) > horizon:
             continue
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
         every.append((ev, data, str(data.get("subject") or "")))
@@ -903,17 +906,13 @@ def _definition_blocker(ledger, work_id: str, rs: RecipeState, rows: list[dict])
     first = min(executed, key=lambda r: r["seq"])
     if (first.get("recipe_sha256") or "") == rs.sha256:
         return None
-    old_used = max(
-        (r["finished"] for r in executed if (r.get("recipe_sha256") or "") != rs.sha256),
-        default=0,
-    )
     for review in _reviews(ledger, work_id):
         if review["subject"] != "check-definition":
             continue
-        sha = review["data"].get("recipe_sha256")
-        # a review that carries no sha at all is an older one that covered the version in use; an EMPTY sha is the approval of
-        # a recipe's removal (_removed_recipe_blocker) and covers no recipe
-        if sha == rs.sha256 or (sha is None and int(review["at"]) >= int(old_used)):
+        # record_review always stores the sha of the recipe it covers: a review without one (an event written by hand or
+        # imported from a handoff) covers no version, and an EMPTY sha is the approval of a recipe's removal
+        # (_removed_recipe_blocker), which covers no recipe
+        if review["data"].get("recipe_sha256") == rs.sha256:
             return None
     return Blocker(
         "CHECK_DEFINITION_CHANGED",

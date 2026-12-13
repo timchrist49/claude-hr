@@ -1245,3 +1245,22 @@ def test_short_drops_the_rest_of_the_invisible_characters():
     assert short(f"a{hidden}b", 50) == "ab"
     assert short("a\ufe0f\ufe0f\ufe0fb", 50) == "ab"
     assert short("\u2764\ufe0f ok", 50) == "\u2764\ufe0f ok"
+
+
+def test_short_drops_runs_of_selectors_that_other_removals_bring_together():
+    """Review round 6: removing a zero-width character or a lone joiner can leave two emoji selectors side by side; such a
+    run is removed in a last pass. The more rarely used invisible characters go too."""
+    from claude_hr.eng.model import short
+
+    assert short("a\ufe0f\u200b\ufe0f\u200b\ufe0fb", 50) == "ab"
+    assert short("a\ufe0f\u200d\ufe0fb", 50) == "ab"
+    assert short("\u2764\ufe0f ok", 50) == "\u2764\ufe0f ok"
+    hidden = "\u034f\u17b4\u17b5\u180b\u180c\u180d\u180f\u2065" + chr(0x1D173) + chr(0x1D17A)
+    assert short(f"a{hidden}b", 50) == "ab"
+
+
+def test_a_completion_claim_at_the_start_of_a_long_message_still_counts():
+    """Review round 6: the detector reads the head and the tail of a message longer than its cap."""
+    assert H.claims_completion("All done.\n" + "x " * 6000)
+    assert H.claims_completion("x " * 6000 + "\nAll done.")
+    assert not H.claims_completion("x " * 6000)

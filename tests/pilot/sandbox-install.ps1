@@ -94,7 +94,8 @@ Say ("fingerprinting the real tool folders: " + ($real -join ', '))
 $before = Get-Fingerprint $real
 
 # ---- the sandbox (short paths: git clones fail past 260 characters) --------------------------------------------------------
-$sb = Join-Path ([IO.Path]::GetTempPath()) ('hrp' + (Get-Random -Maximum 99999))
+$sb = Join-Path ([IO.Path]::GetTempPath()) ('hrp' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+if (Test-Path -LiteralPath $sb) { throw "the sandbox folder $sb exists already" }  # never reuse (and later delete) a folder
 $dirs = @{
   CLAUDE_HR_USER_HOME = "$sb\h"; CLAUDE_HR_HOME = "$sb\h\.claude-hr"; CLAUDE_CONFIG_DIR = "$sb\h\.claude"
   UV_TOOL_DIR = "$sb\td"; UV_TOOL_BIN_DIR = "$sb\tb"; UV_PYTHON_BIN_DIR = "$sb\pb"
@@ -108,18 +109,19 @@ $envNames = @($dirs.Keys) + @('CLAUDE_HR_PILOT_SANDBOX', 'CLAUDE_HR_HEADROOM__PO
   'CLAUDE_HR_REPO', 'CLAUDE_HR_SESSION', 'CLAUDE_HR_PILOT_CRASH_AT', 'CLAUDE_HR_FORCE_INSTALL', 'PATH')
 $envSaved = @{}
 foreach ($n in $envNames) { $envSaved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
-foreach ($k in $dirs.Keys) { New-Item -ItemType Directory -Force -Path $dirs[$k] | Out-Null; Set-Item -Path "Env:$k" -Value $dirs[$k] }
-$env:CLAUDE_HR_PILOT_SANDBOX = '1'
-$env:CLAUDE_HR_HEADROOM__PORT = '18799'
-$env:CLAUDE_HR_HEADROOM__FOOTPRINT = 'lite'
-Remove-Item Env:CLAUDE_HR_REPO, Env:CLAUDE_HR_SESSION, Env:CLAUDE_HR_PILOT_CRASH_AT -ErrorAction SilentlyContinue
-$env:PATH = "$($dirs.UV_TOOL_BIN_DIR);$env:PATH"
-# The installer refuses while any claude-hr session runs (yours, for one). Here it can only ever replace the tool environment of
-# the sandbox (UV_TOOL_DIR above), so the guard is switched off for this script alone.
-$env:CLAUDE_HR_FORCE_INSTALL = '1'
-Say "sandbox: $sb"
 
 try {
+  foreach ($k in $dirs.Keys) { New-Item -ItemType Directory -Force -Path $dirs[$k] | Out-Null; Set-Item -Path "Env:$k" -Value $dirs[$k] }
+  $env:CLAUDE_HR_PILOT_SANDBOX = '1'
+  $env:CLAUDE_HR_HEADROOM__PORT = '18799'
+  $env:CLAUDE_HR_HEADROOM__FOOTPRINT = 'lite'
+  Remove-Item Env:CLAUDE_HR_REPO, Env:CLAUDE_HR_SESSION, Env:CLAUDE_HR_PILOT_CRASH_AT -ErrorAction SilentlyContinue
+  $env:PATH = "$($dirs.UV_TOOL_BIN_DIR);$env:PATH"
+  # The installer refuses while any claude-hr session runs (yours, for one). Here it can only ever replace the tool environment of
+  # the sandbox (UV_TOOL_DIR above), so the guard is switched off for this script alone.
+  $env:CLAUDE_HR_FORCE_INSTALL = '1'
+  Say "sandbox: $sb"
+
   # ---- a base install from a git clone, so the snapshot holds a .git -------------------------------------------------------
   $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   & git -C $repo rev-parse -q --verify "$BaseRef^{commit}" 2>&1 | Out-Null

@@ -1098,3 +1098,27 @@ def test_a_review_of_a_removed_recipe_does_not_approve_a_different_recipe(tmp_pa
     )
     trust(root)
     assert "CHECK_DEFINITION_CHANGED" in only_codes(C.compute_blockers(led, "REL"))
+
+
+def test_a_review_without_a_recipe_sha_or_dated_in_the_future_approves_no_recipe_change(
+    tmp_path, opened
+):
+    """Review round 6: record_review always stores the sha of the recipe it covers. An event written by hand or imported
+    from a handoff without one, or dated far ahead, must not approve a change of the recipe."""
+    root = project(tmp_path)
+    led = opened(root)
+    led.new_work("REL", "Release the greeting archive", CRITERIA)
+    C.run_checks(led, "REL")
+    write(root, ".claude/hr-verify.toml", RELEASE_RECIPE + "\n# changed after the item ran it\n")
+    trust(root)
+    assert "CHECK_DEFINITION_CHANGED" in only_codes(C.compute_blockers(led, "REL"))
+    forged = {"subject": "check-definition", "reviewer": "someone", "verdict": "approved"}
+    led.event("REL", "review", "forged, no sha", forged)
+    led.event("REL", "review", "forged, far ahead", {**forged, "recipe_sha256": "0" * 64})
+    assert "CHECK_DEFINITION_CHANGED" in only_codes(C.compute_blockers(led, "REL"))
+    # a genuine review of this version is taken; one dated far ahead is not
+    C.record_review(led, "REL", subject="check-definition", reviewer="someone", verdict="approved")
+    assert "CHECK_DEFINITION_CHANGED" not in only_codes(C.compute_blockers(led, "REL"))
+    with led.tx():
+        led._x("UPDATE events SET at = ? WHERE kind = 'review'", (9_999_999_999,))
+    assert "CHECK_DEFINITION_CHANGED" in only_codes(C.compute_blockers(led, "REL"))

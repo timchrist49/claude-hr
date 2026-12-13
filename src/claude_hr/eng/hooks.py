@@ -181,6 +181,15 @@ def substantial_without_work(prompt: Any) -> bool:
     return bool(_WORK_VERB.search(text)) and not _SMALL_WORK.search(prompt.lower())
 
 
+def _bounded(text: str) -> str:
+    """At most _TEXT_CAP characters of a long message: its head and its tail (a claim sits at either end), so neither a
+    megabyte on one line nor a claim followed by filler escapes the detector."""
+    if len(text) <= _TEXT_CAP:
+        return text
+    half = _TEXT_CAP // 2
+    return text[:half] + "\n" + text[-half:]
+
+
 def claims_completion(text: Any) -> bool:
     """Does the last assistant message claim the work is finished? A phrase of a small fixed list (whole words) counts
     only when it is stated: not inside quotes or code, not in a sentence that ends with "?", and not after a negation or
@@ -189,7 +198,7 @@ def claims_completion(text: Any) -> bool:
     A clause ends at . ! ? ; : , a line break, or but / although / though / however / whereas."""
     if not isinstance(text, str):
         return False
-    text = text[-_TEXT_CAP:]  # the claim is at the end; bounded work whatever the message holds
+    text = _bounded(text)  # bounded work whatever the message holds
     for sentence in _SENTENCE.findall(_unquoted(text)):
         if sentence.rstrip().endswith("?"):
             continue

@@ -43,10 +43,12 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # (U+E0000-U+E007F, which also drops the tags of a subdivision flag emoji). A single U+FE0F (emoji presentation) stays;
 # a run of them is dropped.
 _INVISIBLE = re.compile(
-    "[\u00ad\u061c\u115f\u1160\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
-    "\u206a-\u206f\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
-    "|\ufe0f{2,}"
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200c\u200e\u200f\u202a-\u202e"
+    "\u2060-\u2064\u2065\u2066-\u2069\u206a-\u206f\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb"
+    "\U0001d173-\U0001d17a\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
+# runs of U+FE0F are removed last: taking out a zero-width character or a lone joiner can bring two of them together
+_SELECTOR_RUN = re.compile("\ufe0f{2,}")
 # U+200D (zero-width joiner) is kept only where it joins two emoji (a family, a profession with a skin tone); anywhere
 # else it is invisible text and is dropped.
 _EMOJI = "\U0001f000-\U0001faff☀-➿⬀-⯿"
@@ -56,7 +58,7 @@ _LONE_ZWJ = re.compile(f"(?<![{_EMOJI}️])‍|‍(?![{_EMOJI}])")
 def strip_invisible(text: str) -> str:
     """`text` without the invisible format characters of _INVISIBLE, and without a zero-width joiner that does not join
     two emoji. Ordinary text, line breaks and emoji are kept."""
-    return _LONE_ZWJ.sub("", _INVISIBLE.sub("", str(text)))
+    return _SELECTOR_RUN.sub("", _LONE_ZWJ.sub("", _INVISIBLE.sub("", str(text))))
 
 
 # ---- blockers --------------------------------------------------------------------------------------------------------
