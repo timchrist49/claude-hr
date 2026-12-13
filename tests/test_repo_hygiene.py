@@ -117,11 +117,44 @@ def test_skill_and_agent_names_match_their_location():
         assert name == md.stem, f"{md}: name {name!r} != file {md.stem!r}"
 
 
+def agent_tools(md: Path) -> list[str]:
+    """The tool names an agent file lists in `tools:`, as written (a filter such as `Bash(git diff *)` stays in the name)."""
+    line = re.search(r"(?m)^tools:\s*(.+)$", md.read_text(encoding="utf-8").split("---", 2)[1])
+    assert line, f"{md.name}: no tools line (an agent without one inherits every tool)"
+    return [t.strip() for t in line.group(1).split(",") if t.strip()]
+
+
 def test_agents_do_not_list_bash_command_filters_in_tools():
-    """Claude Code ignores `Bash(git diff *)` in a subagent's tools list and grants the whole Bash tool; keep agents read-only."""
+    """Claude Code ignores `Bash(git diff *)` in a subagent's tools list and grants the whole Bash tool, so a filter would
+    only look like a restriction: tools are plain names."""
     for md in (ROOT / "plugins").glob("*/agents/*.md"):
-        tools = re.search(r"(?m)^tools:\s*(.+)$", md.read_text(encoding="utf-8").split("---", 2)[1])
-        assert tools and "Bash" not in tools.group(1), f"{md.name}: grants the Bash tool"
+        filtered = [t for t in agent_tools(md) if "(" in t]
+        assert not filtered, f"{md.name}: {filtered} looks like a restriction and is not one"
+
+
+# Changed on purpose for the hr-engineering plugin (docs/decisions/0001): this used to say that no agent may have Bash. The
+# plugin's two writer roles implement and test, so they need Bash, Edit and Write; one writer owns a file set at a time
+# (`eng work claim`). Every other agent of every plugin stays read-only. Extend this set only through a reviewed decision.
+WRITER_AGENTS = {("hr-engineering", "builder"), ("hr-engineering", "tester")}
+WRITE_TOOLS = {"Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+
+def test_only_the_named_writer_agents_have_write_tools():
+    seen = set()
+    for md in (ROOT / "plugins").glob("*/agents/*.md"):
+        key = (md.parent.parent.name, md.stem)
+        seen.add(key)
+        granted = WRITE_TOOLS & set(agent_tools(md))
+        if key in WRITER_AGENTS:
+            assert {"Bash", "Edit", "Write"} <= granted, (
+                f"{key}: a writer role lost a tool it needs"
+            )
+        else:
+            assert not granted, f"{key}: a read-only agent grants {sorted(granted)}"
+    assert WRITER_AGENTS <= seen, "a named writer agent no longer exists: update WRITER_AGENTS"
+    assert {"scout", "planner", "reviewer", "architect"} <= {name for _, name in seen}, (
+        "the read-only roles were not found"
+    )
 
 
 # The only skill the model may pick by itself: it is cheap, read-only and what keeps CLAUDE.md small.
@@ -158,11 +191,34 @@ READ_ONLY_CTL_VERBS = {
     "verify status",
     "verify run",
     "fmt --check",
+    # The hr-engineering skills (docs/ENGINEERING.md, the end of section 9): exactly the `eng` verbs that only read. Every
+    # other `eng` verb writes (work new, note, finish, check run, plan new, revise, set, handoff write, tidy plan, apply,
+    # sync push, review record ...) and stays behind a permission prompt.
+    "eng status",
+    "eng work show",
+    "eng work list",
+    "eng work reconcile",
+    "eng plan show",
+    "eng plan check",
+    "eng plan authoritative",
+    "eng check status",
+    "eng tidy audit",
+    "eng bind show",
+    "eng bind check",
+    "eng route",
+    "eng review trigger",
+    "eng review packet",
+    "eng lesson list",
+    "eng lesson show",
+    "eng lesson search",
+    "eng handoff check",
+    "eng sync status",
 }
 # Verbs that are read-only only WITHOUT their flags: `Bash(claude-hr-ctl trail *)` would also pre-approve `trail --prune`
 # (deletes audit files) and `footprint --probe` (runs a real `claude -p` and spends tokens). A trailing ` *` cannot exclude
 # a flag, so these may be pre-approved only as the exact, argument-free command `Bash(claude-hr-ctl trail)`.
-READ_ONLY_CTL_BARE = {"trail", "footprint"}
+# `eng doctor` is the same case: the last section-9 verb is read-only, but `eng doctor prune` deletes, and ` *` would cover it.
+READ_ONLY_CTL_BARE = {"trail", "footprint", "eng doctor"}
 READ_ONLY_GH = {"gh issue view", "gh issue list", "gh pr view", "gh pr diff", "gh pr checks"}
 
 
@@ -267,6 +323,69 @@ def test_allowed_tools_check_rejects_broad_grants():
         assert not allowed_tools_problems(good), good
 
 
+ENG_WRITING_VERBS = [
+    "eng work new",
+    "eng work note",
+    "eng work finish",
+    "eng work interrupt",
+    "eng check run",
+    "eng check record",
+    "eng plan new",
+    "eng plan revise",
+    "eng plan set",
+    "eng handoff write",
+    "eng tidy plan",
+    "eng tidy apply",
+    "eng tidy undo",
+    "eng sync push",
+    "eng sync resolve",
+    "eng review record",
+    "eng lesson capture",
+    "eng lesson promote",
+    "eng enroll",
+    "eng recover",
+    "eng resume",
+    "eng ci",
+    "eng pilot apply",
+]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "Bash(claude-hr-ctl eng *)",
+        "Bash(claude-hr-ctl eng work *)",
+        "Bash(claude-hr-ctl eng check *)",
+        "Bash(claude-hr-ctl eng doctor *)",  # would also pre-approve `eng doctor prune`
+        "Bash(claude-hr-ctl eng doctor prune)",
+        "Bash(claude-hr-ctl eng status *) Bash(claude-hr-ctl eng work finish *)",
+        *[f"Bash(claude-hr-ctl {verb} *)" for verb in ENG_WRITING_VERBS],
+    ],
+)
+def test_allowed_tools_check_rejects_the_eng_verbs_that_write(bad):
+    """A skill pre-approves only the `eng` verbs that read: finishing a work item, running the recipe, writing the handoff,
+    pushing to GitHub or applying a move map each stay behind a permission prompt."""
+    assert allowed_tools_problems(bad), bad
+
+
+def test_allowed_tools_check_accepts_every_read_only_eng_verb():
+    eng = sorted(v for v in READ_ONLY_CTL_VERBS if v.startswith("eng "))
+    assert eng, "the eng verbs were not found in the pin"
+    for verb in eng:
+        assert not allowed_tools_problems(f"Bash(claude-hr-ctl {verb} *)"), verb
+    assert not allowed_tools_problems("Bash(claude-hr-ctl eng doctor)")  # exactly the bare form
+
+
+def test_the_eng_read_only_verbs_are_exactly_the_ones_the_design_lists():
+    """docs/ENGINEERING.md names the read-only verbs a skill may pre-approve at the end of section 9. This keeps the pin
+    above equal to that list: a verb added to the pin without the design (or the reverse) is a decision nobody made."""
+    doc = (ROOT / "docs" / "ENGINEERING.md").read_text(encoding="utf-8")
+    paragraph = doc.split("may pre-approve are exactly:", 1)[1].split("\n\n", 1)[0]
+    listed = set(re.findall(r"`(eng [a-z ]+?)`", paragraph))
+    pinned = {v for v in READ_ONLY_CTL_VERBS | READ_ONLY_CTL_BARE if v.startswith("eng ")}
+    assert listed == pinned, (sorted(listed - pinned), sorted(pinned - listed))
+
+
 FRONT = "name: x\ndescription: d\n"
 
 
@@ -345,16 +464,39 @@ def test_hr_status_pre_approves_exactly_status_and_doctor():
     assert allowed_tools_value(fm) == "Bash(claude-hr-ctl status *) Bash(claude-hr-ctl doctor *)"
 
 
+# Widened for the hr-engineering plugin (its nine skills are manual-only too): this used to match only `/hr-core:hr-...`.
+# A slash form of any plugin's skill counts, `/hr-<plugin>:<skill>` or the short `/eng-<skill>`, but not a path that merely
+# contains such a name (`plugins/hr-engineering/skills/eng-plan`, `docs/eng-plan.md`): nothing word-like may precede the slash.
+SKILL_REFERENCE = re.compile(r"(?<![\w/.-])/(?:hr-[a-z]+:[a-z][a-z-]*|eng-[a-z][a-z-]*)")
+
+
+@pytest.mark.parametrize(
+    ("line", "is_reference"),
+    [
+        ("Then run /hr-core:hr-done", True),
+        ("Then run `/hr-engineering:eng-plan` next.", True),
+        ("Start /eng-verify now", True),
+        ("(see /eng-review)", True),
+        ("run /hr-gates:anything", True),
+        ("plugins/hr-engineering/skills/eng-plan/SKILL.md", False),
+        ("docs/eng-plan.md and ./eng-notes", False),
+        ("https://example.invalid/hr-core:hr-done", False),
+        ("the engineering plugin", False),
+    ],
+)
+def test_the_skill_reference_pattern_sees_every_form_and_no_path(line, is_reference):
+    assert bool(SKILL_REFERENCE.search(line)) is is_reference, line
+
+
 def test_manual_only_skills_do_not_tell_the_model_to_start_each_other():
     """The Skill tool refuses a skill with disable-model-invocation, so `Then run /hr-core:hr-done` addressed to the model
     is dead text (it falls back to ad-hoc commands without the skill's allowed-tools or its untrusted-data recipe).
     A reference must address the user (ask / tell / they) or only point at the skill (see)."""
-    reference = re.compile(r"/hr-core:hr-[a-z-]+")
     addressed = re.compile(r"(?i)\b(ask|tell|user|they|see)\b")
     for md in (ROOT / "plugins").rglob("SKILL.md"):
         body = md.read_text(encoding="utf-8").split("---", 2)[2]
         for line in body.splitlines():
-            if reference.search(line):
+            if SKILL_REFERENCE.search(line):
                 assert addressed.search(line), (
                     f"{md.parent.name}: tells the model to start a skill: {line!r}"
                 )
@@ -386,7 +528,16 @@ def test_hr_gates_is_one_silent_stop_hook_and_nothing_else():
     assert 60 <= hook["timeout"] <= 180
 
 
-def test_our_hooks_add_no_context_and_hr_gates_costs_nothing():
+# Changed on purpose for the hr-engineering plugin (docs/decisions/0001): this pin used to say that none of our hooks adds
+# context. hr-engineering's SessionStart (`eng start`) and UserPromptSubmit (`eng prompt`) hooks do, in a project that enrolled
+# itself with .claude/hr-eng.toml and nowhere else, and only a bounded text. That is acceptable because the plugin is opt-in
+# (the next test: no profile but `engineering` installs it). Until footprint.py learned those two commands, `_OWN_HOOK` called
+# every `claude-hr-hook` command silent, so the old pin could not have noticed an injecting hook. Extend this set only
+# through a reviewed decision.
+CONTEXT_INJECTING_PLUGINS = {"hr-engineering"}
+
+
+def test_only_the_opt_in_engineering_plugin_adds_context_and_hr_gates_costs_nothing():
     """Admission rule 4 in docs/ADDONS.md, measured with the same estimator `claude-hr-ctl footprint` uses. There is no cap on
     how many tokens hr-core's skills may use (rule 5: measure, and justify what they add); a hook that injects text on every
     turn or start, and a gate that is not silent, would be a design change, so those stay pinned."""
@@ -399,7 +550,39 @@ def test_our_hooks_add_no_context_and_hr_gates_costs_nothing():
     ]
     fps = {f.name.split("@")[0]: f for f in footprint.scan_installed(entries)}
     assert fps["hr-gates"].always_on_tokens_est == 0
-    assert not any(f.injects_context for f in fps.values()), "our hooks must not add context"
+    injecting = {name for name, f in fps.items() if f.injects_context}
+    assert injecting == CONTEXT_INJECTING_PLUGINS, (
+        f"{sorted(injecting)} add context; only the opt-in {sorted(CONTEXT_INJECTING_PLUGINS)} may"
+    )
+
+
+def _profile_plugin_names(profiles: dict, name: str, _seen: frozenset = frozenset()) -> set[str]:
+    """Plugin names (without @marketplace) a profile installs, following `extends` as `plugins sync` does."""
+    if name in _seen:
+        return set()
+    profile = profiles[name]
+    names = {pid.split("@")[0] for pid in profile.get("plugins", [])}
+    if profile.get("extends"):
+        names |= _profile_plugin_names(profiles, profile["extends"], _seen | {name})
+    return names
+
+
+def test_hr_engineering_is_in_no_profile_but_engineering():
+    """The pin above is acceptable only while the plugin stays opt-in: it costs about 400 tokens of role listing everywhere
+    and starts Python on every prompt of an enrolled project. Inheritance counts: a profile that extends `engineering` would
+    hand it over as well."""
+    import tomllib
+
+    plan = tomllib.loads(
+        (ROOT / "src" / "claude_hr" / "data" / "plugins.toml").read_text(encoding="utf-8")
+    )
+    profiles = plan["profiles"]
+    for name in ("minimal", "standard", "process", "audit", "full", "lean-output"):
+        assert "hr-engineering" not in _profile_plugin_names(profiles, name), name
+    assert "hr-engineering" in _profile_plugin_names(profiles, "engineering")
+    assert profiles["engineering"].get("extends") == "standard"
+    holders = {n for n in profiles if "hr-engineering" in _profile_plugin_names(profiles, n)}
+    assert holders == {"engineering"}, f"hr-engineering is installed by {sorted(holders)}"
 
 
 def test_the_hook_binary_is_called_by_name_with_no_shell_in_hr_gates():
@@ -439,6 +622,46 @@ def test_hook_commands_fail_open_when_hr_is_missing():
                 assert h["timeout"] <= 15
             matchers = {g["matcher"] for g in groups}
             assert {"Bash", "PowerShell"} <= matchers
+
+
+# The hr-engineering hooks (docs/ENGINEERING.md, section 8): event -> (matcher, `claude-hr-hook eng` argument, timeout in seconds).
+# Interrupt, PreCompact and SessionEnd are real hook events (`claude plugin validate` lists them as provided and flags an
+# invented one as unknown; tests/test_eng_plugin.py runs it). SessionEnd gets 2 s because its handler's whole budget is 1.5 s.
+ENG_HOOKS = {
+    "SessionStart": ("startup|resume|clear|compact", "start", 10),
+    "UserPromptSubmit": (None, "prompt", 10),
+    "Interrupt": (None, "checkpoint", 8),
+    "PreCompact": (None, "checkpoint", 8),
+    "SessionEnd": (None, "checkpoint", 2),
+    "PreToolUse": ("Agent|Task", "dispatch", 5),
+    "PostToolUse": ("Agent|Task", "observe", 5),
+    "PostToolUseFailure": ("Agent|Task", "observe", 5),
+    "Stop": (None, "stop", 15),
+}
+
+
+def test_hr_engineering_hooks_are_exactly_these_events_and_fail_open():
+    """A project that is not enrolled must cost one small shell (the pre-check exits first), and nothing may turn a failure of
+    claude-hr-hook into a block: a claude-hr-hook that does not know `eng` (an older CLI under a newer plugin) exits 2, which
+    Claude Code reads as 'block this prompt or this stop'. So there is no `exec`, and the call is followed by `|| exit 0`."""
+    hooks = json.loads(
+        (ROOT / "plugins" / "hr-engineering" / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )["hooks"]
+    assert set(hooks) == set(ENG_HOOKS), "any other event would spawn a process nobody asked for"
+    for event, (matcher, arg, timeout) in ENG_HOOKS.items():
+        (group,) = hooks[event]
+        assert group.get("matcher") == matcher, event
+        (hook,) = group["hooks"]
+        command = hook["command"]
+        assert hook["type"] == "command" and "args" not in hook, event
+        assert "claude-hr-hook" in command, event
+        assert not re.search(r"\bexec\b", command), f"{event}: exec passes a stale hook's exit 2 on"
+        assert command.startswith("sh -c '"), event
+        assert command.endswith(f"claude-hr-hook eng {arg} || exit 0'"), event
+        assert command.index(".claude/hr-eng.toml") < command.index("claude-hr-hook eng"), (
+            f"{event}: the enrollment check must come before the call"
+        )
+        assert hook["timeout"] == timeout <= 15, event
 
 
 def test_license_is_present_and_consistent():
