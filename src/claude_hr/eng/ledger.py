@@ -1699,13 +1699,15 @@ class Ledger:
         return data
 
     def pending_sync(self) -> list[dict]:
+        """Every operation still to send, in the order it was queued (the key is a hash: ordering by it inside one
+        second made the order, and with it the issue and pull request numbers, depend on where a second began)."""
         rows = self._x(
-            "SELECT * FROM sync_queue WHERE state IN ('pending', 'failed') ORDER BY created, key"
+            "SELECT * FROM sync_queue WHERE state IN ('pending', 'failed') ORDER BY created, rowid"
         ).fetchall()
         return [self._sync_dict(r) for r in rows]
 
     def sync_rows(self, states=None) -> list[dict]:
-        rows = self._x("SELECT * FROM sync_queue ORDER BY created, key").fetchall()
+        rows = self._x("SELECT * FROM sync_queue ORDER BY created, rowid").fetchall()
         return [self._sync_dict(r) for r in rows if not states or r["state"] in states]
 
     def mark_sync(self, key: str, state: str, *, error: str = "", remote_ref: str = "") -> None:

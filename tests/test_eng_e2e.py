@@ -127,7 +127,9 @@ def signature(res) -> dict:
 
 def test_two_runs_give_the_same_blocker_codes_and_ids(result, tmp_path):
     again = X.run(tmp_path / "w2", say=lambda line: None)
-    assert signature(again) == signature(result)
+    first, second = signature(result), signature(again)
+    differ = {k: (first[k], second[k]) for k in first if first[k] != second[k]}
+    assert not differ, differ  # says which part of the signature differs, and how
 
 
 def test_every_observation_of_the_exercise_holds(result):

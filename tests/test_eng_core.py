@@ -1297,3 +1297,25 @@ def test_with_filemode_off_a_modified_tracked_file_keeps_its_index_mode(repo: Pa
     git(repo, "add", "sample.py")
     assert git(repo, "ls-files", "-s", "sample.py").startswith("100755")
     assert fp.fingerprint(repo) == before, "a modified file lost the mode its index entry keeps"
+
+
+def test_queued_sync_operations_are_sent_in_the_order_they_were_queued(led: Ledger) -> None:
+    """Queue order is insertion order, whatever the keys (hashes) sort like and whatever second each was queued in: the
+    numbers a remote gives to the issues and pull requests created from the queue must not depend on the clock."""
+    led.new_work("W", "goal", ["works"])
+    keys = ["zz-first", "mm-second", "aa-third", "bb-fourth"]
+    for key in keys:
+        assert led.enqueue_sync(key, "W", "issue", {"body": key}, 1) is True
+    assert [s["key"] for s in led.pending_sync()] == keys
+    assert [s["key"] for s in led.sync_rows()] == keys
+    with led.tx():  # a second boundary between the later ones changes nothing
+        led._x("UPDATE sync_queue SET created = created + 1 WHERE key IN ('aa-third', 'bb-fourth')")
+    assert [s["key"] for s in led.pending_sync()] == keys
+    with led.tx():  # and a later one stays behind an earlier one
+        led._x("UPDATE sync_queue SET created = created + 5 WHERE key = 'zz-first'")
+    assert [s["key"] for s in led.pending_sync()] == [
+        "mm-second",
+        "aa-third",
+        "bb-fourth",
+        "zz-first",
+    ]
