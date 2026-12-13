@@ -104,6 +104,8 @@ git -C "$REPO" rev-parse -q --verify "$BASE_REF^{commit}" >/dev/null || BASE_REF
 expect 0 "" env CLAUDE_HR_REPO_URL="$REPO" CLAUDE_HR_REF="$BASE_REF" bash "$REPO/install.sh" \
   --skip-schedule --no-headroom-install --no-modify-path
 expect 0 "" claude-hr-ctl --version
+# stop before anything else runs if the base install failed: claude-hr-ctl would then be a REAL tool of yours
+[ "$FAIL" = 0 ] && [ "$(command -v claude-hr-ctl)" = "$UV_TOOL_BIN_DIR/claude-hr-ctl" ] || { bad "the base install did not put claude-hr-ctl into the sandbox: stopping"; exit 1; }
 BASE_VERSION="$(printf '%s' "$LAST_OUT" | tail -1)"
 CONFIG_BEFORE="$(fingerprint "$CLAUDE_HR_HOME/config.toml")"
 

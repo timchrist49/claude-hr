@@ -106,6 +106,9 @@ $env:CLAUDE_HR_HEADROOM__PORT = '18799'
 $env:CLAUDE_HR_HEADROOM__FOOTPRINT = 'lite'
 Remove-Item Env:CLAUDE_HR_REPO, Env:CLAUDE_HR_SESSION, Env:CLAUDE_HR_PILOT_CRASH_AT -ErrorAction SilentlyContinue
 $env:PATH = "$($dirs.UV_TOOL_BIN_DIR);$env:PATH"
+# The installer refuses while any claude-hr session runs (yours, for one). Here it can only ever replace the tool environment of
+# the sandbox (UV_TOOL_DIR above), so the guard is switched off for this script alone.
+$env:CLAUDE_HR_FORCE_INSTALL = '1'
 Say "sandbox: $sb"
 
 try {
@@ -116,6 +119,11 @@ try {
   $ErrorActionPreference = $prev
   Expect 0 '' $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$repo\install.ps1", '-Repo', $repo, '-Ref', $BaseRef, '-SkipSchedule', '-NoHeadroomInstall')
   Expect 0 '' 'claude-hr-ctl' @('--version')
+  # Stop before anything else runs if the base install failed: claude-hr-ctl would then resolve to a REAL tool of yours.
+  $ctlPath = (Get-Command claude-hr-ctl -ErrorAction SilentlyContinue).Source
+  if ($script:failures -or -not $ctlPath -or -not $ctlPath.StartsWith($dirs.UV_TOOL_BIN_DIR, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "the base install did not put claude-hr-ctl into the sandbox ($ctlPath): stopping before a real tool can be touched"
+  }
   $baseVersion = "$($script:lastOut | Select-Object -Last 1)".Trim()
   $configBefore = Get-Fingerprint @("$($dirs.CLAUDE_HR_HOME)\config.toml")
 
@@ -127,7 +135,8 @@ try {
   $digest2 = ((Get-Content -LiteralPath "$sb\dist2\claude-hr-worker-v9-pilot-1.tar.gz.sha256" -Raw) -split '\s+')[0]
   if ($digest -ne $digest2) { Bad 'two builds gave two digests' }
   New-Item -ItemType Directory -Force -Path "$sb\unpacked" | Out-Null
-  Expect 0 '' 'tar' @('-xzf', $pkg, '-C', "$sb\unpacked")
+  # the Windows tar (bsdtar), not the tar of Git for Windows: that one reads 'C:' of a drive path as a remote host
+  Expect 0 '' (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $pkg, '-C', "$sb\unpacked")
   $pilot = "$sb\unpacked\claude-hr-worker-v9-pilot-1\pilot.py"
   $run = { param([string[]]$More) $pyArgs + @('-I', $pilot) + $More }
 

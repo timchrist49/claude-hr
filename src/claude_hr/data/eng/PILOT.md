@@ -23,7 +23,10 @@ extracts, so a package changed between your check and the install is still refus
 
 ## Commands
 
-Unpack the package into a new empty folder (it is only read afterwards), then, from the unpacked package folder:
+Close every `claude-hr` session first: on Windows the installer refuses while one runs (replacing the tool environment under a running
+launcher breaks it), and `apply` then restores the snapshot and exits 1. Unpack the package into a new empty folder (it is only read
+afterwards; on Windows use `C:\Windows\System32\tar.exe`, not the `tar` of Git for Windows, which reads `C:` of a drive path as a host name),
+then, from the unpacked package folder:
 
 ```text
 python3 -I pilot.py preview ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>    changes nothing
