@@ -180,7 +180,7 @@ label, links), criteria, the revision history, the last 20 events with notes cut
 criterion or recipe check (no output text), delivery states, pending synchronizations, observed models per role, and the last
 checkpoint's compact file manifest (names, no content). It never holds a transcript, an environment variable, an absolute path, a
 token or an output log; `state.export_state` scans every string for secret shapes and refuses to write when one is found. A fresh
-clone runs `eng recover` (or just opens a session: the SessionStart hook does it): the ledger is rebuilt from `state.json`,
+clone runs `eng recover` (or just opens a session: the SessionStart hook does it, and so does `eng resume` when there is no ledger yet): the ledger is rebuilt from `state.json`,
 imported evidence is marked `imported`. Neither `eng recover` nor the session start talks to GitHub: the CI fact in the recovered
 ledger is the one that was committed (for an older commit), and `eng ci` or `eng sync pull` reads the actual CI state of the
 current commit when GitHub is reachable. Files

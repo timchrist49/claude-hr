@@ -347,6 +347,33 @@ def test_recover_rebuilds_the_work_in_a_fresh_clone(tmp_path):
     refused(eng(third, "recover"), "state.json")
 
 
+def test_resume_in_a_fresh_clone_rebuilds_the_ledger_and_shows_the_objective_and_next_step(
+    tmp_path,
+):
+    """`eng resume` is the first thing a person types in a clone: it rebuilds the ledger from the committed handoff."""
+    origin = bare_remote(tmp_path / "origin.git")
+    first = enrolled(tmp_path, "first clone")
+    git(first, "remote", "add", "origin", str(origin))
+    new_work(first, "W1", "it greets")
+    ok(eng(first, "handoff", "write"))
+    commit_all(first, "handoff")
+    git(first, "push", "-q", "origin", "main")
+    second = clone(origin, tmp_path / "second clone")
+    assert not ledger_dir(second).exists()
+    shown = ok(eng(second, "resume"))
+    assert (
+        "rebuilt the ledger" in shown
+        and "W1" in shown
+        and "objective of W1" in shown
+        and "next step" in shown
+    )
+    assert [w["id"] for w in eng_json(second, "work", "list")] == ["W1"]
+    # a clone with nothing committed still has nothing to resume, and a write never rebuilds
+    third = enrolled(tmp_path, "no handoff")
+    assert "nothing to resume" in ok(eng(third, "resume"))
+    refused(eng(third, "resume", "W1", "--note", "n", "--next", "x"), "no ledger")
+
+
 # ---- plan -------------------------------------------------------------------------------------------------------------------------
 def _add_requirements(plan_file: Path, rows: list[str]) -> None:
     text = plan_file.read_text(encoding="utf-8")

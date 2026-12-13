@@ -701,6 +701,11 @@ def cmd_resume(args) -> int:
         return common.refuse("resume needs WORK_ID, --note and --next together")
     if (args.invalidate or args.because) and not writing:
         return common.refuse("--invalidate and --because go with --note and --next")
+    rebuilt: list[str] = []
+    if not common.ledger_exists(ctx) and not writing:
+        rebuilt = _rebuild_from_handoff(
+            ctx
+        )  # a fresh clone: the same rebuild that the session start does
     if not common.ledger_exists(ctx):
         if writing or args.work_id:
             return common.refuse(
@@ -722,8 +727,33 @@ def cmd_resume(args) -> int:
             common.emit(args.json, report, [f"{args.work_id} resumed", *_report_lines(report)])
             return common.EXIT_OK
         obj, lines = _show_for_resume(led, args.work_id) if args.work_id else _choices(led)
+    if rebuilt:
+        if isinstance(obj, dict):
+            obj["recovered"] = rebuilt
+        lines = [
+            f"rebuilt the ledger from {ctx.cfg.layout.handoff}/state.json ({', '.join(rebuilt)}); "
+            "evidence from the other clone is shown as imported and never counts here",
+            *lines,
+        ]
     common.emit(args.json, obj, lines)
     return common.EXIT_OK
+
+
+def _rebuild_from_handoff(ctx) -> list[str]:
+    """Rebuild this clone's ledger from the committed state.json (the work item IDs created), [] when there is none.
+
+    Read-only towards the repository: it writes only this clone's local ledger, exactly as `eng recover` and the
+    SessionStart hook do. Any failure leaves the clone without a ledger, as before."""
+    from . import handoff, state
+
+    try:
+        st = handoff.read_state(ctx.top, ctx.cfg.layout)
+        if st is None:
+            return []
+        with common.open_ledger(ctx, create=True) as led:
+            return list(state.hydrate(led, st).created)
+    except Exception:  # noqa: BLE001 - a clone that cannot rebuild just has nothing to resume
+        return []
 
 
 @common.guarded
