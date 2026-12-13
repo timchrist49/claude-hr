@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.4.0
+**The engineering workflow (opt-in): an enrolled project can always say what was asked, what is missing, what actually passed, what
+changed during an interruption and what to do next.** It replaces the v8 worker add-on: its ledger,
+routing, model evidence, hooks, agents and skills are ported (module map and "what happened to the v8 worker" in
+[ENGINEERING.md](docs/ENGINEERING.md)), and the two things its own tests did not catch are fixed and tested by name: a green unit
+test no longer hides a failed archive build, and a second clone recovers the first clone's objective and next action. Nothing
+changes for a machine that does not install the plugin and does not enroll a project; the `standard` profile and every existing
+command behave as before.
+- **`hr-engineering` (new plugin, profile `engineering` only).** Eight role agents (scout, requirements-analyst, planner, plan-reviewer,
+  reviewer, architect, builder, tester; only the last two may edit or run commands), nine manual skills, nine hooks. About 400
+  always-on tokens for the roles when installed (`footprint` shows about 990 because it also counts the up-to-600-token session-start brief that
+  only an enrolled project pays); in a project that is not enrolled a hook is one small shell and prints nothing.
+- **`claude-hr-ctl eng` (new).** `enroll`, `status`, `resume`, `recover`, `work`, `check`, `plan`, `handoff`, `doctor`, `tidy`, `sync`, `ci`,
+  `review`, `route`, `model`, `bind`, `lesson`, `pilot`; `--json` everywhere; exit 0 done, 1 blocked, 2 refused. `claude-hr-hook eng ...`
+  is what the plugin's hooks run.
+- **Evidence tied to content.** A check counts only when it passed, on the same content fingerprint (not the commit id), for the same
+  criterion text and recipe, was run in this clone, and its artifact is unchanged. Evidence from another clone is shown, never counted.
+- **A missing build blocks completion.** The recipe `.claude/hr-verify.toml` gains `kind` (lint, test, build, package, smoke, acceptance), `produces`,
+  `paths`, `needs` and `expect_stdout`; `eng work finish` refuses while a required check failed, never ran here, is stale, or its
+  artifact changed; deleting the recipe after a check ran is the same refusal. Older claude-hr refuses a recipe that uses the new keys (it fails
+  closed): see the rollback caveat in [OPERATIONS.md](docs/OPERATIONS.md#the-worker-pilot-package).
+- **One plan, a handoff, and a hotfix that does not lose the goal.** `docs/plans/<date>-<initiative>.md` with stable IDs, the original
+  deliverables captured by checksum and revision reasons; `docs/handoff/CURRENT.md` and `state.json` (sanitized: no transcript, no secrets,
+  no absolute paths) regenerated on every change; `eng resume` in a fresh clone prints the original objective, what the hotfix changed, which
+  earlier result is no longer valid and the exact next command. A linked hotfix of an open parent in the same worktree finishes on its own criteria and the parent's finish later gates
+  the combined tree; a hotfix in another worktree must pass the build, package and smoke checks itself.
+- **Folder tidy, GitHub reconciliation, lessons, governance.** `tidy` proposes a move map and applies only a hash-approved one, rolling back
+  when the trusted build fails; `sync`/`ci` reconcile work items with one issue and one pull request each, only for the repository a person
+  names in `[github] repo` (empty by default); lessons are procedural memory that is tested and approved by a named person; routing, model
+  pins, independent-review triggers and budgets are in `.claude/hr-eng.toml`. OmniRoute stays Planned: nothing here sets a provider or
+  edits a launcher.
+- **Pilot package.** `python3 -I src/claude_hr/eng/pilot.py build . --out dist --number N` builds `claude-hr-worker-v9-pilot-N.tar.gz` and its
+  `.sha256` from a clean commit; the standalone `pilot.py` inside it does `preview`, `apply --sha256 <digest>`, `health` and `rollback` with a
+  lock, a journal, a snapshot and crash recovery (commands and caveats in [OPERATIONS.md](docs/OPERATIONS.md#the-worker-pilot-package)).
+  Check the digest (sent to you out of band) with `sha256sum -c` or `Get-FileHash` BEFORE unpacking. The commands, as `tests/pilot/sandbox-install.sh`
+  and `.ps1` run them in a sandbox (`N` is the package number, `<digest>` the sha256 you were sent; run them from the unpacked package folder):
+
+  ```text
+  python3 -I pilot.py preview ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>      changes nothing
+  python3 -I pilot.py apply   ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>      [--profile engineering]
+  python3 -I pilot.py health                                                                exit 1 when any item fails
+  python3 -I pilot.py rollback                                                              the newest snapshot back
+  python3 -I pilot.py rollback --profile-only                                               only the plugin profile back
+  ```
+
+  Rollback caveat: claude-hr older than 0.4.0 refuses a `.claude/hr-verify.toml` that uses `kind`, `produces`, `paths`, `needs` or `expect_stdout`;
+  remove those keys from the recipe of each project that uses them and trust it again.
+- **`init-repo --only eng`, `setup --profile engineering`** (installers accept the profile too), the `[engineering]` hook settings in
+  `defaults.toml`, and the baseline's `ask` rules for `eng lesson promote|share`, `tidy apply`, `review record`, `pilot apply|rollback` and
+  `check record`, so a broad `Bash(claude-hr-ctl *)` allow rule cannot approve for the agent what a person approves.
+- **Hardening from four rounds of security review** ([SECURITY.md](docs/SECURITY.md#the-engineering-workflow-opt-in), residual risks stated):
+  one path check for every write, no links or Windows name aliases, bounded and non-backtracking globs, a hostile `state.json` or `.git` file
+  cannot redirect a write or a ledger, GitHub text is adopted only from the logged-in user or a collaborator, secrets are scanned before text is
+  cut, the pilot is built from committed blobs and unpacked with member and size limits.
+- **Fixed by the independent review before this release:** the finish gate can no longer be passed by deleting the recipe, by opening an item under a
+  cancelled parent, by a hotfix in another worktree, by changing 200 or more paths, by an unlinked item in a project that has a plan, or with smoke
+  evidence for a build that was replaced; `finish` enforces the review triggers; a delegation that fails frees its slot; completion claims inside a
+  negation no longer block a stop; secrets and invisible characters in work items do not reach the session brief; a session that died is reconciled
+  on the next start; approved lessons are offered at session start; a brief checked out with CRLF is the same brief; an unchanged handoff makes no
+  diff in a CRLF checkout; `.claude/hr-eng.toml` may start with a byte-order mark; `eng enroll` says `added` when it appended to an existing
+  `CLAUDE.md`; `eng status` lists finished items whose evidence may have gone stale; a recovered clone shows the recorded issue and PR as unverified.
+- **Not proven offline** (needs a live worker): real Claude Code hook delivery, a GitHub round trip, the token and latency comparison with the
+  old setup, Fable entitlement, the routed `claudehr-omni` worker ([ENGINEERING.md](docs/ENGINEERING.md) section 11).
+
 ## 0.3.7
 **Windows: claude-hr works where Windows refuses its launcher programs.** Fifth report from the PC that blocks `astral.sh` and
 `claude.ai`, and now `claude-hr-ctl.exe` itself: Windows PowerShell stopped at the setup step with `Program 'claude-hr-ctl.exe'
