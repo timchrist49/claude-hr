@@ -55,6 +55,49 @@ shell history (when exported from a secret manager), or any claude-hr file. The 
 credentials the VM already has (SSH deploy key recommended). If it cannot fetch, it logs `no release tag yet`/fetch failure
 and leaves the installed version running.
 
+## The engineering workflow (opt-in)
+Everything above is unchanged by the `hr-engineering` plugin and the `claude-hr-ctl eng` commands ([ENGINEERING.md](ENGINEERING.md)),
+which exist only where someone installed the plugin (profile `engineering`) and, in a project, enrolled it
+(`.claude/hr-eng.toml`, reviewed like code). What they treat as untrusted data and what they refuse:
+
+- **Untrusted input.** The repository (state.json, plans, lessons, `.claude/hr-eng.toml`, `.git` files), GitHub issue and pull request
+  text, hook payloads, agent output and every file passed on the command line. A hostile clone can enroll itself by committing
+  `.claude/hr-eng.toml`, so the hooks assume a hostile project: they read bounded files, never execute repository text, and print
+  repository-derived text only after control characters and invisible format characters (zero-width, bidirectional and tag characters) are removed, inside a line that says it is data. When a work item holds a secret-shaped objective or next step, the start brief says `(withheld: it looks like a secret)` instead of the text. The Stop block quotes
+  codes, names and exact commands, never the sentence of a criterion.
+- **Writes.** Handoff, plan, entry-file, lesson and decision writes go through one path check (`project.write_path_problem`): no
+  absolute path, drive, colon, `..`, `.git`, trailing dot or space, 8.3 short name, symbolic link or junction in any existing component,
+  and the real path stays inside the repository; temporary files are created fresh (`mkstemp` or exclusive create), never at a name a
+  repository could have committed as a link. Layout folders cannot be `.claude`, `.git` or contain wildcards. The evidence ignore
+  list can hide only Markdown files and `state.json` below a layout folder: code is always part of the fingerprint.
+- **Folder tidy** moves tracked, unprotected, link-free files only (never `.claude/`, `.github/`, the entry file, the handoff, the
+  recipe, `hr-eng.toml`, CODEOWNERS), through a map whose whole content is hash-approved by a person, with the trusted build as the
+  rollback trigger; undo recomputes what to restore from the journal and refuses anything it did not move.
+- **GitHub.** Only the repository named in `[github] repo` (empty by default), through `gh` (never the git remote of the clone), with
+  `--hostname github.com`, a stripped environment and no token printed. A record is refused when it holds a secret shape or an
+  absolute path on this machine, scanned before any truncation. A pull request or issue is adopted only when its author is the
+  logged-in user or has OWNER, MEMBER or COLLABORATOR rights, and a branch recorded in state.json counts only when it is a local branch.
+  The test seam `CLAUDE_HR_ENG_FIXTURE_REMOTE` (a JSON file instead of `gh`) is honoured only for a file in the system temp folder and
+  says so on stderr every time.
+- **Self-approval.** The baseline's `ask` rules stop a broad `Bash(claude-hr-ctl *)` allow rule from pre-approving `eng lesson
+  promote`, `lesson share`, `tidy apply`, `review record`, `pilot apply`, `pilot rollback` and `check record`. Only `approved` clears a review
+  blocker, and the newest review of a subject decides. `verify trust` and `verify enable` stay with the person; `eng` has no route to
+  them. The pilot package digest is always passed out of band and checked before and again after unpacking.
+- **The pilot package** is built from committed blobs only (never `git archive`, never the working tree), extracted with member and
+  size limits, applied under a lock with a journal and snapshot, and refuses to run from inside claude-hr's own uv tool environment.
+- **Residual risks, stated.** (1) Git filters or clean drivers from your own git configuration run inside the fingerprint's git calls,
+  as they do for any git command. (2) A review can be recorded by anyone who can run the command: the check is governance (the
+  reviewer name is recorded), not authentication; require a CODEOWNERS review on `docs/lessons/`, the recipe and `.claude/hr-eng.toml`.
+  (3) The environment deny-list for check commands is a speed bump, not a sandbox. (4) A CI check run posted by any GitHub App with
+  `checks:write` under a required name counts as that check: pin the app in branch protection. (5) A repository is bound by name, not by
+  numeric ID: a renamed or transferred repository can be taken over. (6) Lesson approval lives in the lesson file (`status: approved`):
+  protect that folder with review. (7) E-mail addresses in objectives are not refused. (8) With a GitHub App token only
+  `author_association` vouches for existing records. (9) A tidy journal that an agent wrote cannot be fully authenticated: undo is limited to
+  tracked, unprotected, link-free files it can re-derive. (10) Markdown below a layout folder (plans, handoff, lessons, decisions) is not part of the
+  fingerprint; if a build executes such Markdown (doctests, `include_str!`), changing it does not make evidence stale. (11) Edits that restore
+  a file's size and timestamp can escape git's own change detection, as they escape `git status`. (12) A symlinked `docs/` folder gets
+  refusals, by design.
+
 ## Running `--dangerously-skip-permissions`
 It stays available (it is an intended workflow). Deny rules and the Bash guard still apply in that mode. Use it in a VM or
 container, not as root, not on a machine holding production credentials. `security.profile = "strict"` disables the flag

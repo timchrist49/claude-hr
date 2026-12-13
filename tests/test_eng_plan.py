@@ -16,7 +16,7 @@ from claude_hr.eng.errors import EngError
 from claude_hr.eng.model import BLOCKER_CODES
 
 REAL_PLAN = "docs/plans/2026-12-12-v9-engineering-workflow.md"
-REAL_CAPTURE = "e273c6fe23444828ddb6e48edc368f85d7a95cb9e4c40494490c9d47e0f907a5"
+REAL_CAPTURE = "d42cbcf09d4c2a9ef7caa474527d855b2cce378324fa795362046833313262c7"
 PLAN_REL = "docs/plans/2026-12-13-widget.md"
 BRIEF_REL = "docs/plans/briefs/2026-12-13-widget.md"
 BRIEF = b"Build the widget and ship its archive.\n"
