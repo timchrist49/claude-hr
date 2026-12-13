@@ -59,6 +59,13 @@ plugins = [
   "ponytail@claude-hr",   # third-party, pinned to a reviewed commit in this repo's marketplace.json
 ]
 
+[profiles.engineering]
+description = "Standard + hr-engineering, the opt-in engineering workflow (plan, evidence, checkpoints, handoff). Cost: its eight roles are listed in every session (about 400 tokens); in a project enrolled with `claude-hr-ctl eng enroll` its hooks start Python on every prompt and every stop, and SessionStart adds at most about 600 tokens. Projects that are not enrolled pay only the role list."
+extends = "standard"
+plugins = [
+  "hr-engineering@claude-hr",                       # 8 roles, 9 manual skills, 9 hooks that stay silent until .claude/hr-eng.toml exists
+]
+
 # Opt-in per project (NOT installed at user scope: large always-on cost outside the matching projects).
 # `claude-hr-ctl plugins suggest` looks at the current directory and tells you when to enable these.
 [project_scoped]

@@ -426,7 +426,7 @@ def stand_in_risk(command: str) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """`claude-hr-hook <bash-guard|stop|statusline>`: a tiny entry point so hooks do not import the whole control CLI (~250 ms)."""
+    """`claude-hr-hook <bash-guard|stop|statusline|eng EVENT>`: a tiny entry point so hooks do not import the whole control CLI (~250 ms)."""
     argv = sys.argv[1:] if argv is None else argv
     name = argv[0] if argv else ""
     if name == "bash-guard":
@@ -440,7 +440,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0  # a gate must never break the session
     if name == "statusline":
         return statusline()
-    sys.stderr.write("usage: claude-hr-hook bash-guard | stop | statusline\n")
+    if name == "eng":
+        try:
+            from .eng import hooks as eng_hooks
+
+            return eng_hooks.main(argv[1:])
+        except Exception:
+            return 0  # an engineering hook must never block a prompt or a stop
+    sys.stderr.write(
+        "usage: claude-hr-hook bash-guard | stop | statusline"
+        " | eng start|prompt|checkpoint|dispatch|observe|stop\n"
+    )
     return 2
 
 

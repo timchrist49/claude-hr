@@ -26,7 +26,15 @@ default_flags = []           # extra flags always prepended to interactive/headl
 env = {}                     # extra env vars written into settings.json `env`
 
 [plugins]
-profile = "standard"         # minimal | standard | process | audit | full | lean-output  (see src/claude_hr/data/plugins.toml); `setup --profile X` saves X here
+profile = "standard"         # minimal | standard | process | audit | full | lean-output | engineering  (see src/claude_hr/data/plugins.toml); `setup --profile X` saves X here
+
+[engineering]
+# The hooks of the opt-in hr-engineering plugin (docs/ENGINEERING.md section 8) read these from the ENVIRONMENT only, not from
+# config.toml: loading the config files costs about 120 ms and a hook runs on every prompt. Set them in the shell or in Claude
+# Code's settings `env`, for example CLAUDE_HR_ENGINEERING__STOP_BLOCK=0. They do nothing in a project that is not enrolled.
+nudge = true                 # CLAUDE_HR_ENGINEERING__NUDGE: one short line when a prompt switches priorities or starts substantial work with no work item open
+stop_block = true            # CLAUDE_HR_ENGINEERING__STOP_BLOCK: block a Stop once per tree state when the last message claims completion but `eng work finish` would refuse
+inject_chars = 2400          # CLAUDE_HR_ENGINEERING__INJECT_CHARS: the most characters the SessionStart brief may add (400 to 2400; 2400 is about 600 tokens)
 
 [skills]
 max_description_chars = 400   # `claude-hr-ctl skills` / `plugins audit` flag an installed skill whose listed description is longer than this

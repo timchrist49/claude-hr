@@ -3817,3 +3817,46 @@ def test_verify_enable_says_why_it_will_not_turn_the_gate_on_there(
     assert gate_offer.offer_now(repo, cfg, said.append, explicit=True) == "unavailable"
     assert any("inside this repository" in line and "CLAUDE_HR_HOME" in line for line in said)
     assert not (repo / ".claude").exists() and keys.prompts == []
+
+
+# ---- the optional keys of the engineering workflow are part of what a person approves -------------------------------
+def test_a_recipe_screen_shows_the_engineering_keys_a_person_approves(repo):
+    build = verify.Check(
+        "build",
+        [PY, "-m", "zipapp", "app", "-o", "{out}/greeting.pyz"],
+        60,
+        ".",
+        kind="build",
+        produces="{out}/greeting.pyz",
+        paths=("app/**", "src/**"),
+    )
+    smoke = verify.Check(
+        "smoke",
+        [PY, "{out}/greeting.pyz", "--name", "Ada"],
+        30,
+        ".",
+        kind="smoke",
+        needs=("build",),
+        expect_stdout="Hello, Ada!",
+    )
+    rec = verify.Recipe([chk("lint", PASS)], [chk("lint", PASS), build, smoke], "test", [])
+    lines = gate_offer.recipe_lines(rec)
+    text = "\n".join(lines)
+    assert (
+        "also: kind build; produces {out}/greeting.pyz; runs when a change touches app/**, src/**"
+        in text
+    )
+    assert "also: kind smoke; needs build; passes only if stdout is 'Hello, Ada!'" in text
+    assert "{out} is replaced by a private output folder" in text
+    # a check without the keys is listed exactly as before: no extra line and no {out} note
+    plain = gate_offer.recipe_lines(proposal_of(chk("lint", PASS)))
+    assert not any("also:" in line or "{out}" in line for line in plain)
+
+
+def test_a_long_or_hostile_expected_output_is_cut_and_escaped_on_the_screen():
+    check = verify.Check(
+        "x", [PY, "-c", "pass"], 5, ".", kind="smoke", expect_stdout="\x1b[31m" + "a" * 300
+    )
+    line = gate_offer._engineering_keys_line(check)
+    assert "\x1b" not in line, "the escape character itself never reaches the screen"
+    assert "\\x1b" in line and "..." in line and len(line) < 260

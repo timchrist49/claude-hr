@@ -54,6 +54,21 @@ TAMPER_ASK = [
     "Bash(claude-hr ctl verify trust*)",
     "Bash(claude-hr-ctl verify enable*)",
     "Bash(claude-hr ctl verify enable*)",
+    # the engineering workflow (opt-in): what a person approves must not be approved by the agent under a broad
+    # `Bash(claude-hr-ctl *)` allow rule. Nothing here runs unless someone installed the hr-engineering plugin.
+    *(
+        f"Bash({prefix} eng {verb}*)"
+        for prefix in ("claude-hr-ctl", "claude-hr ctl")
+        for verb in (
+            "lesson promote",  # a named person approves a lesson
+            "lesson share",
+            "tidy apply",  # the reviewed, hash-approved move map
+            "review record",  # an independent review clears a blocker
+            "pilot apply",  # installs claude-hr itself (also the bash guard)
+            "pilot rollback",
+            "check record",  # runs a command of the caller's choosing
+        )
+    ),
 ]
 
 # claude-hr's own files: state/ holds the verify trust record and the gate counters (Claude never needs to edit it: denied)

@@ -1339,7 +1339,9 @@ def cmd_verify(a, cfg) -> int:
     )
     for r in res.results:
         flag = "ok  " if r.ok else "FAIL"
-        out(f"[{flag}] {r.name} ({r.seconds:.1f}s, exit {r.rc})")
+        # exit 0 with the wrong output is still a failure; the result's own note says why
+        why = f", {r.note}" if r.note else ""
+        out(f"[{flag}] {r.name} ({r.seconds:.1f}s, exit {r.rc}{why})")
         if not r.ok and r.output:
             out("\n".join("      " + ln for ln in r.output.splitlines()))
     for name in res.skipped:
@@ -1500,7 +1502,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--only", nargs="+", choices=ALL_STEPS)
     s.add_argument("--skip", nargs="+", choices=ALL_STEPS)
     s.add_argument(
-        "--profile", choices=["minimal", "standard", "process", "audit", "full", "lean-output"]
+        "--profile",
+        choices=["minimal", "standard", "process", "audit", "full", "lean-output", "engineering"],
     )
     s.add_argument("--dry-run", action="store_true")
     s.add_argument(
@@ -1695,7 +1698,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument(
         "--only",
         metavar="GROUPS",
-        help="comma-separated: github,docs,editor,dependabot,codeowners,review,ci (default: all)",
+        help="comma-separated: github,docs,editor,dependabot,codeowners,review,ci (default: all); "
+        "the opt-in group eng (engineering workflow files) is written only when named",
     )
     s.set_defaults(fn=cmd_init_repo)
 
@@ -1717,6 +1721,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tail", type=int, default=20)
     s.add_argument("--prune", action="store_true")
     s.set_defaults(fn=cmd_trail)
+
+    # Only a stub: main() hands `eng ...` to claude_hr.eng.cli before this parser runs, so no other command imports
+    # the engineering package (start-up time).
+    s = sub.add_parser(
+        "eng", help="engineering workflow, opt-in per project (claude-hr-ctl eng --help)"
+    )
+    s.add_argument("rest", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=lambda a, c: _eng(list(a.rest)))
 
     s = sub.add_parser("job", help=argparse.SUPPRESS)
     s.add_argument("name", choices=list(schedule.JOBS))
@@ -1744,6 +1756,14 @@ def _log_crash(argv: list[str]) -> None:
         pass
 
 
+def _eng(argv: list[str]) -> int:
+    """`claude-hr-ctl eng ...`: imported only here, so the other commands never load the engineering package."""
+    from .eng import cli as eng_cli
+
+    paths.tighten_existing()  # a few chmod calls on POSIX, nothing on Windows: the lessons folder is created by `eng` too
+    return eng_cli.main(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     for name in (
@@ -1758,6 +1778,15 @@ def main(argv: list[str] | None = None) -> int:
         return hooks.bash_guard()
     if argv[:1] == ["statusline"]:
         return hooks.statusline()
+    if argv[:1] == ["eng"]:
+        try:
+            return _eng(argv[1:])
+        except SystemExit:
+            raise
+        except Exception:
+            # the words only: the rest of an `eng check record ... -- COMMAND` line can hold anything a person typed
+            _log_crash(argv[:4] + (["..."] if len(argv) > 4 else []))
+            raise
     try:
         return _run(argv)
     except SystemExit:
