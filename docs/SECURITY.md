@@ -63,7 +63,7 @@ which exist only where someone installed the plugin (profile `engineering`) and,
 - **Untrusted input.** The repository (state.json, plans, lessons, `.claude/hr-eng.toml`, `.git` files), GitHub issue and pull request
   text, hook payloads, agent output and every file passed on the command line. A hostile clone can enroll itself by committing
   `.claude/hr-eng.toml`, so the hooks assume a hostile project: they read bounded files, never execute repository text, and print
-  repository-derived text only after control characters and invisible format characters (zero-width, bidirectional and tag characters) are removed, inside a line that says it is data. When a work item holds a secret-shaped objective or next step, the start brief says `(withheld: it looks like a secret)` instead of the text. The Stop block quotes
+  repository-derived text only after control characters and invisible format characters (zero-width and joiner characters, bidirectional controls, tag characters, the soft hyphen, the Arabic letter mark, the deprecated format controls, interlinear annotation marks, Hangul fillers, variation selectors, and runs of the emoji selector) are removed, inside a line that says it is data. When a work item holds a secret-shaped objective or next step, the start brief says `(withheld: it looks like a secret)` instead of the text. The Stop block quotes
   codes, names and exact commands, never the sentence of a criterion.
 - **Writes.** Handoff, plan, entry-file, lesson and decision writes go through one path check (`project.write_path_problem`): no
   absolute path, drive, colon, `..`, `.git`, trailing dot or space, 8.3 short name, symbolic link or junction in any existing component,

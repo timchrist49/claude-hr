@@ -1062,3 +1062,39 @@ def test_a_smoke_check_does_not_prove_a_build_that_ran_again_since(tmp_path, ope
     assert "--only build --only smoke" in blocked.blockers[0].next_action
     assert C.run_checks(led, "REL", only=["build", "smoke"]).ok
     assert C.finish(led, "REL").ok
+
+
+def test_a_start_commit_this_clone_does_not_have_makes_every_scoped_check_apply(tmp_path, opened):
+    """Review round 5 (1): an item rebuilt from the handoff, or opened in a clone that lost its start commit, cannot list
+    what was committed since, so the list is flagged incomplete and a `paths`-scoped build still applies."""
+    recipe = toml_check("fast", "unit", UNIT, kind="test") + toml_check(
+        "full", "build", [PY, "-c", "raise SystemExit(1)"], kind="build", paths=["src/**"]
+    )
+    root = project(tmp_path, recipe=recipe, extra={"src/main.py": "x = 1\n"})
+    led = opened(root)
+    led.new_work("REL", "Release", CRITERIA)
+    assert led.changed_paths_info("REL") == ([], False)
+    with led.tx():
+        led._x("UPDATE work SET start_head = ? WHERE id = ?", ("0" * 40, "REL"))
+    _, truncated = led.changed_paths_info("REL")
+    assert truncated is True
+    report = C.run_checks(led, "REL")
+    assert [o.name for o in report.outcomes] == ["unit", "build"] and report.not_run == []
+
+
+def test_a_review_of_a_removed_recipe_does_not_approve_a_different_recipe(tmp_path, opened):
+    """Review round 5 (4): the approval of a deletion (an empty recipe sha) covers no recipe that is added later."""
+    root = project(tmp_path)
+    led = opened(root)
+    led.new_work("REL", "Release the greeting archive", CRITERIA)
+    C.run_checks(led, "REL")
+    (root / ".claude" / "hr-verify.toml").unlink()
+    C.record_review(led, "REL", subject="check-definition", reviewer="someone", verdict="approved")
+    assert "CHECK_DEFINITION_CHANGED" not in only_codes(C.compute_blockers(led, "REL"))
+    write(
+        root,
+        ".claude/hr-verify.toml",
+        RELEASE_RECIPE + "\n# another recipe than the one the item ran\n",
+    )
+    trust(root)
+    assert "CHECK_DEFINITION_CHANGED" in only_codes(C.compute_blockers(led, "REL"))

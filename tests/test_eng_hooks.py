@@ -1167,3 +1167,81 @@ def test_session_start_refits_the_brief_when_the_exact_next_check_is_long(tmp_pa
     assert body[0] == FRAME
     brief = "\n".join(body[1:])
     assert long_line in brief and len(brief) <= H.BRIEF_LIMIT
+
+
+def test_a_delegation_failure_stores_no_error_text(tmp_path):
+    """Review round 5 (2): the error of a failed call is not repository data the handoff can vouch for: an absolute path or
+    a token in it must never reach the ledger, and with it the state.json export."""
+    top = enrolled(tmp_path / "repo", max_parallel=2)
+    with Ledger.open(top, create=True) as led:
+        led.new_work("W1", "ship", ["it ships"])
+    assert dispatch(top, "hr-engineering:scout", call="t1") is None
+    handle(
+        "observe",
+        top,
+        session_id="s1",
+        hook_event_name="PostToolUseFailure",
+        tool_name="Agent",
+        tool_use_id="t1",
+        tool_input={"subagent_type": "hr-engineering:scout"},
+        error="failed in C:\\Users\\someone\\app with ghp_"
+        + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+    )
+    with Ledger.open(top) as led:
+        (event,) = [e for e in led.events("W1") if e["kind"] == "observe"]
+    assert "error" not in event["data"] and "Users" not in json.dumps(event)
+    from claude_hr.eng import state
+
+    with Ledger.open(top) as led:
+        state.export_state(led)  # nothing in the events can make the export refuse
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u201c" * 40000 + " done",
+        "done soon " * 8000,
+        "\u2018" * 40000,
+    ],
+)
+def test_the_detectors_do_bounded_work_on_a_hostile_message(text):
+    """Review round 5 (3): a megabyte on one line is cut before the quote and negation patterns read it."""
+    import time
+
+    began = time.perf_counter()
+    H.claims_completion(text)
+    H.substantial_without_work("implement the thing " * 4 + text)
+    assert time.perf_counter() - began < 2.0
+
+
+def test_stop_still_blocks_when_the_fingerprint_cannot_be_taken(tmp_path, monkeypatch):
+    """Review round 5 (6): a failing git must not turn a completion claim into a pass."""
+    top = enrolled(tmp_path / "repo")
+    with Ledger.open(top, create=True) as led:
+        led.new_work("W1", "ship", ["it ships"])
+    from claude_hr.eng import fingerprint as fp
+    from claude_hr.eng.errors import EngError
+
+    def broken(*_a, **_k):
+        raise EngError("git said no", code="git")
+
+    monkeypatch.setattr(fp, "fingerprint", broken)
+    out = handle(
+        "stop", top, session_id="s1", last_assistant_message="All done, the work is finished."
+    )
+    assert out is not None and out.get("decision") == "block"
+
+
+def test_short_drops_the_rest_of_the_invisible_characters():
+    """Review round 5 (5): the Arabic letter mark, the soft hyphen, the deprecated format characters, the Hangul fillers and
+    runs of variation selectors go; a single emoji presentation selector stays."""
+    from claude_hr.eng.model import short
+
+    hidden = (
+        "\u061c\u00ad\u180e\u206a\u206f\ufff9\ufffb\u115f\u1160\u3164\uffa0\ufe00\ufe0e"
+        + chr(0xE0100)
+        + chr(0xE01EF)
+    )
+    assert short(f"a{hidden}b", 50) == "ab"
+    assert short("a\ufe0f\ufe0f\ufe0fb", 50) == "ab"
+    assert short("\u2764\ufe0f ok", 50) == "\u2764\ufe0f ok"

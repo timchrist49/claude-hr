@@ -91,6 +91,10 @@ def settings(env=None) -> dict[str, Any]:
 
 # ---- pure detectors -------------------------------------------------------------------------------------------------
 
+# the most characters of a prompt or of a last message that a detector reads (the patterns below are linear per mark,
+# so a hostile megabyte on one line would otherwise cost seconds of a hook with a timeout)
+_TEXT_CAP = 8000
+
 # a single quote counts only as a quotation mark, not as the apostrophe of "don't ... it's"
 _QUOTED = re.compile(
     r"```.*?```|`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]*’", re.S
@@ -168,6 +172,9 @@ def substantial_without_work(prompt: Any) -> bool:
     never count."""
     if not isinstance(prompt, str) or prompt.lstrip().startswith("/"):
         return False
+    prompt = prompt[
+        :_TEXT_CAP
+    ]  # bounded work whatever a prompt holds (the quote patterns scan to the end of a line)
     if len(prompt.split()) < 15 or _is_question(prompt):
         return False
     text = _unquoted(prompt).lower()
@@ -182,6 +189,7 @@ def claims_completion(text: Any) -> bool:
     A clause ends at . ! ? ; : , a line break, or but / although / though / however / whereas."""
     if not isinstance(text, str):
         return False
+    text = text[-_TEXT_CAP:]  # the claim is at the end; bounded work whatever the message holds
     for sentence in _SENTENCE.findall(_unquoted(text)):
         if sentence.rstrip().endswith("?"):
             continue
@@ -907,7 +915,6 @@ def _handle_observe(payload: dict, env) -> None:
                     "id": call_id,
                     "failed": True,
                     "interrupted": interrupted,
-                    "error": _short(payload.get("error"), 160),
                 },
             )
         return None
@@ -968,6 +975,7 @@ def _handle_stop(payload: dict, env) -> dict | None:
         return None
     from . import checks
     from . import fingerprint as fp
+    from .errors import EngError
 
     session_id = _s(payload, "session_id")
     with _open(top_dir) as led:
@@ -977,9 +985,12 @@ def _handle_stop(payload: dict, env) -> dict | None:
         work_id = item["id"]
         tree = led.tree_path(item["tree_label"])
         # one scan of the tree: the same digest judges the evidence and keys the once-per-tree-state block
-        digest = fp.fingerprint(tree or led.top)
+        try:
+            digest = fp.fingerprint(tree or led.top)
+        except EngError:
+            digest = ""  # git failed: the evidence cannot be current, compute_blockers says so and the block still happens
         blockers = checks.compute_blockers(
-            led, work_id, fingerprint_now=digest if tree is not None else None
+            led, work_id, fingerprint_now=digest if tree is not None and digest else None
         )
         if not blockers:
             return None

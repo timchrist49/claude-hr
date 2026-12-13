@@ -973,7 +973,15 @@ class Ledger:
         row = self._row(work_id)
         snap = self._fresh_snapshot(row["tree"])
         if snap is None:
-            return [], False
+            return [], True  # nothing could be read: assume any path changed
+        top = self.tree_path(row["tree"])
+        # the start commit is not in this clone (an item rebuilt from the handoff after a squash merge or in a shallow clone):
+        # what was committed since cannot be listed, so assume any path changed
+        unknown_start = (
+            bool(row["start_head"])
+            and top is not None
+            and not gitx.commit_exists(top, row["start_head"])
+        )
         names = fp.changed_paths(
             row["start_head"],
             json.loads(row["start_files"]),
@@ -983,7 +991,10 @@ class Ledger:
             limit=None,
         )
         truncated = (
-            len(names) > CHANGED_LIMIT or bool(row["start_truncated"]) or bool(snap.truncated)
+            len(names) > CHANGED_LIMIT
+            or bool(row["start_truncated"])
+            or bool(snap.truncated)
+            or unknown_start
         )
         return names[:CHANGED_LIMIT], truncated
 

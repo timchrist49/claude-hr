@@ -911,7 +911,9 @@ def _definition_blocker(ledger, work_id: str, rs: RecipeState, rows: list[dict])
         if review["subject"] != "check-definition":
             continue
         sha = review["data"].get("recipe_sha256")
-        if sha == rs.sha256 or (not sha and int(review["at"]) >= int(old_used)):
+        # a review that carries no sha at all is an older one that covered the version in use; an EMPTY sha is the approval of
+        # a recipe's removal (_removed_recipe_blocker) and covers no recipe
+        if sha == rs.sha256 or (sha is None and int(review["at"]) >= int(old_used)):
             return None
     return Blocker(
         "CHECK_DEFINITION_CHANGED",

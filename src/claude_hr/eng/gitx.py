@@ -246,6 +246,14 @@ def is_clean(top: Path | str) -> bool:
     return found is not None and not found
 
 
+def commit_exists(top: Path | str, rev: str) -> bool:
+    """True when `rev` (a commit id) names a commit of this repository (False when it does not, or git fails)."""
+    if not rev or not _REV.match(rev):
+        return False
+    rc, _, _ = run_git(top, "cat-file", "-e", rev + "^{commit}")
+    return rc == 0
+
+
 def changed_between(top: Path | str, old: str, new: str) -> list[str]:
     """Names of the paths that differ between two commits ([] when either is unknown or git fails)."""
     if not old or not new or not _REV.match(old) or not _REV.match(new):

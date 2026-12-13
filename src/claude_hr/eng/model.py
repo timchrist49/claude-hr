@@ -36,9 +36,17 @@ REQ_ID = re.compile(r"[A-Z]{1,3}[0-9]{1,4}\Z")
 # C0 controls, DEL and C1 controls: what short() turns into blanks (tabs and line breaks fold like spaces anyway).
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Invisible format characters a hostile repository can hide text or reorder it with: zero-width characters (U+200B,
-# U+200C, U+200E, U+200F, U+2060-U+2064, U+FEFF), the bidi embeddings, overrides and isolates (U+202A-U+202E,
-# U+2066-U+2069) and the tag characters (U+E0000-U+E007F, which also drops the tags of a subdivision flag emoji).
-_INVISIBLE = re.compile("[​‌‎‏⁠-⁤﻿‪-‮⁦-⁩\U000e0000-\U000e007f]")
+# U+200C, U+200E, U+200F, U+2060-U+2064, U+FEFF), the bidi marks, embeddings, overrides and isolates (U+061C,
+# U+202A-U+202E, U+2066-U+2069), the soft hyphen, the deprecated format characters (U+180E, U+206A-U+206F), the
+# interlinear annotation marks (U+FFF9-U+FFFB), the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), the variation
+# selectors but U+FE0F (U+FE00-U+FE0E, U+E0100-U+E01EF: a run of them can carry bytes) and the tag characters
+# (U+E0000-U+E007F, which also drops the tags of a subdivision flag emoji). A single U+FE0F (emoji presentation) stays;
+# a run of them is dropped.
+_INVISIBLE = re.compile(
+    "[\u00ad\u061c\u115f\u1160\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
+    "\u206a-\u206f\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+    "|\ufe0f{2,}"
+)
 # U+200D (zero-width joiner) is kept only where it joins two emoji (a family, a profession with a skin tone); anywhere
 # else it is invisible text and is dropped.
 _EMOJI = "\U0001f000-\U0001faff☀-➿⬀-⯿"
