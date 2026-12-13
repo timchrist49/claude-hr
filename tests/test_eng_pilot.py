@@ -946,3 +946,32 @@ def test_a_rollback_without_uv_refuses_and_can_be_run_again(sb, pkg):
     if os.name != "nt":
         uv.chmod(0o755)
     assert pilot.rollback(env=sb.env, installer_runner=runner).ok
+
+
+# ---- a worker whose python3 is older than 3.11 (Ubuntu 22.04 has 3.10) ----------------------------------------------------------
+CONFIGS = [
+    ('[plugins]\nprofile = "engineering"\n', "engineering"),
+    ("[plugins]\nprofile = 'minimal'  # lean\n", "minimal"),
+    (
+        '[other]\nprofile = "nope"\n[plugins]\nx = 1\nprofile = "standard"\n[after]\nprofile = "no"\n',
+        "standard",
+    ),
+    ("[plugins]\nprofile = standard\n", ""),
+    ("# nothing\n", ""),
+]
+
+
+@pytest.mark.parametrize(("text", "want"), CONFIGS)
+def test_the_profile_is_read_without_tomllib(tmp_path, monkeypatch, text, want):
+    """health reads plugins.profile; on Python 3.10 there is no tomllib and it used to crash with a traceback."""
+    from types import SimpleNamespace
+
+    config = tmp_path / "config.toml"
+    config.write_text(text, encoding="utf-8", newline="\n")
+    monkeypatch.setitem(
+        sys.modules, "tomllib", None
+    )  # `import tomllib` now raises ImportError, as on 3.10
+    assert pilot._config_profile(SimpleNamespace(config=config)) == want
+    monkeypatch.undo()
+    if want or "profile" not in text or text.startswith("# "):
+        assert pilot._config_profile(SimpleNamespace(config=config)) == want

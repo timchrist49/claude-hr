@@ -503,13 +503,35 @@ def _uv_tool_list(P: _Paths) -> str:
 def _config_profile(P: _Paths) -> str:
     """plugins.profile as written in config.toml ('' when unset or unreadable). Read only."""
     try:
+        text = P.config.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    try:
         import tomllib
-
-        data = tomllib.loads(P.config.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (
+        ImportError
+    ):  # Python before 3.11 (Ubuntu 22.04's python3 is 3.10): the one key is read by hand
+        return _profile_by_hand(text)
+    try:
+        data = tomllib.loads(text)
+    except ValueError:
         return ""
     value = (data.get("plugins") or {}).get("profile", "") if isinstance(data, dict) else ""
     return value if isinstance(value, str) else ""
+
+
+def _profile_by_hand(text: str) -> str:
+    """`profile = "NAME"` of the [plugins] table of a config.toml, for a Python that has no tomllib; '' when absent."""
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line.split("#", 1)[0].strip()
+        elif section == "[plugins]":
+            found = re.match(r"""profile\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')\s*(?:#.*)?$""", line)
+            if found:
+                return found.group(1) if found.group(1) is not None else found.group(2)
+    return ""
 
 
 def _effective_profile(P: _Paths) -> str:
