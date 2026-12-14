@@ -192,3 +192,15 @@ readonly_allow = true        # settings baseline pre-approves read-only gh calls
 
 [footprint]
 budget_standard_tokens = 0     # 0 = no cap (the default): `footprint` and doctor MEASURE and show the always-on tokens, nothing is refused or warned about. A number > 0 makes doctor warn (and `footprint --strict` exit 1) above it
+
+[migrate]
+# `claude-hr-ctl migrate export|import OWNER/NAME`: move the Claude TEXT state (memory, agents, skills, rules, hooks, plans, claude-hr config) to another
+# machine through a temporary PRIVATE GitHub repository you name. Never sessions, logins, jobs or logs. See docs/OPERATIONS.md ("Moving the Claude text state with migrate").
+allowed_owners = []          # GitHub accounts besides the logged-in one that may own the temporary repository (for example an organisation you belong to)
+deny_repos = []              # "owner/name" repositories that migrate refuses in every case, even with --allow-owner (put client repositories here); a repository whose
+                             #   remote is found on this machine is refused anyway
+repo_scan_roots = ["~"]      # folders `migrate export` searches for git clones, to refuse them as a target and to list them in state/REPOS.md ("~" = your home folder)
+repo_scan_depth = 6          # how many folder levels below each scan root the search goes
+max_file_kb = 5120           # a text file larger than this many KB is skipped and listed in state/MANIFEST.txt
+max_total_mb = 100           # an export larger than this many MB is refused
+extra_files = []             # more files to collect, relative to your home folder (each one is scanned like the rest; a file with a secret pattern is withheld)

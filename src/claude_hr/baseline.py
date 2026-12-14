@@ -69,6 +69,13 @@ TAMPER_ASK = [
             "check record",  # runs a command of the caller's choosing
         )
     ),
+    # `migrate export` pushes the person's private notes to a GitHub repository and `migrate import` writes into ~/.claude:
+    # a person confirms both, a broad `Bash(claude-hr-ctl *)` allow rule must not (the dry run and the plan ask too: cheap)
+    *(
+        f"Bash({prefix} migrate {verb}*)"
+        for prefix in ("claude-hr-ctl", "claude-hr ctl")
+        for verb in ("export", "import")
+    ),
 ]
 
 # claude-hr's own files: state/ holds the verify trust record and the gate counters (Claude never needs to edit it: denied)

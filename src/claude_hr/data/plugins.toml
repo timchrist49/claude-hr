@@ -15,7 +15,7 @@ requires = "headroom.install_plugins"
 
 # ---- profiles -------------------------------------------------------------------------------
 [profiles.minimal]
-description = "Token-lean: only claude-hr's own plugin (3 read-only subagents, 7 skills of which 6 are manual-only, 1 guard hook)."
+description = "Token-lean: only claude-hr's own plugin (3 read-only subagents, 8 skills of which 7 are manual-only, 1 guard hook)."
 plugins = ["hr-core@claude-hr"]
 
 [profiles.standard]

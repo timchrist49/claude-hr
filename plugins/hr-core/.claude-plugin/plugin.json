@@ -1,8 +1,8 @@
 {
   "name": "hr-core",
   "displayName": "claude-hr Core",
-  "version": "0.4.0",
-  "description": "Lean defaults for claude-hr: three read-only subagents, seven skills (six manual-only: plan, done, gh, audit, status, worktrees), and a secret-leak and git-safety guard hook.",
+  "version": "0.5.0",
+  "description": "Lean defaults for claude-hr: three read-only subagents, eight skills (seven manual-only: plan, done, gh, audit, status, worktrees, migrate), and a secret-leak and git-safety guard hook.",
   "author": {
     "name": "timchrist49"
   },

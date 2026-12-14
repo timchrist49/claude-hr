@@ -321,5 +321,97 @@ reverted with Git. `claude-hr-ctl eng pilot ...` runs the same code but refuses 
 installer replaces it): use the standalone `pilot.py`.
 
 ## Moving to a new VM
-Run the installer; copy `~/.claude-hr/config.toml` if you have local overrides. Nothing else is machine-specific.
+Run the installer; copy `~/.claude-hr/config.toml` if you have local overrides. Nothing else of claude-hr is machine-specific.
 For a fleet, put shared overrides in `/etc/claude-hr/config.toml` (Windows `%ProgramData%\claude-hr\config.toml`).
+To bring your Claude text state (memory, your own agents, skills, rules, hooks, plans) along as well, use `migrate` (0.5.0):
+
+### Moving the Claude text state with `migrate`
+`migrate` copies the text state of one machine into a temporary PRIVATE GitHub repository that you create and name, and restores it
+from there on the new machine. You name the repository every time; nothing is scheduled and nothing runs by itself. It needs `git`
+and `gh` (logged in with `gh auth login`) on both machines.
+
+**What it moves** (text only, every file scanned): from `~/.claude` `CLAUDE.md`, `settings.json`, `keybindings.json`, the folders `agents`, `commands`,
+`skills` (not `skills/synced`: your account syncs those again), `rules`, `output-styles`, `hooks`, `plans`, `agent-memory`, the plugin lists
+(`plugins/installed_plugins.json`, `known_marketplaces.json`, `plugin-directory-bindings.json`) and `projects/<folder>/memory/**` (the auto-memory only);
+claude-hr's `config.toml`, `state/install.json` and `state/applied-version.json`; a sanitized copy of `~/.claude.json` (MCP servers and project trust, with
+environment values, headers, URL queries and secret-looking arguments masked); the files you name in `migrate.extra_files` or `--include-file` (under your home folder
+only); and generated notes: `INVENTORY.md` (OS, versions, home path, user name, and each cron job as a schedule and a program name only: no environment line and no argument is recorded, and a line that is not a plain schedule is shown as `<unparsed line>`), `REPOS.md` (git clones on the
+machine: remote URLs with credentials masked, current branch, branches and stashes that exist only here) and `MANIFEST.txt` (counts, what was skipped, what was withheld; a name there that looks like a secret is shown as `(a name that looks like a secret)`).
+Two files whose names differ only by case or accents (Linux can hold `Foo.md` and `foo.md`; macOS and Windows cannot, and `import` refuses such a pair) are not both exported: the first one in sorted order is, the other is skipped and listed in `MANIFEST.txt` ("its name differs only by case or accents from another file"). The same holds for a file and a folder (a file `skills/Foo` next to a folder `skills/foo/`, which a disk that ignores case cannot hold either): the files of a folder are visited before those of its sub-folders, so the file `skills/Foo` is kept and the files of `skills/foo/` are skipped and listed.
+**What it never moves:** session transcripts (`*.jsonl`), `~/.claude/jobs`, credentials (`.credentials.json`, `hosts.yml`, `.ssh`, files named like `*.pem`, `*.key`,
+`id_rsa*`, `.env*`, `*token*`, `*secret*`, `*credential*`), logs, caches, `node_modules`, `.git`, symlinks (never followed), binary files and files over
+`migrate.max_file_kb`. A file that matches a secret pattern is withheld and listed in `MANIFEST.txt` by pattern name, never by value. The scanner knows common secret
+shapes; it cannot know that a note contains something private, so read the dry-run summary.
+
+**With the skill** (`claude-migrate`, from the `hr-core` plugin; manual only, it pre-approves no command, so each step is a normal permission prompt):
+1. On the old machine create an empty PRIVATE repository on your own GitHub account, for example `gh repo create alice/claude-move --private`. Never a project repository and never a client's.
+2. In Claude, name that repository when you start the skill: `/hr-core:claude-migrate alice/claude-move`. It runs the dry run, tells you what would be pushed and what was
+   withheld, asks, and only then pushes.
+3. On the new machine start the skill the same way (or use the commands below). It shows the plan and the commit the plan was made from, asks, applies exactly that commit (`--apply --expect-commit <the full 40-digit commit id the plan named>`: it refuses if the repository changed in between), and walks you through the next steps.
+4. When the new machine works, delete the temporary repository yourself (`gh repo delete alice/claude-move`). The tool never deletes it.
+
+**New machine without the skill** (the bootstrap): install claude-hr 0.5.0 or later (see the README), then
+```
+gh auth login                                          # git gets its credentials from gh; the token is never printed and never written to the repository
+claude-hr-ctl migrate import alice/claude-move         # the plan: the commit it read, what would be restored, renamed, kept, and what is review-only. Changes nothing
+claude-hr-ctl migrate import alice/claude-move --apply --expect-commit 3f9c2a1d4b7e86f05a2c9d1e7b3a4f60c8d5e2b1   # restore exactly the commit the plan named: copy the FULL 40-digit id from the plan (a prefix is refused)
+claude-hr-ctl setup                                    # then: log in to claude, re-add MCP servers, reinstall plugins, clone the repositories listed in REPOS.md
+```
+`--expect-commit` matters because the plan and `--apply` each clone the repository: anyone who can push to it (a collaborator, a leaked token, a mistaken push) could change it between the two, and a plain `--apply` would then apply
+something you did not read. With the flag, `--apply` refuses ("the repository changed since the plan you saw: run the plan again") when the repository is no longer at that commit. Only the whole id is accepted (40 hex digits, 64 in a sha256 repository, in either case, compared for equality): a prefix is refused, because anyone who can push to the repository could grind a commit whose id starts with the 7 digits you copied (28 bits: minutes on one CPU) and push it between the plan and the apply. It is optional (a brand-new machine whose repository nobody else can touch may skip it, and without
+it `--apply` behaves as before, and prints the commit it applied); the skill always passes it.
+The old machine, in the same terms:
+```
+claude-hr-ctl migrate export alice/claude-move --dry-run   # the summary only: nothing is cloned, pushed or written outside a temporary folder
+claude-hr-ctl migrate export alice/claude-move             # asks "Push N files to alice/claude-move (private)? [y/N]" in a terminal; without one it refuses and says to pass --yes
+claude-hr-ctl migrate export alice/claude-move --yes       # pushes without the question (the skill uses this only after you said yes)
+```
+Other flags: `export --allow-owner OWNER` (a second account or organisation that may own the repository; repeatable) and `--include-file PATH` (repeatable);
+`import --expect-commit FULL_SHA` (see above), `import --overwrite` (replace a file that differs, after saving the old one) and `--map OLD=NEW` (repeatable). `OWNER/NAME` may also be written as
+`https://github.com/OWNER/NAME`, `https://github.com/OWNER/NAME.git` or `git@github.com:OWNER/NAME.git`; any other host or shape is refused.
+Exit codes: 0 done, 1 failed, 2 refused (`migrate: <reason>` on stderr). A second export with nothing changed pushes nothing and says so.
+
+**What export refuses** (checked in this order; nothing is pushed or written remotely):
+
+1. the repository is not a plain GitHub `OWNER/NAME`;
+2. `gh` is not logged in;
+3. the owner is neither the logged-in account nor one of `--allow-owner` / `migrate.allowed_owners` (a repository in `migrate.deny_repos` is refused in every case);
+4. GitHub does not say the repository is private (a public repository, or an answer without that field, refuses), or it is archived, a fork, or the account cannot push;
+5. the repository is a remote of any git clone found under `migrate.repo_scan_roots` (this is what keeps a client repository from being chosen by mistake; the scan gives up after 25 seconds, says so, and refuses only when it found a match). The scan reads the clones' configuration files as text; `REPOS.md` then asks git read-only questions in each clone, with every transport and lazy fetching switched off, and does not run git at all in a clone whose own files name a path on a network share (it is listed as UNKNOWN). On Windows that includes a clone with any `include` / `includeIf` in its configuration, a `config.worktree`, a configuration line that ends in a backslash, a path spelled in pieces (`/""/host/share`), and alternates whose own repository has alternates;
+6. the repository is not empty and was not made by claude-migrate (it holds no `claude-migrate.json` marker with `tool` = `claude-migrate`; a repository written by the older private backup tool is refused too);
+7. no `--yes` and no terminal to ask on. An export over `migrate.max_total_mb` is refused as well.
+
+**What import does.** It makes checks 1 to 3 and, from check 4, that the repository is private and not archived (a public repository is refused: private state in a public repository has already leaked), clones the repository shallowly
+into a temporary folder under `~/.claude-hr/state/migrate/` (always deleted afterwards) and verifies it before it writes anything: the marker is present and `schema` is 1, every file
+has the sha256 the marker records, the repository holds no file the marker does not list, and no path is a symlink, an absolute path, a drive letter, a device name, contains `..`,
+a `.git` folder under any name (`.git`, the Windows short name `GIT~1`), a zero-width or other format character, leaves the target folders (a link or junction that leads into a `.git` folder counts) or is over the size cap;
+two files whose names would be the same on a disk that ignores case or accents (`Foo.md` and `foo.md`) are refused on every system; and so is a repository that would turn a folder into a git directory under another name (a folder that would get a `HEAD` together with `objects`, `refs`, `config`, `commondir` or `config.worktree`, in any case: `skills/HEAD`, `skills/objects/x`, `skills/refs/x` and a `skills/config` with a `core.fsmonitor` would make `~/.claude/skills` a bare repository that runs that command the first time any git command is run there; `commondir` lets git take `objects`, `refs` and `config` from another folder, so `skills/HEAD` and `skills/commondir` naming `../agents/x` is enough). A repository written by the older private backup tool (no marker, but `state/MANIFEST.txt`, `RESTORE.md` and `state/claude/`) is accepted
+with the line `legacy repo, contents not hash-verified`. Then it prints the plan (counts per category, every file it would restore with what is there now, the folder renames, conflicts, review-only files; files whose front matter names `allowed-tools`, `allowedTools`, `disallowedTools`, `permissionMode`, `mcpServers`, `mcp-servers` or `hooks` as a whole word anywhere (no colon needed), or `tools` as a key (plain, quoted, in a flow mapping, as an explicit `? key`, with comments before the colon, or behind an alias), are listed first and marked FLAGGED, and so is a file whose front matter is not closed by a line that is exactly `---` within its first 256 KB: the test is deliberately blunt and flags a file that only mentions one of these words; the commit the plan read is printed at its top, and the marker fields and MCP server names it shows contain no blank, so no sentence of the repository can be written with them) and, with `--apply`:
+- restores `agents`, `commands`, `skills`, `rules`, `output-styles`, `hooks`, `plans` and `agent-memory` into `~/.claude/`, and `projects/<folder>/memory/**` into `~/.claude/projects/<folder>/memory/`;
+- renames project folders when the home path differs: Claude Code names a project folder after the project path (every character that is not a letter or digit becomes `-`), so the old home
+  path recorded in the marker (`/home/alice` becomes `-home-alice`) is replaced by the current one (`C:\Users\alice` is `C--Users-alice`). A project that moved somewhere else needs
+  `--map /old/path=/new/path` (two absolute paths; the first matching rule wins; every rename is printed);
+- **never applies** `settings.json`, `keybindings.json`, `CLAUDE.md`, the plugin lists, the sanitized `~/.claude.json`, claude-hr's own files, `INVENTORY.md` and `REPOS.md`: they are copied to
+  `~/.claude-hr/state/migrate/<UTC time>/review/` with the reason, because claude-hr manages the settings and the CLAUDE.md block (`claude-hr-ctl setup` writes them) and the other files
+  describe the old machine. For `.claude.json` it prints the MCP server names and the `claude mcp add` hint (their secrets were masked);
+- keeps a file that already exists here with other content: the incoming copy goes to `.../<UTC time>/incoming/<path>` and is listed. With `--overwrite` the old file is first copied to
+  `.../<UTC time>/replaced/<path>` (where a replaced symbolic link pointed goes to `.../<UTC time>/replaced-links/<path>`); a saved copy never replaces another one. A file with identical content is left alone ("unchanged"). Every write is atomic (a temporary file in the same folder, then a rename);
+  on Linux and macOS a restored file is owner-only (mode 600, or 700 for a script that had the execute bit), whatever your umask, and so is every folder this tool creates for it (mode 700; a folder that already exists keeps its mode).
+It never deletes anything on the new machine and never touches `~/.claude/settings.json` or `~/.claude.json`.
+
+**Not moved, so do it by hand:** log in again (`claude`, `gh auth login`), re-add MCP servers and their secrets, reinstall plugins (`claude plugin ...`), clone the repositories listed in `REPOS.md` and
+push or recreate the branches and stashes that exist only on the old machine, and set up credentials again. Conversation history stays on the old machine.
+
+| `[migrate]` key | Default | Meaning |
+|---|---|---|
+| `migrate.allowed_owners` | `[]` | GitHub accounts besides the logged-in one that may own the temporary repository |
+| `migrate.deny_repos` | `[]` | `"owner/name"` repositories that migrate refuses in every case (put client repositories here); clones found on this machine are refused anyway |
+| `migrate.repo_scan_roots` | `["~"]` | where `export` looks for git clones, to refuse them as a target and to list them in `REPOS.md` |
+| `migrate.repo_scan_depth` | 6 | folder levels searched below each root |
+| `migrate.max_file_kb` | 5120 | a larger text file is skipped and listed |
+| `migrate.max_total_mb` | 100 | a larger export is refused |
+| `migrate.extra_files` | `[]` | more files to collect, relative to the home folder (each is scanned like the rest) |
+
+**Limits.** The CI tests use a local bare repository as the remote, not GitHub: a live round trip through GitHub was not tested offline. What `git clone` downloads is bounded by its 10-minute timeout, not by a size (the file size limits are applied to the listing of the clone before any file is read into memory). `--expect-commit` protects against a change between the plan and the apply, not against a repository that was already bad when you read the plan. On Windows, a home folder that itself lies on a network share makes the search for git clones blind (it says how many folders it could not read), and a symbolic link to a network share is resolved by Windows before the check can refuse it. The hash check on import compares the files with the marker
+stored in the same repository: it catches a damaged or partly edited repository, not someone who can write to the repository and rewrites the marker as well. A restored skill, agent, rule or hook is
+text and scripts that Claude then follows or can run, so import only a repository you made yourself. See [SECURITY.md](SECURITY.md#moving-the-claude-text-state-migrate).
