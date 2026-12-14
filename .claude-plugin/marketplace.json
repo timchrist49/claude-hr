@@ -34,7 +34,7 @@
     {
       "name": "hr-engineering",
       "source": "./plugins/hr-engineering",
-      "description": "OPTIONAL (profile engineering). Opt-in engineering workflow: eight role agents, nine manual-only skills and eight hooks that stay silent until a project is enrolled with claude-hr-ctl eng enroll.",
+      "description": "OPTIONAL (profile engineering). Opt-in engineering workflow: eight role agents, nine manual-only skills and nine hooks that stay silent until a project is enrolled with claude-hr-ctl eng enroll.",
       "version": "0.4.0",
       "category": "productivity",
       "keywords": [

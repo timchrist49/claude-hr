@@ -372,7 +372,7 @@ stays on its digest) and runs `pilot health`; `pilot rollback` restores the snap
 engineering plugin and keeps the new CLI). A journal written before each step, a lock, and a staged swap make an interrupted apply
 recoverable (the next run, or rollback, finishes or undoes it), a repeated apply a no-op, and user configuration untouched. The
 self-updater follows `vX.Y.Z` tags only, so a `worker-v9-pilot-N` name stays isolated. Project changes are reverted with Git,
-independently of the session profile. The candidate release notes are the 0.4.0 section of `CHANGELOG.md` and the package's
+independently of the session profile. The release notes are the 0.4.0 section of `CHANGELOG.md` and the package's
 `PILOT.md`; both carry the tested preview, apply, health and rollback commands. The token and latency budget for the live
 comparison is agreed with the owner before any comparison (a live item). After a rollback to a claude-hr older than 0.4.0, a
 `.claude/hr-verify.toml` that uses the keys of section 2 is refused until the keys are removed (it fails closed; the trust hash

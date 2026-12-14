@@ -5,9 +5,10 @@
 changed during an interruption and what to do next.** It replaces the v8 worker add-on: its ledger,
 routing, model evidence, hooks, agents and skills are ported (module map and "what happened to the v8 worker" in
 [ENGINEERING.md](docs/ENGINEERING.md)), and the two things its own tests did not catch are fixed and tested by name: a green unit
-test no longer hides a failed archive build, and a second clone recovers the first clone's objective and next action. Nothing
-changes for a machine that does not install the plugin and does not enroll a project; the `standard` profile and every existing
-command behave as before.
+test no longer hides a failed archive build, and a second clone recovers the first clone's objective and next action. A machine
+that does not install the plugin and does not enroll a project gets no new plugin, hook, agent, skill, timer, network call or per-prompt
+cost, and its existing commands behave as before; the one change on disk is that the managed `settings.json` gains 14 `ask` rules for the
+new `claude-hr-ctl eng` verbs (a backup is taken first).
 - **`hr-engineering` (new plugin, profile `engineering` only).** Eight role agents (scout, requirements-analyst, planner, plan-reviewer,
   reviewer, architect, builder, tester; only the last two may edit or run commands), nine manual skills, nine hooks. About 400
   always-on tokens for the roles when installed (`footprint` shows about 990 because it also counts the up-to-600-token session-start brief that
@@ -18,7 +19,8 @@ command behave as before.
 - **Evidence tied to content.** A check counts only when it passed, on the same content fingerprint (not the commit id), for the same
   criterion text and recipe, was run in this clone, and its artifact is unchanged. Evidence from another clone is shown, never counted.
 - **A missing build blocks completion.** The recipe `.claude/hr-verify.toml` gains `kind` (lint, test, build, package, smoke, acceptance), `produces`,
-  `paths`, `needs` and `expect_stdout`; `eng work finish` refuses while a required check failed, never ran here, is stale, or its
+  `paths`, `needs` and `expect_stdout` (a literal `{out}` in a recipe command is now replaced by the check's output folder);
+  `eng work finish` refuses while a required check failed, never ran here, is stale, or its
   artifact changed; deleting the recipe after a check ran is the same refusal. Older claude-hr refuses a recipe that uses the new keys (it fails
   closed): see the rollback caveat in [OPERATIONS.md](docs/OPERATIONS.md#the-worker-pilot-package).
 - **One plan, a handoff, and a hotfix that does not lose the goal.** `docs/plans/<date>-<initiative>.md` with stable IDs, the original
