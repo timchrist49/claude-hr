@@ -20,6 +20,7 @@
     "K1",
     "K2",
     "K3",
+    "K4",
     "L1",
     "L2",
     "L3",
@@ -209,8 +210,8 @@
         {
           "key": "C4",
           "kind": "acceptance",
-          "req": "K3",
-          "text": "Nothing is pushed, tagged or released; the input ZIP is in no commit"
+          "req": "K4",
+          "text": "Publication stays inside the owner's authorization: a pull request merged only with green CI, no v0.4.0 tag and no VM rollout without a separate go-ahead, the input ZIP and the unredacted brief in no commit"
         }
       ],
       "delivery": {},
@@ -220,15 +221,24 @@
           "kind": "opened",
           "note": "Integrate the v9 engineering workflow into claude-hr 0.4.0 on a feature branch, local only: nine requirements, the end-to-end exercise, a versioned pilot package with tested install, verification and rollback commands",
           "seq": 1
+        },
+        {
+          "at": 1797218022,
+          "data": {
+            "revision": 2
+          },
+          "kind": "revised",
+          "note": "the owner authorized publication on 2026-12-14: the pull request and its merge; the tag and any VM rollout remain a separate decision (plan K4 supersedes K3)",
+          "seq": 2
         }
       ],
       "id": "V9",
       "issue": "",
-      "next_step": "Commit the candidate on feat/v9-engineering-workflow, run the Linux suite and the pilot sandbox installs from the commit, then report to the owner (publication and VM rollout need the owner's approval)",
+      "next_step": "Open the pull request for the 0.4.0 branch, wait for CI and merge only when it is green; do not tag v0.4.0 until the owner agrees (the tag updates every machine that follows releases); then roll out to one canary machine first",
       "objective": "Integrate the v9 engineering workflow into claude-hr 0.4.0 on a feature branch, local only: nine requirements, the end-to-end exercise, a versioned pilot package with tested install, verification and rollback commands",
       "plan": "docs/plans/2026-12-12-v9-engineering-workflow.md",
       "pr": "",
-      "revision": 1,
+      "revision": 2,
       "revisions": [
         {
           "at": 1797148544,
@@ -260,11 +270,42 @@
           ],
           "reason": "created",
           "revision": 1
+        },
+        {
+          "at": 1797218022,
+          "criteria": [
+            {
+              "key": "C1",
+              "kind": "acceptance",
+              "req": "V1",
+              "text": "A missing build blocks completion and a fresh clone recovers the goal and the next action after a hotfix (tests/test_eng_e2e.py)"
+            },
+            {
+              "key": "C2",
+              "kind": "test",
+              "req": "T1",
+              "text": "The repository suite passes on Windows and on Linux"
+            },
+            {
+              "key": "C3",
+              "kind": "acceptance",
+              "req": "P2",
+              "text": "The pilot package builds from the candidate commit with a stable digest and installs, passes health and rolls back in a sandbox"
+            },
+            {
+              "key": "C4",
+              "kind": "acceptance",
+              "req": "K4",
+              "text": "Publication stays inside the owner's authorization: a pull request merged only with green CI, no v0.4.0 tag and no VM rollout without a separate go-ahead, the input ZIP and the unredacted brief in no commit"
+            }
+          ],
+          "reason": "the owner authorized publication on 2026-12-14: the pull request and its merge; the tag and any VM rollout remain a separate decision (plan K4 supersedes K3)",
+          "revision": 2
         }
       ],
       "state": "active",
       "tree_label": ".",
-      "updated": 1797148544
+      "updated": 1797218022
     }
   ]
 }

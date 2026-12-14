@@ -63,7 +63,7 @@ def test_real_master_plan_parses_renders_byte_identical_and_has_no_blockers():
     plan = P.load_plan(REPO_ROOT, REAL_PLAN)
     text = (REPO_ROOT / REAL_PLAN).read_text(encoding="utf-8")
     assert plan.title.startswith("claude-hr v9")
-    assert plan.revision == 3 and len(plan.revisions) == 3
+    assert plan.revision == 5 and len(plan.revisions) == 5
     assert [d[0] for d in plan.deliverables] == [f"D{i}" for i in range(1, 15)]
     assert plan.capture_sha256 == REAL_CAPTURE
     assert (

@@ -5,7 +5,8 @@ owner: timchrist49
 initiative: v9-engineering-workflow
 objective: An enrolled project can always answer what was asked, what is missing, what passed, what changed and what to do next (docs/ENGINEERING.md)
 brief: docs/plans/briefs/2026-12-12-v9-build-plan.md@sha256:64e0e56118a97542176230391e7e536d6602d510ac449b3c5ac3bd407c2141a9
-plan_revision: 3
+plan_revision: 5
+scope_sha256: fdc7c1a97a12814c138a2c58dc697237dd77f4d8553a6301d0e993a5591877cf
 ---
 # Plan: claude-hr v9, the engineering workflow (hr-engineering)
 
@@ -81,7 +82,8 @@ rollback commands. Local build only.
 | V2 | A fresh clone recovers the original goal and the next action after a hotfix, demonstrated | D8 | V9-E2E | the step 2 and step 4 transcripts in the final report | done | steps 2 and 4 of `tests/test_eng_e2e.py`: a clean clone shows the original objective, all deliverables, the hotfix changes and the next check |
 | K1 | claudehr-omni and its routing variables are untouched and OmniRoute stays Planned | D4 | V9-GOV | test_omni_route_is_not_touched; nothing in src/claude_hr/eng writes a launcher or a provider variable | done | `test_omni_route_is_not_touched` in `tests/test_eng_gov.py`; `src/claude_hr/launcher.py` and `src/claude_hr/launchers.py` are unchanged against main |
 | K2 | Feature branch, the user's uv.lock change preserved as its own commit, launchers untouched, the ZIP in no commit | D3 | lead | git log on the branch; git ls-files lists nothing under build-inputs; src/claude_hr/launcher.py and launchers.py unchanged against main | done | the branch history (the uv.lock change of the owner is its own earlier commit); nothing under `build-inputs/` is tracked; `src/claude_hr/launcher.py` and `src/claude_hr/launchers.py` are unchanged against main |
-| K3 | Local only: no push, no pull request, no tag, no release, no VM rollout, no write to GitHub | D14 | lead | git remote and branch -r unchanged; no gh write command in the session; this repository's own hr-eng.toml leaves the GitHub destination empty; test children carry no GitHub token and an empty gh configuration | done | no push, pull request, tag or release was made; `[github] repo` of `.claude/hr-eng.toml` is empty |
+| K3 | Local only: no push, no pull request, no tag, no release, no VM rollout, no write to GitHub | D14 | lead | git remote and branch -r unchanged; no gh write command in the session; this repository's own hr-eng.toml leaves the GitHub destination empty; test children carry no GitHub token and an empty gh configuration | superseded | no push, pull request, tag or release was made; `[github] repo` of `.claude/hr-eng.toml` is empty |
+| K4 | Publication exactly as the owner authorized it on 2026-12-14: the feature branch, a pull request and its merge once CI is green; the v0.4.0 tag and any VM rollout only on the owner's separate go-ahead; the input ZIP and the unredacted brief are in no commit | D14 | lead | the pull request and its checks; `git ls-remote --tags origin` lists no v0.4.0 until the owner says so; `git ls-files` lists nothing under build-inputs and no unredacted brief | in-progress | |
 | T1 | The repository tests pass on Windows and on Linux | D6 | lead | the full suite from a clean export on Windows and under WSL Ubuntu (or the docker script when Docker runs) | in-progress | the full suite from a clean export on Windows and under WSL Ubuntu: reported out of band: the package and the suite runs are made from the candidate commit, so their digest and results cannot be written into a tracked file of it |
 | F1 | The candidate commit and the test results are reported | D9 | lead | the final report names the commit hash and the counts and commands of every suite run | in-progress | the final report names the candidate commit and the counts and commands of every suite |
 | F2 | Remaining blockers are reported, none hidden | D10 | lead | the final report lists open items from this plan | in-progress | the final report lists the remaining items; live checks L1 to L7 stay deferred |
@@ -141,8 +143,8 @@ rollback commands. Local build only.
   invented event as unknown (validator-level evidence; live delivery is L1).
 
 ## Next action
-Run the Linux suite and the pilot package's sandbox installs from the candidate commit, then report to the owner; publication and VM
-rollout wait for the owner's approval.
+Open the pull request, wait for CI and merge it only when it is green. The v0.4.0 tag is the owner's decision: it moves every machine
+that follows releases, so a canary machine goes first. The live items L1 to L7 need a live worker.
 
 ## Open questions
 - Whether the pilot installer should also support macOS (not required by the plan; Windows development and Linux workers only).
@@ -153,3 +155,5 @@ rollout wait for the owner's approval.
 | 1 | 2026-12-12 | initial capture of the request and the build plan | start of the build | D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 R1 R2 R3 R4 R5 R6 R7 R8 R9 S1 S2 S3 S4 S5 X1 X2 X3 X4 X5 V1 V2 K1 K2 T1 P1 P2 L1 L2 L3 L4 L5 L6 L7 | | |
 | 2 | 2026-12-13 | independent plan review and requirements analysis applied: rows for every captured deliverable, the dogfood step, the local-only rule, sharper acceptance; live items deferred with the owner's authorization | the reviewer found D1 D2 D9 D10 D14 unmapped and the live items without an acceptance | M1 M2 F1 F2 K3 X6 | | L1 L2 L3 L4 L5 L6 L7 (owner: request paragraphs 4 and 5) |
 | 3 | 2026-12-13 | second pass over the analyst's findings: release notes row, closing qualification pass, reattach and nudge behaviour, v8 test mapping, GitHub destination empty by default, pilot package digest out of band | the analyst found the pilot notes, the choice-before-write rule and the local-only guard without owner or test | P3 V9-QUALIFY | | |
+| 4 | 2026-12-14 | the brief is a redacted copy for publication; D2, L7, the plan's own text and M1 follow it; no requirement is added or removed | names and sizes that identify the owner's organisation must not be public (the unredacted original keeps its checksum with the owner) | | | |
+| 5 | 2026-12-14 | K3 (local only) is superseded by K4 (publication exactly as authorized) | the owner authorized publication on 2026-12-14 (pull request and merge); the tag and any VM rollout stay a separate decision | K4 | K3->K4 | |
