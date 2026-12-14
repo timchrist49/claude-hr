@@ -398,9 +398,11 @@ def test_packet_carries_names_not_contents(tmp_path):
     secret.parent.mkdir()
     secret.write_text("API_KEY = 'do-not-ship'\n", encoding="utf-8")
     facts = clean_facts()
-    facts["changed_files"] = [str(secret)]
+    # the repository-relative name, as the callers pass it: a name is clipped at 120 characters, and an absolute path under the temporary
+    # folder of macOS (/private/var/folders/...) is longer than that, which cut the file name off
+    facts["changed_files"] = [secret.relative_to(tmp_path).as_posix()]
     text = review_packet(facts)
-    assert "config.py" in text and "do-not-ship" not in text
+    assert "src/config.py" in text and "do-not-ship" not in text
 
 
 def test_packet_is_bounded_and_keeps_the_findings_first():
