@@ -21,14 +21,16 @@ The architecture is in [docs/ENGINEERING.md](../ENGINEERING.md) and
 ## Objective
 Integrate the v9 build plan into this repository on a feature branch: nine engineering requirements, the five implementation
 stages with their proof, the end-to-end release exercise, and a versioned pilot package with tested install, verification and
-rollback commands. Local build only.
+rollback commands. The branch and its pull request are published as the owner authorized on 2026-12-14 (K4); the v0.4.0 tag and
+any VM rollout are not.
 
 ## Scope
 - In: the package src/claude_hr/eng (standard library only), the hr-engineering plugin, claude-hr-ctl eng, claude-hr-hook eng, the
   repository initializer group, the verify-recipe extension (kind, produces, paths, needs, expect_stdout), the pilot package
   tooling, tests, docs, the version bump to 0.4.0, and enrolling this repository in its own workflow.
 - In: reuse of the v8 ledger, routing, model evidence, hooks, agents and skills, ported to this repository's conventions.
-- Out (accepted exclusions): publication, GitHub pushes, tags and releases; rollout to any VM; new OmniRoute infrastructure,
+- Out (accepted exclusions): publication beyond the feature branch and its pull request (K4), the v0.4.0 tag and release, rollout
+  to any VM; new OmniRoute infrastructure,
   cross-provider routing, VM consolidation and fleet-wide disaster recovery (all stay Planned); any change to the claudehr-omni
   launcher, its routing variables, credentials, proxy service or gateway VM; the v8 add-on pins (superseded by the admission rules
   of docs/ADDONS.md).
