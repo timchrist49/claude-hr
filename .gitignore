@@ -21,3 +21,7 @@ CLAUDE.local.md
 .idea/
 .DS_Store
 Thumbs.db
+# the worker packages and build inputs that arrive as archives are never part of a commit
+build-inputs/*.zip
+build-inputs/*.tar.gz
+claude-hr-worker-v*-pilot-*.tar.gz*

@@ -377,6 +377,13 @@ _READ_VERB = re.compile(
 _COMMENT = ("#", "//", "REM ", "rem ", "::", "--", "*")
 # claude-hr's own hook binary is not a plugin file, but its contract is known: silent unless it blocks (stderr reason).
 _OWN_HOOK = re.compile(r"(?<![\w-])claude-hr-hook(?![\w-])")
+# The exception is the hr-engineering plugin's `eng start` and `eng prompt`: they print context, but only in a project that
+# enrolled itself (.claude/hr-eng.toml) and only a bounded text (docs/ENGINEERING.md, section 8: at most 2400 characters at
+# SessionStart, one short line per prompt). The size therefore comes from that contract, not from a file. Every other `eng`
+# event (checkpoint, dispatch, observe, stop) stays silent unless it blocks, like the rest of claude-hr-hook.
+_ENG_CONTEXT_HOOK = re.compile(r"(?<![\w-])claude-hr-hook[ \t]+eng[ \t]+(?:start|prompt)(?![\w-])")
+_ENG_START_TOKENS = 600
+_ENG_BOUNDED = "enrolled projects only, bounded"
 
 
 def _split_command(cmd: str) -> list[str]:
@@ -434,6 +441,8 @@ class _Inspected:
     command: str
     files: list[Path]
     texts: list[str]
+    # claude-hr's own `eng start` / `eng prompt` hook: enrolled projects only, a bounded text
+    bounded: bool = False
 
 
 def _emits_context(text: str) -> bool:
@@ -455,14 +464,15 @@ def _inspect_command(base: Path, command: str) -> _Inspected:
             if f.parent not in dirs:
                 dirs.append(f.parent)
     texts = [t for t in (_read_text(f, _MAX_SCRIPT) for f in files) if t is not None]
+    bounded = bool(_ENG_CONTEXT_HOOK.search(command))
     # the command line itself counts too: `cat "${CLAUDE_PLUGIN_ROOT}/NOTES.md"` needs no script file
-    if any(_emits_context(t) for t in [command, *texts]):
+    if bounded or any(_emits_context(t) for t in [command, *texts]):
         verdict: bool | None = True
     elif texts or _OWN_HOOK.search(command):
         verdict = False
     else:
         verdict = None
-    return _Inspected(verdict, command, files, texts)
+    return _Inspected(verdict, command, files, texts, bounded)
 
 
 def _resolve_md(base: Path, raw: str, dirs: list[Path]) -> Path | None:
@@ -507,6 +517,8 @@ def _scan_hooks(base: Path, manifest: dict, fp: PluginFootprint) -> None:
     uninspectable: dict[str, None] = {}
     # context-capable event -> markdown files it injects
     inject_files: dict[str, dict[Path, None]] = {}
+    bounded: dict[str, None] = {}  # events with claude-hr's own eng start/prompt hook
+    unbounded: dict[str, None] = {}  # events with any other hook that injects
     other_context: dict[str, None] = {}
     procs: dict[str, int] = {}
     model_hooks = 0
@@ -532,6 +544,7 @@ def _scan_hooks(base: Path, manifest: dict, fp: PluginFootprint) -> None:
                 uninspectable[h.event] = None
             elif ins.verdict:
                 files = inject_files.setdefault(h.event, {})
+                (bounded if ins.bounded else unbounded)[h.event] = None
                 for f in _injected_markdown(base, ins):
                     files[f] = None
         elif ins.verdict:
@@ -546,7 +559,15 @@ def _scan_hooks(base: Path, manifest: dict, fp: PluginFootprint) -> None:
     for event, files in inject_files.items():
         once = event == "SessionStart"
         suffix = "" if once else " each time it fires"
-        if not files:
+        if event in bounded:
+            if once:
+                fp.notes.append(
+                    f"{event} hook injects about {_ENG_START_TOKENS} tokens at most ({_ENG_BOUNDED})"
+                )
+                fp.injected_tokens_est += _ENG_START_TOKENS
+            else:
+                fp.notes.append(f"{event} hook can add one short line{suffix} ({_ENG_BOUNDED})")
+        if event in unbounded and not files:
             fp.notes.append(f"{event} hook can inject context{suffix} (size not measurable)")
         for f in files:
             if f not in sizes:

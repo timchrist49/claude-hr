@@ -1284,6 +1284,7 @@ def recipe_lines(
     from . import verify
 
     lines: list[str] = []
+    uses_out = False
     fast = list(recipe.fast)
     gate_tier = "full" if gate_tier == "full" and recipe.full else "fast"
     if root is not None and views is None:
@@ -1304,11 +1305,46 @@ def recipe_lines(
                 f"  [{tier} {n}] {verify.safe_text(c.name)}: {verify.command_line(c)}"
                 f"   ({limit}, cwd {verify.safe_text(c.cwd)}){repeat}"
             )
+            extra = _engineering_keys_line(c)
+            if extra:
+                lines.append(extra)
+            uses_out = uses_out or verify.uses_out(c)
             if views and not same:
                 lines += _body_lines(views.get((tier, n), []), "      ")
+    if uses_out:
+        lines.append(
+            "  note: {out} is replaced by a private output folder that is created for each run"
+        )
     for note in getattr(recipe, "notes", None) or []:
         lines.append(f"  note: {verify.safe_text(str(note)[:300])}")
     return lines
+
+
+def _engineering_keys_line(check) -> str:
+    """The optional recipe keys of the engineering workflow, as one line under the check ("" when it sets none).
+
+    The trust hash covers the whole file, so what a person approves must show these too: `kind` and `produces` say
+    what the check claims to prove and where it writes, `paths` and `needs` say when it runs, `expect_stdout` says what
+    makes it pass. Every value goes through verify.safe_text like the rest of the listing."""
+    from . import verify
+
+    parts = []
+    if check.kind:
+        parts.append(f"kind {verify.safe_text(check.kind)}")
+    if check.produces:
+        parts.append(f"produces {verify.safe_text(check.produces)}")
+    if check.paths:
+        parts.append(
+            "runs when a change touches " + ", ".join(verify.safe_text(p) for p in check.paths)
+        )
+    if check.needs:
+        parts.append("needs " + ", ".join(verify.safe_text(n) for n in check.needs))
+    if check.expect_stdout is not None:
+        want = verify.safe_text(check.expect_stdout)
+        if len(want) > 120:
+            want = want[:120] + "..."
+        parts.append(f"passes only if stdout is {want!r}")
+    return ("      also: " + "; ".join(parts)) if parts else ""
 
 
 def _start_differs(start, root) -> bool:

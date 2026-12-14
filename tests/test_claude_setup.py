@@ -192,6 +192,14 @@ def test_baseline_lean_defaults_for_the_dev_workflow(sandbox):
     assert (
         "Bash(claude-hr-ctl verify enable*)" in ask and "Bash(claude-hr ctl verify enable*)" in ask
     )
+    for verb in (
+        "lesson promote", "lesson share", "tidy apply", "review record", "pilot apply", "pilot rollback",
+        "check record",
+    ):  # fmt: skip
+        # the engineering workflow: what a person approves is not approved by a broad allow rule
+        assert (
+            f"Bash(claude-hr-ctl eng {verb}*)" in ask and f"Bash(claude-hr ctl eng {verb}*)" in ask
+        )
     deny = doc["permissions"]["deny"]  # the trust record and gate counters are not Claude's to edit
     assert "Edit(~/.claude-hr/state/**)" in deny and "Write(~/.claude-hr/state/**)" in deny
     assert "Read(~/.ssh/**)" in deny  # next to, not instead of, the secret-read rules

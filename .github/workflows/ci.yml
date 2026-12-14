@@ -43,6 +43,7 @@ jobs:
           npm install --global @anthropic-ai/claude-code
           claude plugin validate plugins/hr-core
           claude plugin validate plugins/hr-gates
+          claude plugin validate plugins/hr-engineering
           claude plugin validate .
 
   linux-e2e:

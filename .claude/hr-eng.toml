@@ -1,0 +1,40 @@
+# claude-hr engineering workflow: project configuration (docs/ENGINEERING.md).
+# Reviewed like code: keep it covered by CODEOWNERS. No secrets, tokens or model settings for Claude Code here.
+schema = 1
+
+[project]
+client = "claude-setup"
+objective = ""
+
+[layout]
+plans = "docs/plans"
+decisions = "docs/decisions"
+handoff = "docs/handoff"
+lessons = "docs/lessons"
+entry = "CLAUDE.md"
+
+# Empty: nothing in the workflow talks to GitHub. Set OWNER/NAME to enable `eng sync`.
+[github]
+repo = ""
+
+[evidence]
+ignore = ["docs/handoff", "docs/plans", "docs/lessons", "docs/decisions"]
+
+[providers]
+allow = ["anthropic", "headroom"]
+
+[tools]
+deny = []
+
+[models]
+fable = "auto"
+
+[models.fallback]
+
+# A pin is evidence to compare against, never written into a settings file.
+[models.pins]
+
+[budget]
+max_failed_hypotheses = 3
+max_escalations = 2
+max_parallel = 3

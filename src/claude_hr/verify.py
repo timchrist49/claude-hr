@@ -9,6 +9,16 @@ environment, a timeout that kills the whole process tree, and a cap on how often
 Everything a hook calls (`gate`, `fingerprint`, `test_weakening`, `is_trusted`) fails open: no exception escapes, the
 worst case is that nothing is checked. Heavy imports (subprocess, tomllib, hashlib) are lazy, a hook that skips
 early never pays for them.
+
+Recipe keys of the engineering workflow (docs/ENGINEERING.md section 2). Besides name, argv, timeout_s and cwd a check
+may carry `kind` (RECIPE_KINDS), `produces` (a repo-relative path, `{out}` or `{out}/...`), `paths` (1-20 globs: the
+check applies only to a change that touches one, see applies()), `needs` (names of EARLIER checks of the same tier) and
+`expect_stdout` (after exit 0 the trimmed standard output must equal it). They are data: nothing new is executed, and a
+recipe that uses none of them parses, renders, hashes and runs exactly as before. An older claude-hr refuses a recipe
+that uses them (unknown keys fail closed). The only placeholder is the exact five characters `{out}`, expanded in argv
+items by plain string replacement (expand_out) to the run's output folder: run(out_dir=...) or, when none is given, a
+fresh private temporary folder removed after the run. Public helpers for the later artifact checks: expand_out,
+applies, artifact_path, artifact_sha256.
 """
 
 from __future__ import annotations
@@ -22,7 +32,8 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .jsonio import JsonFileError, atomic_write_text, read_json
@@ -63,6 +74,15 @@ NOTE_CANNOT_START = "cannot start"
 # must not cost more than a normal one), and the whole scan stops after this many seconds
 _MAX_LINE = 2000
 _ADVISORY_BUDGET_S = 5.0
+# the optional keys of docs/ENGINEERING.md section 2; RECIPE_KINDS mirrors claude_hr.eng.model.CHECK_KINDS (a test
+# keeps them equal) without importing the eng package on the end-of-turn path
+RECIPE_KINDS = ("lint", "test", "build", "package", "smoke", "acceptance")
+OUT_TOKEN = "{out}"
+MAX_PATHS = 20
+MAX_PATH_CHARS = 1024
+MAX_EXPECT_CHARS = 2000
+EXPECT_STDOUT_BYTES = 64 * 1024  # standard output kept whole for an expect_stdout comparison
+NOTE_STDOUT_MISMATCH = "stdout did not match"
 
 
 class VerifyConfigError(ValueError):
@@ -75,6 +95,12 @@ class Check:
     argv: list[str]
     timeout_s: int = 120
     cwd: str = "."
+    # the optional keys of docs/ENGINEERING.md section 2; the defaults mean "not set" and render as nothing
+    kind: str = ""
+    produces: str = ""
+    paths: tuple[str, ...] = ()
+    needs: tuple[str, ...] = ()
+    expect_stdout: str | None = None  # None: not set ("" expects no output at all)
 
 
 @dataclass
@@ -97,6 +123,8 @@ class CheckResult:
     timed_out: bool = False
     clamped: bool = False  # timed out because the overall budget cut its own limit short: inconclusive, not a failure
     launch_failed: bool = False  # the process never started (tool missing, bad cwd): a setup problem, not a code failure
+    # why a check that exited 0 still failed (NOTE_STDOUT_MISMATCH ...); empty otherwise
+    note: str = ""
 
     @property
     def ok(self) -> bool:
@@ -142,7 +170,9 @@ def config_path(root: Path) -> Path:
     return Path(root) / ".claude" / CONFIG_NAME
 
 
-_CHECK_KEYS = {"name", "argv", "timeout_s", "cwd"}
+_BASE_KEYS = ("name", "argv", "timeout_s", "cwd")
+_NEW_KEYS = ("kind", "produces", "paths", "needs", "expect_stdout")
+_CHECK_KEYS = set(_BASE_KEYS + _NEW_KEYS)
 # Characters that only make sense to a shell. A real executable is never called `a && b`; seeing one means the
 # author wrote a command line where an argv list belongs, which would silently not do what they meant.
 _SHELL_META = frozenset(';&|<>$`"*?\n\r\0')
@@ -196,7 +226,10 @@ def _validate_check(tier: str, index: int, raw: object, root: Path) -> Check:
         _fail(where, "must be a table (use [[fast]] / [[full]] headers)")
     extra = sorted(set(raw) - _CHECK_KEYS)
     if extra:
-        _fail(where, f"unknown key(s) {extra!r}; allowed: name, argv, timeout_s, cwd")
+        label = raw.get("name")
+        if isinstance(label, str) and label.strip() and label.isprintable() and len(label) <= 60:
+            where = f"{where} ({label.strip()!r})"
+        _fail(where, f"unknown key(s) {extra!r}; allowed: {', '.join(_BASE_KEYS + _NEW_KEYS)}")
     name = raw.get("name")
     if not isinstance(name, str) or not name.strip() or len(name) > 60 or not name.isprintable():
         _fail(where, "name must be 1-60 printable characters")
@@ -226,7 +259,114 @@ def _validate_check(tier: str, index: int, raw: object, root: Path) -> Check:
         _resolve_cwd(root, cwd)
     except VerifyConfigError as exc:
         _fail(where, str(exc))
-    return Check(name.strip(), list(argv), timeout, cwd)
+    name = name.strip()
+    if not any(key in raw for key in _NEW_KEYS):
+        return Check(name, list(argv), timeout, cwd)
+    return Check(name, list(argv), timeout, cwd, **_validate_new_keys(f"{where} ({name!r})", raw))
+
+
+def _path_problem(text: object, what: str) -> str | None:
+    """Why `text` is not a safe repo-relative path or glob, None when it is. One canonical form: forward slashes."""
+    if not isinstance(text, str) or not text:
+        return f"{what} must be a non-empty string"
+    if len(text) > MAX_PATH_CHARS:
+        return f"{what} is longer than {MAX_PATH_CHARS} characters"
+    if not text.isprintable() or text != text.strip():
+        return f"{what} {safe_text(text)!r} has control characters or leading/trailing whitespace"
+    if "\\" in text:
+        return f"{what} {text!r} must use forward slashes"
+    win, posix = PureWindowsPath(text), PurePosixPath(text)
+    if win.is_absolute() or win.drive or win.root or posix.is_absolute():
+        return f"{what} {text!r} must be relative to the repository root"
+    if ".." in posix.parts:
+        return f"{what} {text!r} must not contain '..'"
+    if str(posix) == ".":
+        return f"{what} {text!r} names the repository root itself"
+    return None
+
+
+def produces_problem(value: object) -> str | None:
+    """Why `value` is not a valid `produces`, None when it is: `{out}`, `{out}/<relative path>` or a repo-relative
+    path. The token is allowed only as that prefix: a recipe cannot place an artifact anywhere but in the run's
+    output folder or inside the repository."""
+    if not isinstance(value, str):
+        return "produces must be a string"
+    if value == OUT_TOKEN:
+        return None
+    rest = value[len(OUT_TOKEN) + 1 :] if value.startswith(OUT_TOKEN + "/") else value
+    if OUT_TOKEN in rest:
+        return f"produces {value!r} may use {OUT_TOKEN} only as its first component"
+    return _path_problem(rest, "produces")
+
+
+def _validate_new_keys(where: str, raw: dict) -> dict:
+    """The optional keys of one check, validated (needs only for its form: the tier checks the names)."""
+    out: dict = {}
+    if "kind" in raw:
+        kind = raw["kind"]
+        if not isinstance(kind, str) or kind not in RECIPE_KINDS:
+            _fail(where, f"kind must be one of {', '.join(RECIPE_KINDS)} (got {kind!r})")
+        out["kind"] = kind
+    if "produces" in raw:
+        problem = produces_problem(raw["produces"])
+        if problem:
+            _fail(where, problem)
+        out["produces"] = raw["produces"]
+    if "paths" in raw:
+        globs = raw["paths"]
+        if not isinstance(globs, list) or not 1 <= len(globs) <= MAX_PATHS:
+            _fail(where, f'paths must be a list of 1 to {MAX_PATHS} globs, e.g. paths = ["src/**"]')
+        for i, glob in enumerate(globs):
+            problem = _path_problem(glob, f"paths[{i}]")
+            if problem is None and OUT_TOKEN in glob:
+                problem = f"paths[{i}] {glob!r}: {OUT_TOKEN} is allowed only in argv and produces"
+            if problem is None:
+                glob_issue = _glob_problem(glob)
+                problem = f"paths[{i}] {glob_issue}" if glob_issue else None
+            if problem:
+                _fail(where, problem)
+        out["paths"] = tuple(globs)
+    if "needs" in raw:
+        needs = raw["needs"]
+        if not isinstance(needs, list) or len(needs) > MAX_CHECKS:
+            _fail(where, f"needs must be a list of at most {MAX_CHECKS} check names")
+        for i, need in enumerate(needs):
+            if not isinstance(need, str) or not need.strip():
+                _fail(where, f"needs[{i}] must be the name of an earlier check")
+        if len(set(needs)) != len(needs):
+            _fail(where, "needs names a check twice")
+        out["needs"] = tuple(needs)
+    if "expect_stdout" in raw:
+        expect = raw["expect_stdout"]
+        if not isinstance(expect, str) or len(expect) > MAX_EXPECT_CHARS:
+            _fail(where, f"expect_stdout must be a string of at most {MAX_EXPECT_CHARS} characters")
+        if "\0" in expect or OUT_TOKEN in expect:
+            _fail(
+                where,
+                f"expect_stdout must not contain a NUL character or {OUT_TOKEN} (it is never expanded there)",
+            )
+        out["expect_stdout"] = expect
+    return out
+
+
+def _check_needs(tier: str, checks: list[Check]) -> None:
+    """Every need names a check listed EARLIER in the same tier: unknown names, forward references and cycles (which
+    need a forward reference) are refused, so the order of the tier is always an order the needs can run in."""
+    for index, chk in enumerate(checks):
+        earlier = {c.name for c in checks[:index]}
+        for need in chk.needs:
+            if need in earlier and need != chk.name:
+                continue
+            where = f"[[{tier}]] #{index + 1} ({chk.name!r})"
+            if need == chk.name:
+                _fail(where, f"needs {need!r}: a check cannot need itself")
+            if any(c.name == need for c in checks[index + 1 :]):
+                _fail(
+                    where,
+                    f"needs {need!r}, which is listed after it (a forward reference or a cycle); "
+                    "a check may only need checks listed before it",
+                )
+            _fail(where, f"needs {need!r}, which is not a check of [[{tier}]] (unknown name)")
 
 
 def _parse(data: bytes, root: Path, source: str) -> Recipe:
@@ -255,6 +395,7 @@ def _parse(data: bytes, root: Path, source: str) -> Recipe:
                 f"{CONFIG_NAME}: at most {MAX_CHECKS} checks per tier ({tier} has {len(items)})"
             )
         tiers[tier] = [_validate_check(tier, i, raw, root) for i, raw in enumerate(items)]
+        _check_needs(tier, tiers[tier])
     return Recipe(tiers["fast"], tiers["full"], source)
 
 
@@ -400,6 +541,23 @@ _HEADER = """\
 """
 
 
+def _render_new_keys(chk: Check) -> list[str]:
+    """The optional keys that are set, in the documented order; nothing for a check that uses none (so an existing
+    recipe renders byte for byte as before) and a rewrite never drops one."""
+    lines = []
+    if chk.kind:
+        lines.append(f"kind = {_toml_str(chk.kind)}")
+    if chk.produces:
+        lines.append(f"produces = {_toml_str(chk.produces)}")
+    if chk.paths:
+        lines.append(f"paths = [{', '.join(_toml_str(p) for p in chk.paths)}]")
+    if chk.needs:
+        lines.append(f"needs = [{', '.join(_toml_str(n) for n in chk.needs)}]")
+    if chk.expect_stdout is not None:
+        lines.append(f"expect_stdout = {_toml_str(chk.expect_stdout)}")
+    return lines
+
+
 def render_toml(r: Recipe, header: str | None = None) -> str:
     """The exact text `verify init --write` puts in `.claude/hr-verify.toml`.
 
@@ -428,6 +586,7 @@ def render_toml(r: Recipe, header: str | None = None) -> str:
                 f"argv = [{', '.join(_toml_str(a) for a in chk.argv)}]",
                 f"timeout_s = {int(chk.timeout_s)}",
                 f"cwd = {_toml_str(chk.cwd)}",
+                *_render_new_keys(chk),
                 "",
             ]
         if checks:
@@ -443,6 +602,229 @@ def command_line(check: Check) -> str:
     import shlex
 
     return safe_text(shlex.join(check.argv))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the recipe keys of the engineering workflow: {out}, paths, artifacts
+# ---------------------------------------------------------------------------------------------------------------
+def expand_out(argv_or_text: list[str] | tuple[str, ...] | str, out_dir: Path | str):
+    """Every occurrence of the exact five characters `{out}` replaced by `out_dir`; nothing else changes.
+
+    A plain str.replace (no shell, no str.format): `{outer}`, `{ out }`, `{0}` and `{{x}}` stay literal, while
+    `{out}x` and `--dest={out}/a.zip` are expanded because they contain the token. A list (or tuple) gives a new list,
+    a string a string."""
+    target = str(out_dir)
+    if isinstance(argv_or_text, str):
+        return argv_or_text.replace(OUT_TOKEN, target)
+    return [item.replace(OUT_TOKEN, target) for item in argv_or_text]
+
+
+def uses_out(check: Check) -> bool:
+    """Whether the check needs the run's output folder (the token in an argv item or in produces)."""
+    return any(OUT_TOKEN in item for item in check.argv) or check.produces.startswith(OUT_TOKEN)
+
+
+MAX_GLOB_DOUBLE_STARS = 2
+MAX_GLOB_WILDCARDS = 8  # `*` and `?` characters together (`**` counts two)
+
+
+def _glob_tokens(glob: str) -> list[tuple[str, str]]:
+    # The rules of claude_hr.eng.fingerprint.matches, kept here so the end-of-turn path never imports the eng package
+    # (a test keeps the two in step). Anchored at the repository root: `*` and `?` stay inside one folder, `**/` is
+    # zero or more folders, any other `**` crosses folders (so `dir/**` is the whole subtree), `[...]` is a character
+    # class, everything else is literal. Tokens: (kind, regex text), kind star / dstar / dslash / one / cls / lit.
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(glob):
+        ch = glob[i]
+        if glob.startswith("**/", i):
+            out.append(("dslash", "(?:.*/)?"))
+            i += 3
+        elif glob.startswith("**", i):
+            out.append(("dstar", ".*"))
+            i += 2
+        elif ch == "*":
+            out.append(("star", "[^/]*"))
+            i += 1
+        elif ch == "?":
+            out.append(("one", "[^/]"))
+            i += 1
+        elif ch == "[" and glob.find("]", i + 2) != -1:
+            end = glob.find("]", i + 2)
+            body = glob[i + 1 : end]
+            negate = body[:1] in ("!", "^")
+            body = body[1:] if negate else body
+            cls = "".join("\\" + c if c in "\\^]" else c for c in body)
+            out.append(("cls", ("[^/" if negate else "[") + cls + "]"))
+            i = end + 1
+        else:
+            out.append(("lit", re.escape(ch)))
+            i += 1
+    return out
+
+
+@lru_cache(maxsize=256)
+def _glob_regex(glob: str) -> re.Pattern[str]:
+    """The glob as one regex (see _glob_tokens). Raises re.error for a class the engine refuses (`[z-a]`)."""
+    return re.compile("".join(text for _, text in _glob_tokens(glob)), re.DOTALL)
+
+
+def _glob_problem(glob: str) -> str | None:
+    """Why a recipe glob is refused (too many wildcards, a class that does not compile), None when it is fine."""
+    if glob.count("**") > MAX_GLOB_DOUBLE_STARS:
+        return f"{glob!r} has more than {MAX_GLOB_DOUBLE_STARS} '**'"
+    if glob.count("*") + glob.count("?") > MAX_GLOB_WILDCARDS:
+        return f"{glob!r} has more than {MAX_GLOB_WILDCARDS} wildcards ('*' and '?')"
+    try:
+        _glob_regex(_norm_rel(glob))
+    except re.error as exc:
+        return f"{glob!r} is not a valid glob ({exc})"
+    return None
+
+
+def _dp_match(tokens: list[tuple[str, str]], extra: list, s: str) -> bool:
+    # Glob matching without backtracking, O(len(tokens) * len(s)): a recipe is repository-controlled, so a pattern
+    # such as `*a*a*a*a*b` must not keep the end-of-turn hook busy for minutes on a long name.
+    n = len(s)
+    nxt = [False] * (n + 1)
+    nxt[n] = True
+    for index in range(len(tokens) - 1, -1, -1):
+        kind = tokens[index][0]
+        cur = [False] * (n + 1)
+        if kind == "star":
+            cur[n] = nxt[n]
+            for j in range(n - 1, -1, -1):
+                cur[j] = nxt[j] or (s[j] != "/" and cur[j + 1])
+        elif kind == "dstar":
+            cur[n] = nxt[n]
+            for j in range(n - 1, -1, -1):
+                cur[j] = nxt[j] or cur[j + 1]
+        elif kind == "dslash":
+            seen = False
+            for j in range(n, -1, -1):
+                if j < n and s[j] == "/" and nxt[j + 1]:
+                    seen = True
+                cur[j] = nxt[j] or seen
+        else:
+            arg = extra[index]
+            for j in range(n):
+                if not nxt[j + 1]:
+                    continue
+                ch = s[j]
+                if kind == "one":
+                    cur[j] = ch != "/"
+                elif kind == "lit":
+                    cur[j] = ch == arg
+                else:
+                    cur[j] = arg.fullmatch(ch) is not None
+        nxt = cur
+    return nxt[0]
+
+
+@lru_cache(maxsize=256)
+def _glob_matcher(glob: str):
+    # At most two variable-length parts: the regex (at worst quadratic). More: _dp_match. Not compilable: no match.
+    try:
+        regex = _glob_regex(glob)
+    except re.error:
+        return lambda _s: False
+    tokens = _glob_tokens(glob)
+    if sum(1 for kind, _ in tokens if kind in ("star", "dstar", "dslash")) <= 2:
+        return lambda s: regex.fullmatch(s) is not None
+    extra = [
+        re.compile(text, re.DOTALL) if kind == "cls" else (text[-1] if kind == "lit" else None)
+        for kind, text in tokens
+    ]
+    head, tail = _literal_ends(glob)
+    return lambda s: s.startswith(head) and s.endswith(tail) and _dp_match(tokens, extra, s)
+
+
+def _literal_ends(glob: str) -> tuple[str, str]:
+    """The characters before the first wildcard and after the last one: a path without them cannot match, which a cheap
+    test settles before the pattern is matched character by character (the same rule as eng/fingerprint.py)."""
+    marks = [i for i, c in enumerate(glob) if c in "*?[]"]
+    if not marks:
+        return glob, ""
+    first = marks[0]
+    head, tail = glob[:first], glob[marks[-1] + 1 :]
+    if glob.startswith("**", first):
+        head = head.rstrip("/")  # `a/**/b` also matches `a/b`: the slash may be shared
+    if glob[marks[-1]] == "*":
+        tail = tail.lstrip("/")
+    return head, tail
+
+
+def _norm_rel(path: str) -> str:
+    text = path.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.rstrip("/")
+
+
+def path_matches(path: str, glob: str) -> bool:
+    """`path` (repo-relative, either slash) against one recipe glob; see _glob_tokens for the rules. A glob that does
+    not compile matches nothing."""
+    pattern = _norm_rel(glob)
+    return bool(pattern) and _glob_matcher(pattern)(_norm_rel(path))
+
+
+def applies(check: Check, changed_paths: Collection[str] | Iterator[str]) -> bool:
+    """True when the check has no `paths` (it always applies) or a changed path matches one of its globs."""
+    if not check.paths:
+        return True
+    return any(path_matches(p, g) for p in changed_paths for g in check.paths)
+
+
+def _inside(base: str, target: str) -> bool:
+    try:
+        b, t = os.path.normcase(base), os.path.normcase(target)
+        return os.path.commonpath([b, t]) == b
+    except ValueError:  # another drive
+        return False
+
+
+def artifact_path(root: Path, produces: str, out_dir: Path | str | None) -> Path | None:
+    """Where `produces` points for this run: inside `out_dir` for the `{out}` forms, inside `root` otherwise. None when
+    it is invalid, needs an out_dir that was not given, or resolves (through a link) outside its base folder."""
+    if produces_problem(produces) is not None or not produces:
+        return None
+    if produces.startswith(OUT_TOKEN):
+        if out_dir is None:
+            return None
+        base, rel = str(out_dir), produces[len(OUT_TOKEN) + 1 :]
+    else:
+        base, rel = str(root), produces
+    candidate = Path(base) / rel if rel else Path(base)
+    if not _inside(os.path.realpath(base), os.path.realpath(candidate)):
+        return None
+    return candidate
+
+
+def artifact_sha256(path: Path | str) -> str | None:
+    """The sha256 of a regular file's bytes, read in chunks; None when it is missing, not a regular file, unreadable,
+    or a symbolic link (or junction) whose target is outside the link's own folder. Never raises."""
+    import hashlib
+
+    try:
+        p = os.path.abspath(os.fspath(path))
+        if _is_link(Path(p)):
+            folder = os.path.realpath(os.path.dirname(p))
+            if not _inside(folder, os.path.realpath(p)):
+                return None
+        if not stat.S_ISREG(os.stat(p).st_mode):
+            return None
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1024 * 1024):
+                digest.update(chunk)
+        finally:
+            os.close(fd)
+        return digest.hexdigest()
+    except (OSError, ValueError):
+        return None
 
 
 class ConfigExists(VerifyConfigError):
@@ -801,6 +1183,7 @@ class _Tail:
         import threading
 
         self._buf = bytearray()
+        self.total = 0  # bytes read in all, so a caller knows whether data() is the whole stream
         self.thread = threading.Thread(target=self._pump, args=(stream,), daemon=True)
         self.thread.start()
 
@@ -813,6 +1196,7 @@ class _Tail:
                 if not chunk:
                     return
                 self._buf += chunk
+                self.total += len(chunk)
                 if len(self._buf) > 2 * self._KEEP:
                     del self._buf[: -self._KEEP]
         except (OSError, ValueError):
@@ -1126,6 +1510,7 @@ def _run_one(
     kwargs: dict = (
         {"creationflags": _NO_WINDOW | _NEW_GROUP} if _WIN else {"start_new_session": True}
     )
+    expect = chk.expect_stdout
     try:
         proc = subprocess.Popen(
             argv,
@@ -1133,7 +1518,8 @@ def _run_one(
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            # expect_stdout compares standard output alone: only then is stderr read on a pipe of its own
+            stderr=subprocess.STDOUT if expect is None else subprocess.PIPE,
             **kwargs,
         )
     except FileNotFoundError:
@@ -1142,6 +1528,7 @@ def _run_one(
         return refused(126, f"could not start {chk.argv[0]}: {exc}")
     job = _Job(proc) if _WIN else None
     tail = _Tail(proc.stdout)
+    err_tail = _Tail(proc.stderr) if expect is not None else None
     timed_out = False
     restore_signals = _exit_when_terminated()
     try:
@@ -1163,14 +1550,56 @@ def _run_one(
     # a grandchild that outlives the check may keep the pipe open: do not wait for EOF forever
     tail.thread.join(2.0 if timed_out else 1.0)
     rc = 124 if timed_out else proc.returncode
-    return CheckResult(
+    if err_tail is None:
+        return CheckResult(
+            chk.name,
+            list(chk.argv),
+            rc,
+            time.monotonic() - t0,
+            _tail_text(tail.data()),
+            timed_out=timed_out,
+            clamped=timed_out and clamped,
+        )
+    err_tail.thread.join(1.0)
+    raw = tail.data()
+    sep = b"\n" if raw and not raw.endswith(b"\n") else b""
+    res = CheckResult(
         chk.name,
         list(chk.argv),
         rc,
         time.monotonic() - t0,
-        _tail_text(tail.data()),
+        _tail_text(
+            raw + sep + err_tail.data()
+        ),  # stdout, then stderr: the order between them is lost
         timed_out=timed_out,
         clamped=timed_out and clamped,
+    )
+    if rc == 0:
+        mismatch = _stdout_mismatch(raw, tail.total, tail.thread.is_alive(), expect)
+        if mismatch:
+            res.rc = 1
+            res.note = mismatch
+            res.output = mismatch + ("\n" + res.output if res.output else "")
+    return res
+
+
+def _trimmed(text: str) -> str:
+    return text.replace("\r\n", "\n").strip()
+
+
+def _stdout_mismatch(raw: bytes, total: int, still_open: bool, expect: str) -> str:
+    """Empty when the trimmed standard output equals the trimmed `expect`, else the note that says why not."""
+    if total > EXPECT_STDOUT_BYTES:
+        return f"{NOTE_STDOUT_MISMATCH}: more than {EXPECT_STDOUT_BYTES // 1024} KB of output"
+    if still_open:
+        # a process the check left behind still holds the pipe: what was read may not be all of it
+        return f"{NOTE_STDOUT_MISMATCH}: standard output was still open after the check exited"
+    got, want = _trimmed(raw.decode("utf-8", errors="replace")), _trimmed(expect)
+    if got == want:
+        return ""
+    return (
+        f"{NOTE_STDOUT_MISMATCH}: expected {safe_text(repr(want[:120]))}, "
+        f"got {safe_text(repr(got[:120]))}"
     )
 
 
@@ -1191,6 +1620,7 @@ def run(
     total_timeout_s: float = 300,
     stop_on_fail: bool = False,
     env_allow: Collection[str] | str = (),
+    out_dir: Path | str | None = None,
 ) -> RunResult:
     """Run checks in order. No shell, scrubbed env, per-check timeout, the process tree dies on timeout, and what a
     check leaves running when it exits on its own (a dev server, a watcher) is ended with it.
@@ -1200,23 +1630,62 @@ def run(
     The gate passes stop_on_fail=True, `verify run` wants them all. stop_on_fail stops at a check that RAN and failed:
     one that could not be launched (a tool that is not installed) does not hide the checks after it, and the first
     check's missing tool must not switch the whole gate off. `env_allow` is verify.env_allow (see scrubbed_env).
+
+    `{out}` in an argv item is replaced (expand_out) by `out_dir`, which is created (0700) when missing and never
+    removed. Without an out_dir, a run where some check uses `{out}` gets a fresh private temporary folder that is
+    removed afterwards; a run where none does creates nothing. A result keeps the argv as the recipe wrote it.
+    A check with expect_stdout that exits 0 with other output is a failure (rc 1, `note` says why).
     """
     root = Path(root)
     env = scrubbed_env(allow=env_allow)
     start = time.monotonic()
     results: list[CheckResult] = []
     skipped: list[str] = []
-    for i, chk in enumerate(checks):
-        remaining = total_timeout_s - (time.monotonic() - start)
-        if remaining <= 0:
-            skipped += [c.name for c in checks[i:]]
-            break
-        limit = min(chk.timeout_s, remaining)
-        res = _run_one(root, chk, env, limit, _budget_cut(chk.timeout_s, limit))
-        results.append(res)
-        if res.rc != 0 and stop_on_fail and not res.launch_failed:
-            skipped += [c.name for c in checks[i + 1 :]]
-            break
+    made: str | None = None
+    out: str | None = None
+    out_error = ""
+    if any(uses_out(c) for c in checks):
+        try:
+            if out_dir is None:
+                import tempfile
+
+                made = out = tempfile.mkdtemp(prefix="hr-verify-out-")  # mode 0700
+            else:
+                out = str(out_dir)
+                os.makedirs(out, mode=0o700, exist_ok=True)
+                if not os.path.isdir(out):
+                    raise NotADirectoryError(out)
+        except OSError as exc:
+            out, out_error = None, str(exc)
+    try:
+        for i, chk in enumerate(checks):
+            remaining = total_timeout_s - (time.monotonic() - start)
+            if remaining <= 0:
+                skipped += [c.name for c in checks[i:]]
+                break
+            limit = min(chk.timeout_s, remaining)
+            if not uses_out(chk):
+                res = _run_one(root, chk, env, limit, _budget_cut(chk.timeout_s, limit))
+            elif out is None:
+                res = CheckResult(
+                    chk.name,
+                    list(chk.argv),
+                    126,
+                    0.0,
+                    f"refused: no output folder for {OUT_TOKEN} ({out_error})",
+                    launch_failed=True,
+                )
+            else:
+                real = replace(chk, argv=expand_out(chk.argv, out))
+                res = _run_one(root, real, env, limit, _budget_cut(chk.timeout_s, limit))
+                res.argv = list(chk.argv)
+            results.append(res)
+            if res.rc != 0 and stop_on_fail and not res.launch_failed:
+                skipped += [c.name for c in checks[i + 1 :]]
+                break
+    finally:
+        if made is not None:
+            shutil.rmtree(made, ignore_errors=True)
     return RunResult(results, time.monotonic() - start, skipped)
 
 
@@ -1797,6 +2266,8 @@ def _mark_block(fp: str, summary: str, fp_after: str = ""):
 
 def _failure_summary(res: CheckResult) -> str:
     detail = f"exit {res.rc}"
+    if res.note:
+        detail = f"exit 0, {_clean(res.note.split(':', 1)[0])}"
     if res.timed_out:
         detail += f", timed out after {res.seconds:.0f}s"
     return f"claude-hr verify: {_clean(res.name)} failed ({detail})"

@@ -29,11 +29,16 @@ from pathlib import Path
 from . import paths, procutil
 
 GROUPS = ("github", "docs", "editor", "dependabot", "codeowners", "review", "ci")
+# Groups that run only when named (`--only eng`): never part of the default or of "all". "eng" enrolls the repository in
+# the engineering workflow (docs/ENGINEERING.md) through eng.enroll.plan_enrollment, with the same plan/apply machinery
+# (create-only, a second run changes nothing). The entry block in an existing CLAUDE.md or AGENTS.md is not a new file,
+# so init-repo leaves it to `claude-hr-ctl eng enroll --apply` and says so in a note.
+OPT_IN_GROUPS = ("eng",)
 # Files that belong to the top level of the repository. GitHub reads .github/ (issue forms, PR template, CODEOWNERS,
 # Dependabot, workflows) and reviewers read REVIEW.md only there, so a copy in a subdirectory is inert; a nested
 # .editorconfig (`root = true`) or .gitattributes is worse, it silently overrides the repository's own rules for that
 # whole subtree. In a subdirectory these groups are left out, and outside a work tree nothing is scaffolded at all.
-ROOT_ONLY_GROUPS = ("github", "dependabot", "codeowners", "editor", "review", "ci")
+ROOT_ONLY_GROUPS = ("github", "dependabot", "codeowners", "editor", "review", "ci", "eng")
 
 # group ->(destination in the repo, template under data/repo-template/); dependabot, codeowners and ci are built below
 _FILES: dict[str, tuple[tuple[str, str], ...]] = {
@@ -689,6 +694,26 @@ def _codeowners(repo: _Repo, notes: list[str]) -> list[tuple[str, str]]:
     return [(primary, _render(_template("github/CODEOWNERS"), owner=owner, repo=name))]
 
 
+def _eng(root: Path, notes: list[str]) -> list[Action]:
+    """The opt-in engineering-workflow enrollment (eng.enroll), imported only when the group is named."""
+    try:
+        from .eng import enroll
+
+        actions, eng_notes = enroll.plan_enrollment(root)
+    except ImportError as exc:  # a partial install: the other groups still work
+        notes.append(f"eng: skipped, the engineering workflow is not available ({exc})")
+        return []
+    except (OSError, ValueError) as exc:  # EngError is a ValueError
+        notes.append(f"eng: skipped, the enrollment could not be planned ({exc})")
+        return []
+    notes.extend(n for n in eng_notes if n not in notes)
+    if any(n.startswith("eng: ") and "marked block" in n for n in eng_notes):
+        notes.append(
+            "eng: init-repo creates files only; run `claude-hr-ctl eng enroll --apply` to add the entry block"
+        )
+    return actions
+
+
 def _ci(
     repo: _Repo,
     commands: list[list[str]],
@@ -754,19 +779,22 @@ def _ci(
 
 
 def parse_groups(only: str | Iterable[str] | None) -> list[str]:
-    """Group names in canonical order. None, empty or 'all' selects every group; an unknown name raises ValueError."""
+    """Group names in canonical order. None, empty or 'all' selects every default group; an opt-in group
+    (OPT_IN_GROUPS) is included only when named; an unknown name raises ValueError."""
     if only is None:
         return list(GROUPS)
     items = [only] if isinstance(only, str) else [str(i) for i in only]
     names = [n.lower() for item in items for n in re.split(r"[,\s]+", item) if n]
+    opt_in = [g for g in OPT_IN_GROUPS if g in names]
     if not names or "all" in names:
-        return list(GROUPS)
-    unknown = sorted(set(names) - set(GROUPS))
+        return list(GROUPS) + opt_in
+    unknown = sorted(set(names) - set(GROUPS) - set(OPT_IN_GROUPS))
     if unknown:
         raise ValueError(
-            f"unknown group(s): {', '.join(unknown)}; valid groups: {', '.join(GROUPS)}"
+            f"unknown group(s): {', '.join(unknown)}; valid groups: {', '.join(GROUPS)} "
+            f"(opt-in: {', '.join(OPT_IN_GROUPS)})"
         )
-    return [g for g in GROUPS if g in names]
+    return [g for g in GROUPS if g in names] + opt_in
 
 
 def _same_path(a: str | Path, b: str | Path) -> bool:
@@ -843,7 +871,7 @@ def plan_with_notes(
     groups = parse_groups(only)
     wanted = frozenset(groups)
     # naming a subset of the groups is asking for them: the "the repo already has CI" heuristic then stands aside
-    forced = wanted != frozenset(GROUPS)
+    forced = wanted - frozenset(OPT_IN_GROUPS) != frozenset(GROUPS)
     repo = _Repo(root)
     notes: list[str] = []
     cleaned, dropped = _clean_commands(commands)
@@ -853,6 +881,9 @@ def plan_with_notes(
         )
     actions: list[Action] = []
     for group in groups:
+        if group == "eng":
+            actions.extend(_eng(root, notes))
+            continue
         try:
             if group == "dependabot":
                 pairs = _dependabot(repo, wanted, notes)

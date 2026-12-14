@@ -247,6 +247,56 @@ test run starts a worker per core.
 | Hook errors after uninstalling claude-hr | `hr-core` hook commands exit 0 when `claude-hr-hook` is absent. The `hr-gates` Stop hook (exec form, no shell) shows a non-blocking notice each turn until the plugin is removed: `claude-hr-ctl uninstall` does that, or `claude plugin uninstall hr-gates@claude-hr`. |
 | Windows: long-path clone failures in plugin install | `git config --system core.longpaths true`, or shorten `CLAUDE_CONFIG_DIR`. |
 
+## The engineering workflow (opt-in): enrolling a project, the pilot package
+Contract: [ENGINEERING.md](ENGINEERING.md). Nothing here runs until the `hr-engineering` plugin is installed
+(`claude-hr-ctl setup --profile engineering`, or `claude plugin install hr-engineering@claude-hr --scope project`) and a
+project is enrolled.
+```
+claude-hr-ctl eng enroll                      # dry run: what would change (files, the 3-line CLAUDE.md block, the plan template)
+claude-hr-ctl eng enroll --apply              # write .claude/hr-eng.toml and the rest; never overwrites; never sets [github] repo
+claude-hr-ctl eng status                      # project, binding, plan, open work, blockers, the next action
+claude-hr-ctl eng resume                      # a fresh clone or a new session: the goal, what changed, the next command
+claude-hr-ctl eng work finish ID              # exit 1 and the blockers while a build/package/smoke check is missing or stale
+claude-hr-ctl eng doctor                      # workflow health in this clone; `doctor prune` removes old check run folders
+```
+Turn it off for one project by deleting `.claude/hr-eng.toml` (hooks go quiet at once; the marked block in `CLAUDE.md` and the files
+under `docs/` stay until you remove them with Git). The hooks' knobs are environment variables: `CLAUDE_HR_ENGINEERING__NUDGE=0`,
+`CLAUDE_HR_ENGINEERING__STOP_BLOCK=0`, `CLAUDE_HR_ENGINEERING__INJECT_CHARS=800` (a hook may not afford reading the config files).
+GitHub is touched only after a person sets `[github] repo` in `.claude/hr-eng.toml` and reviews it; `eng sync status` shows what
+would be written and `eng sync push` writes one issue (and with `--create-pr` one pull request) per open work item. Before a
+fan-out of agents check the plan meter: `claude-hr-ctl status` (when the 7-day window is above 90% or extra usage is being spent,
+use fewer agents or defer).
+
+### The worker pilot package
+A pilot is one exact commit, built once, installed on one worker with a snapshot to roll back to. The builder runs on a clean
+commit of the claude-hr repository (`pilot.py` and `PILOT.md` committed):
+```
+python3 -I src/claude_hr/eng/pilot.py build . --out dist --number N     # claude-hr-worker-v9-pilot-N.tar.gz and .tar.gz.sha256
+```
+Send the digest (the contents of the `.sha256` file) to the worker by a different channel than the package. On the worker:
+```
+# 1. check the digest with the operating system BEFORE unpacking (the package carries its own pilot.py)
+echo "<digest>  claude-hr-worker-v9-pilot-N.tar.gz" | sha256sum -c -                          # Linux; must print OK
+(Get-FileHash -Algorithm SHA256 .\claude-hr-worker-v9-pilot-N.tar.gz).Hash.ToLower() -eq '<digest>'   # Windows; must print True
+# 2. unpack into a new empty folder, then, from the unpacked claude-hr-worker-v9-pilot-N folder, with the SYSTEM Python:
+python3 -I pilot.py preview ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>              # changes nothing
+python3 -I pilot.py apply   ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest> --profile engineering
+python3 -I pilot.py health                                                                      # exit 1 when any item fails
+python3 -I pilot.py rollback                                                                    # newest snapshot back
+```
+On Windows use `py -3 -I pilot.py ...`. Exit codes: 0 done, 1 failed (an apply that restored the snapshot, an unhealthy install),
+2 refused (`pilot: <code>: <reason>`). Apply refuses a wrong digest, takes a lock and a journal, snapshots `~/.claude-hr/repo`
+(with its `.git`), `config.toml`, the tool list and the plugin profile, runs the normal installer from the package
+(`install.sh --local` / `install.ps1 -Local`) and then `health` (on Windows a folder rename that the system refuses for a moment, as a virus scanner does while it looks at a freshly copied folder, is tried again for about 15 seconds); a failed install or health check restores the snapshot by itself,
+a second apply of the same digest does nothing, an interrupted apply or rollback is finished or undone by the next run. It never
+edits `config.toml` by hand, Claude Code's settings or memory, and never touches the `claudehr-omni` launcher (it only hashes it:
+`health` fails if the hash changed). After the install the worker no longer follows release tags until the next pilot or a normal
+install: the self-updater takes `vX.Y.Z` tags only.
+**Rollback caveat:** claude-hr older than 0.4.0 refuses a `.claude/hr-verify.toml` that uses the new keys (`kind`, `produces`, `paths`,
+`needs`, `expect_stdout`); after rolling back, remove them from each such recipe and trust it again. The project files themselves are
+reverted with Git. `claude-hr-ctl eng pilot ...` runs the same code but refuses to run from claude-hr's own uv tool environment (the
+installer replaces it): use the standalone `pilot.py`.
+
 ## Moving to a new VM
 Run the installer; copy `~/.claude-hr/config.toml` if you have local overrides. Nothing else is machine-specific.
 For a fleet, put shared overrides in `/etc/claude-hr/config.toml` (Windows `%ProgramData%\claude-hr\config.toml`).

@@ -182,6 +182,33 @@ provably there: starting an interactive session in a normal terminal.
   committing the generated file (it is the user's local choice, so it is kept out of `git status` through `.git/info/exclude`
   instead of the repository's `.gitignore`).
 
+### 15. The engineering workflow (0.4.0, opt-in)
+Contract: [ENGINEERING.md](ENGINEERING.md); decision record: [0001](decisions/0001-engineering-workflow-architecture.md); plan:
+`docs/plans/2026-12-12-v9-engineering-workflow.md`. Problem: a green unit test hid a broken archive, a second clone could not
+recover the first clone's goal, and nothing tied the request, the plan, the evidence and the handoff together.
+- *Git is the shared memory; the ledger is local.* A sanitized `docs/handoff/state.json` and the plan travel with the repository,
+  reviewed like code; the SQLite ledger under the git common directory holds execution detail for one clone and is rebuilt from
+  the handoff on a fresh clone. Evidence imported that way is marked `imported` and never counts: it has to be run again here.
+- *Evidence is bound to content, not to a commit.* The fingerprint hashes path, mode and blob of the work tree (ignoring the
+  handoff, plans and lessons folders), so committing tested work keeps it current and any edit of a tested source makes it stale.
+  A check also goes stale when its criterion text, the trusted recipe or the artifact it produced changes.
+- *"Finished" needs the build.* The recipe's `kind`, `produces`, `paths`, `needs` and `expect_stdout` keys let the project say what
+  a build and a smoke test of the produced file are; a root work item cannot finish while one of them failed, never ran or
+  is stale. A hotfix child finishes on its own checks and the parent's finish later gates the combined tree.
+- *Fail open, in a shell that costs nothing when not enrolled.* Hooks are `sh -c` commands that look for `.claude/hr-eng.toml`
+  first and end in `|| exit 0`, never `exec`: an older `claude-hr-hook` that does not know `eng` returns 2, which Claude Code treats
+  as a block. Only `Stop` can block a turn, once per tree state, and only with the exact blockers (the `PreToolUse` delegation gate denies a single `Agent` call that the policy forbids, with its reason).
+- *Authority stays outside the model.* Model pins are evidence, never settings; Fable that is not available or not authorized
+  gives a blocked route or an approved fallback, never a quiet substitute; a lesson that asks for a recipe, hook or permission
+  change is guidance plus a proposal for its owner; GitHub is touched only for the repository named in `[github] repo`, which
+  enrollment leaves empty.
+- *Rejected:* auto-binding to `origin` (a clone of a fork would write to the wrong repository), letting an approved lesson edit a
+  skill, hook or recipe (a learned procedure cannot certify its own change), a service for shared state (Git is the only store
+  a second machine is certain to share), and putting the workflow in the standard profile (its hooks start Python per prompt).
+- *Honest limits:* the offline suite proves the logic and the artifacts, not real Claude Code hook delivery, a live GitHub round
+  trip, the token and latency cost against the old setup, Fable entitlement, or the routed OmniRoute worker (ENGINEERING.md
+  section 11).
+
 ## Failure modes
 
 | Failure | Behaviour |

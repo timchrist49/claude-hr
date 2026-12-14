@@ -1,0 +1,108 @@
+{
+  "description": "claude-hr engineering workflow hooks. Each command first looks for .claude/hr-eng.toml (in CLAUDE_PROJECT_DIR and the five folders above it) and exits 0 at once when the project is not enrolled: one small shell, no Python, no output. Otherwise it calls claude-hr-hook eng EVENT. There is no exec and every failure becomes exit 0, so a missing or older claude-hr-hook (exit code 2 would block a prompt or a stop) can never get in the way.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng start || exit 0'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng prompt || exit 0'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng checkpoint || exit 0'",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng checkpoint || exit 0'",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng checkpoint || exit 0'",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng dispatch || exit 0'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng observe || exit 0'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng observe || exit 0'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng stop || exit 0'",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
