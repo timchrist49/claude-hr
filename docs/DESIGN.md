@@ -101,7 +101,7 @@ applies. The user's own CLAUDE.md content is never edited; claude-hr owns one ma
 Anthropic's current guidance for Claude 5 models is that heavy routing scaffolding, "ALWAYS use skill X", and
 verification-subagent instructions over-trigger and cost more. So: no meta-router skill, no routing table in CLAUDE.md.
 `hr-core` ships three read-only subagents with an explicit model and `omitClaudeMd` where appropriate (the model/tool
-difference is the reason they exist), one skill per genuinely repeated workflow (7 skills, 6 of them manual-only so they cost nothing until called), and relies on skill/agent
+difference is the reason they exist), one skill per genuinely repeated workflow (8 skills, 7 of them manual-only so they cost nothing until called), and relies on skill/agent
 `description` fields for selection. Measure with `claude plugin eval` if you add more.
 
 ### 11. Resource governor

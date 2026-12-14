@@ -1491,7 +1491,25 @@ def cmd_trail(a, cfg) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _register_migrate(parser: argparse.ArgumentParser) -> None:
+    """Fill the `migrate` parser with `export` and `import`. claude_hr.migrate is imported here and nowhere else, so the other
+    commands (and `claude-hr-ctl --help`) never load it."""
+    from . import migrate
+
+    migrate.register_parser(parser)
+
+
+def _usage_of(parser: argparse.ArgumentParser):
+    def show(args, cfg) -> int:
+        parser.print_help()
+        return 2
+
+    return show
+
+
+def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
+    """`argv` is what is about to be parsed: the `migrate` sub-commands are built (and claude_hr.migrate imported) only when
+    it starts with `migrate`, or when no argv is given (a caller that wants the whole parser)."""
     p = argparse.ArgumentParser(
         prog="claude-hr-ctl", description="Manage the claude-hr distribution."
     )
@@ -1730,6 +1748,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("rest", nargs=argparse.REMAINDER)
     s.set_defaults(fn=lambda a, c: _eng(list(a.rest)))
 
+    s = sub.add_parser(
+        "migrate",
+        help="move the Claude text state to a new machine through a private GitHub repo you name",
+        description=(
+            "Move the Claude text state (memory, agents, skills, rules, hooks, plans, claude-hr config) to another machine "
+            "through a temporary PRIVATE GitHub repository you name. 'export' writes it into that repository; 'import' "
+            "restores it on the new machine (a plan only, until --apply). Never sessions, logins, jobs or logs."
+        ),
+    )
+    s.set_defaults(fn=_usage_of(s))  # `migrate` with no sub-command: show the usage, exit 2
+    if argv is None or argv[:1] == ["migrate"]:
+        _register_migrate(s)
+
     s = sub.add_parser("job", help=argparse.SUPPRESS)
     s.add_argument("name", choices=list(schedule.JOBS))
     s.set_defaults(fn=cmd_job)
@@ -1797,7 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(argv: list[str]) -> int:
-    args = build_parser().parse_args(argv)
+    args = build_parser(argv).parse_args(argv)
     try:
         cfg = config_mod.load()
     except ValueError as exc:
