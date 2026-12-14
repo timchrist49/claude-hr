@@ -1203,6 +1203,9 @@ def test_a_delegation_failure_stores_no_error_text(tmp_path):
         "done soon " * 8000,
         "\u2018" * 40000,
     ],
+    # short ids: pytest puts the test id in PYTEST_CURRENT_TEST and Windows refuses an environment variable over 32767 characters,
+    # which the three 40000-character values used as their own ids turned into setup and teardown errors on Windows
+    ids=["left-double-quotes", "repeated-phrase", "left-single-quotes"],
 )
 def test_the_detectors_do_bounded_work_on_a_hostile_message(text):
     """Review round 5 (3): a megabyte on one line is cut before the quote and negation patterns read it."""
