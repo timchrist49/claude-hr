@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+- **Fix: a gateway on localhost is no longer replaced by the Headroom proxy.** The launcher treated every loopback `ANTHROPIC_BASE_URL` as a
+  leftover of its own and overwrote it, so a router or LiteLLM listening on `localhost:<port>` was silently bypassed for that launch. It now leaves a
+  loopback URL alone when it is not Headroom's own port and something is listening on it (one TCP connect, 0.25 s at most, only in that case); a loopback
+  URL on Headroom's port or one that nothing listens on is replaced as before. The branch for a gateway had no test at all: it has them now.
+- **Docs: "Using your own gateway or router" in docs/OPERATIONS.md.** How the launcher treats a gateway, why a separate wrapper (like `claudehr-omni`) is the
+  place for one, that a Claude subscription login must not be routed through third-party services, what a gateway costs (prompt cache, unsupported
+  non-Claude models, client data), and the checked way to run exploration on Haiku (a project or user `Explore` agent; a plugin cannot replace the built-in one).
+
 ## 0.4.0
 **The engineering workflow (opt-in): an enrolled project can always say what was asked, what is missing, what actually passed, what
 changed during an interruption and what to do next.** It replaces the v8 worker add-on: its ledger,

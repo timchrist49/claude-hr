@@ -213,6 +213,29 @@ can make every session in the scope crawl; at the hard cap it kills a process. B
 --maxWorkers=2`, `pytest -n 2` (needs pytest-xdist), `cargo test -- --test-threads=2` (`-j` only limits compile jobs). An unbounded
 test run starts a worker per core.
 
+## Using your own gateway or router (not part of claude-hr)
+claude-hr ships no router and never writes `ANTHROPIC_BASE_URL`, a provider or a model into `settings.json`. If you want one anyway, keep it outside the
+baseline:
+- **How the launcher treats it.** When `ANTHROPIC_BASE_URL` is already set in the environment of a launch to a gateway, the launcher leaves it alone and
+  does not route that launch through Headroom (`claude-hr --hr-dry-run` shows `route=direct (ANTHROPIC_BASE_URL is already set to a gateway)`). That holds for
+  a remote gateway and for a local one (a loopback address on any port other than Headroom's own, with something listening). A loopback URL on Headroom's own
+  port, or one that nothing listens on (a stale leftover), is replaced by the proxy URL as always.
+- **Use a separate wrapper**, like your own `claudehr-omni` launcher (claude-hr only hashes that file, it never edits it): a script that exports the gateway
+  URL and its key for that one launch and then starts `claude`. Keep the key out of `settings.json` and out of shell history (for example `op run`). If the
+  gateway is down, the launch fails; claude-hr does not know about it and will not silently send your prompts somewhere else.
+- **API keys only.** Do not route a Claude Pro/Max subscription login through OpenRouter, 9Router or any other third-party service: Anthropic's legal page
+  (code.claude.com/docs/en/legal-and-compliance) does not permit routing plan credentials through third parties, and a gateway credential is billed per
+  token whatever your plan is.
+- **Know what you give up.** Anthropic does not support routing Claude Code to non-Claude models through a gateway, and a feature Claude Code adds that the
+  gateway does not forward stops working. Each model has its own prompt cache, so switching the model of the main conversation mid-session recomputes the
+  whole prompt; a sub-agent on a cheaper model has its own cache and does not cost the main one. The gateway sees every prompt and every file excerpt:
+  do not send a client's code to a service the client has not approved.
+- **Cheaper delegation without any gateway** (checked on Claude Code 2.1.346): keep one model for the main conversation and change `/effort` instead of the
+  model. The built-in `Explore` agent runs on the main conversation's model. A `.claude/agents/Explore.md` (project) or `~/.claude/agents/Explore.md`
+  (user) with `model: haiku` replaces it. A plugin cannot do that: an agent named `Explore` in a plugin is registered as `<plugin>:Explore` next to the
+  built-in one, which keeps running when a prompt says `Explore`. Name the plugin agent explicitly (claude-hr's `hr-core:explorer` is read-only and runs on
+  Haiku) when you want it.
+
 ## Troubleshooting
 | Symptom | Cause / fix |
 |---|---|
