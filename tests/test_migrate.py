@@ -5125,7 +5125,10 @@ def test_an_export_that_would_hold_a_file_and_a_folder_of_one_name_in_two_cases_
     skills = world.a.claude / "skills"
     skills.mkdir(parents=True, exist_ok=True)
     (skills / "Foo").write_text("a file\n", encoding="utf-8")
-    (skills / "foo").mkdir()
+    try:
+        (skills / "foo").mkdir()
+    except FileExistsError:  # a disk that ignores case (the macOS default) cannot hold both names
+        pytest.skip("this disk ignores case")
     (skills / "foo" / "x.md").write_text("in a folder\n", encoding="utf-8")
     if len([p for p in skills.iterdir()]) < 2:
         pytest.skip("this disk ignores case")
