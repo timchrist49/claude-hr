@@ -32,6 +32,13 @@ rule cannot pre-approve a push of your notes to GitHub or a write into `~/.claud
 - **Limits, stated.** Text state only: conversations, logins, jobs, MCP secrets and withheld files are not moved. The scanner knows common secret shapes, not private text in notes. The hash check compares files with a marker stored in
   the same repository, so it catches damage, not someone who can rewrite the repository. `--expect-commit` guards the step between the plan and the apply, not a repository that was already bad when you read the plan. A download is bounded by its 10-minute timeout, not by a size, and on Windows a symbolic link to a network share is resolved by Windows before the check can refuse it. The temporary repository is never deleted by the tool: delete it yourself when the move is done. The tests use a local bare repository as the remote;
   **no live GitHub round trip was tested offline**. Procedure: [OPERATIONS.md](docs/OPERATIONS.md#moving-the-claude-text-state-with-migrate); threat model: [SECURITY.md](docs/SECURITY.md#moving-the-claude-text-state-migrate).
+- **Fix: a gateway on localhost is no longer replaced by the Headroom proxy.** The launcher treated every loopback `ANTHROPIC_BASE_URL` as a
+  leftover of its own and overwrote it, so a router or LiteLLM listening on `localhost:<port>` was silently bypassed for that launch. It now leaves a
+  loopback URL alone when it is not Headroom's own port and something is listening on it (one TCP connect, 0.25 s at most, only in that case); a loopback
+  URL on Headroom's port or one that nothing listens on is replaced as before. The branch for a gateway had no test at all: it has them now.
+- **Docs: "Using your own gateway or router" in docs/OPERATIONS.md.** How the launcher treats a gateway, why a separate wrapper (like `claudehr-omni`) is the
+  place for one, that a Claude subscription login must not be routed through third-party services, what a gateway costs (prompt cache, unsupported
+  non-Claude models, client data), and the checked way to run exploration on Haiku (a project or user `Explore` agent; a plugin cannot replace the built-in one).
 
 ## 0.4.0
 **The engineering workflow (opt-in): an enrolled project can always say what was asked, what is missing, what actually passed, what

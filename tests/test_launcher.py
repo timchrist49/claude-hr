@@ -1052,3 +1052,81 @@ def test_version_does_not_import_the_update_machinery(tmp_path):
         timeout=120,
     )
     assert r.stdout.strip() == "LOADED", r.stdout + r.stderr
+
+
+# ---- a gateway the user already routes through is left alone (remote, or a router on localhost) --------------------------
+
+
+def _dry_run_plan(sandbox, monkeypatch, capsys, base_url):
+    monkeypatch.setattr(launcher.procutil, "find_claude", lambda *_a, **_k: Path("/bin/claude"))
+    monkeypatch.setattr(launcher.paths, "IS_MAC", False)
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", base_url)
+    assert launcher.main(["--hr-dry-run", "hello"]) == 0
+    return capsys.readouterr().err
+
+
+GATEWAY_PLAN = "route=direct (ANTHROPIC_BASE_URL is already set to a gateway)"
+
+
+def test_remote_gateway_is_left_alone(sandbox, monkeypatch, capsys):
+    err = _dry_run_plan(sandbox, monkeypatch, capsys, "https://gateway.example.com/anthropic")
+    assert GATEWAY_PLAN in err
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_local_gateway_on_another_port_is_left_alone(sandbox, monkeypatch, capsys, host):
+    import socket
+
+    # a router listening on localhost: the connect succeeds without an accept()
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        err = _dry_run_plan(
+            sandbox, monkeypatch, capsys, f"http://{host}:{srv.getsockname()[1]}/v1"
+        )
+    assert GATEWAY_PLAN in err
+
+
+def test_loopback_url_nobody_listens_on_is_stale_and_replaced(sandbox, monkeypatch, capsys):
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]  # released again when the block ends: nothing listens here
+    err = _dry_run_plan(sandbox, monkeypatch, capsys, f"http://127.0.0.1:{dead_port}")
+    assert GATEWAY_PLAN not in err
+
+
+def test_loopback_url_on_headroom_own_port_is_ours_and_not_probed(sandbox, monkeypatch, capsys):
+    from claude_hr import config
+    from claude_hr.headroom import Headroom
+
+    own = Headroom(config.load()).port
+
+    def must_not_probe(*_a, **_k):
+        raise AssertionError("a URL on Headroom's own port must not be probed")
+
+    monkeypatch.setattr(launcher.procutil, "port_listening", must_not_probe)
+    err = _dry_run_plan(sandbox, monkeypatch, capsys, f"http://127.0.0.1:{own}")
+    assert GATEWAY_PLAN not in err
+
+
+@pytest.mark.parametrize(
+    "url,own,listening,expected",
+    [
+        ("http://127.0.0.1:4000", 8787, True, True),
+        ("http://[::1]:4000/v1", 8787, True, True),
+        ("http://localhost:4000", 8787, False, False),  # stale: nothing answers
+        ("http://127.0.0.1:8787", 8787, True, False),  # Headroom's own port
+        # not loopback: the caller treats it as a gateway itself
+        ("http://gateway.example.com:4000", 8787, True, False),
+        ("http://127.0.0.1:99999", 8787, True, False),  # not a valid port
+        ("not a url", 8787, True, False),
+        ("", 8787, True, False),
+    ],
+)
+def test_is_local_gateway(monkeypatch, url, own, listening, expected):
+    monkeypatch.setattr(launcher.procutil, "port_listening", lambda *_a, **_k: listening)
+    assert launcher._is_local_gateway(url, own) is expected

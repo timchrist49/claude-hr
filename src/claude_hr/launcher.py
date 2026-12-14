@@ -285,6 +285,25 @@ def _is_loopback_url(url: str) -> bool:
     return host in {"localhost", "127.0.0.1", "::1"}
 
 
+def _is_local_gateway(url: str, own_port: int) -> bool:
+    """True when `url` is somebody else's gateway on this machine (a router or LiteLLM on localhost) that must be left alone.
+
+    A loopback URL on Headroom's own port is what an earlier claude-hr launch left in the environment, and one that nothing
+    listens on is stale: both are replaced by the proxy URL as before. Only a loopback URL on ANOTHER port that answers counts.
+    The probe (a TCP connect, 0.25 s at most) runs only in that rare case, so the normal launch pays nothing."""
+    from urllib.parse import urlsplit
+
+    try:
+        u = urlsplit(url)
+        host = (u.hostname or "").lower()
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if host not in {"localhost", "127.0.0.1", "::1"} or port == own_port:
+        return False
+    return procutil.port_listening(host, port)
+
+
 def _configured_binary() -> str:
     """`claude.binary` from config, without paying for config parsing unless a config file actually exists."""
     if not (paths.system_config_file().exists() or paths.user_config_file().exists()):
@@ -612,8 +631,13 @@ def main(argv: list[str] | None = None) -> int:
         ]
         plan.append("route=headroom-wrap")
         want_route = False
-    elif want_route and user_base and not _is_loopback_url(user_base):
-        # The user already routes through their own gateway; silently replacing it would break their setup.
+    elif (
+        want_route
+        and user_base
+        and (not _is_loopback_url(user_base) or _is_local_gateway(user_base, hr.port))
+    ):
+        # The user already routes through their own gateway (remote, or a local one such as a router on localhost);
+        # silently replacing it would break their setup.
         plan.append("route=direct (ANTHROPIC_BASE_URL is already set to a gateway)")
         if verbose:
             _say(
