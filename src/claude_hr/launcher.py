@@ -587,11 +587,12 @@ def main(argv: list[str] | None = None) -> int:
     configured = str(cfg.get("claude.binary", "") or "")
     claude = (_absolute(procutil.find_claude(configured)) if configured else None) or real
 
-    default_flags = (
-        [str(x) for x in (cfg.get("claude.default_flags", []) or [])]
-        if kind in {"session", "headless"}
-        else []
-    )
+    raw_flags = cfg.get("claude.default_flags", []) if kind in {"session", "headless"} else []
+    if raw_flags and not isinstance(raw_flags, (list, tuple)):
+        # A text value (Windows PowerShell 5.1 strips the quotes of a JSON list) would be split into single characters.
+        _say("ignoring claude.default_flags: it must be a list such as ['--effort', 'ultracode']")
+        raw_flags = []
+    default_flags = [str(x) for x in (raw_flags or [])]
     cmd = [str(claude), *default_flags, *args]
     op_file = str(cfg.get("credentials.op_env_file", "") or "")
     # resolve_exe (absolute PATH entries only), never shutil.which / a bare "op": on Windows both look in the current
