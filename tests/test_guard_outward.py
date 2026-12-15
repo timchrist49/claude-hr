@@ -190,6 +190,18 @@ ASK_OUTWARD = [
     "git checkout HEAD -- .",
     "git RESET --hard",
     "git Clean -f",
+    # abbreviated long options of a prefix program and of env -S, and the other spellings of the whole tree
+    "sudo --us root git push --tags",
+    "sudo --gro staff git push --tags",
+    "env --unse HOME git push --tags",
+    "env --sp 'git push --tags'",
+    "env --split='git push --tags'",
+    "git restore ./",
+    "git checkout ./",
+    "git restore :/",
+    "git checkout -- :/",
+    "git restore ':(top)'",
+    "git restore --source=HEAD :/.",
     # --mirror and --prune delete on the remote
     "git push --mirror",
     "git push --mirror origin",
@@ -218,6 +230,10 @@ ASK_OUTWARD = [
 ]
 NO_ASK_OUTWARD = [
     # the new words and options, used without any outward effect
+    "sudo --us root git status",
+    "env --unse HOME git status",
+    "git restore ./file.txt",
+    "git restore :/docs/file.txt",
     "sudo --user root git status",
     "sudo -Eu root git log",
     "env -S 'git status'",
@@ -411,6 +427,9 @@ def test_look_alikes_are_not_interrupted(monkeypatch, capsys, cmd):
 # commands that need no quote handling. `sh -c '...'`, `VAR='a b' git ...` and a line continuation with a backslash are
 # Bash things (PowerShell has no such syntax).
 POWERSHELL_GAPS = {
+    "env --sp 'git push --tags'",
+    "env --split='git push --tags'",
+    "git restore ':(top)'",  # the simple splitter cuts at parentheses
     "GIT_SSH_COMMAND='ssh -i k' git push --tags",
     "env -S 'git push --tags'",  # a command line inside an option's value is a Bash-reader feature
     "env -S'git push --tags'",

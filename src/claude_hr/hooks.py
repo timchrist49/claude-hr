@@ -269,10 +269,14 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
         if _program(words[j]) == "env":
             for k in range(j + 1, min(start, len(words))):
                 option = words[k]
-                if option in ("-S", "--split-string") and k + 1 < len(words):
-                    found.append(words[k + 1].translate(_UNMASK))
-                elif option.startswith("--split-string="):
-                    found.append(option.partition("=")[2].translate(_UNMASK))
+                name = option.partition("=")[0]
+                if option == "-S" or (
+                    name.startswith("--") and _long_option(name, "--split-string", 4)
+                ):
+                    if "=" in option:
+                        found.append(option.partition("=")[2].translate(_UNMASK))
+                    elif k + 1 < len(words):
+                        found.append(words[k + 1].translate(_UNMASK))
                 elif option.startswith("-S") and not option.startswith("--") and len(option) > 2:
                     found.append(option[2:].translate(_UNMASK))
     if start < len(words):
@@ -332,9 +336,14 @@ def _skip_prefix(words: list[str], i: int = 0) -> int:
                 i += 1
                 break
             if option.startswith("--") and len(option) > 2:
-                i += (
-                    2 if option in takes_value else 1
-                )  # `--user root`; `--user=root` carries its value
+                # `--user root` takes the next word, `--user=root` carries it; getopt_long also takes `--us root`
+                name = option.partition("=")[0]
+                longs = [o for o in takes_value if o.startswith("--")]
+                takes = "=" not in option and (
+                    name in takes_value
+                    or (len(name) > 3 and any(o.startswith(name) for o in longs))
+                )
+                i += 2 if takes else 1
             elif option.startswith("-") and len(option) > 1:
                 # a cluster of short options ends at the first letter that takes a value: `-u root` and `-Eu root` take the next
                 # word, `-uroot` carries it, `-i` takes none
@@ -613,6 +622,10 @@ def _git_outward(words: list[str], j: int) -> str | None:
     return _discard_risk(sub, args)
 
 
+# the pathspecs that stand for the whole working tree
+_WHOLE_TREE = frozenset({".", "./", ":/", ":/.", ":(top)", ":(top).", ":/:", ":(top)/"})
+
+
 def _discard_risk(sub: str, args: list[str]) -> str | None:
     """`git reset --hard`, `git clean -f`, `git checkout .`, `git restore .`: the work in the tree that no commit holds."""
     if sub == "reset":
@@ -635,7 +648,11 @@ def _discard_risk(sub: str, args: list[str]) -> str | None:
         return None
     if sub in ("checkout", "restore"):
         # a "." word is the whole tree, wherever the options (`-s HEAD`, `--source HEAD`, `HEAD`, `--`) put it
-        return "discards all uncommitted changes in the working tree" if "." in args else None
+        return (
+            "discards all uncommitted changes in the working tree"
+            if _WHOLE_TREE.intersection(a.translate(_UNMASK) for a in args)
+            else None
+        )
     return None
 
 

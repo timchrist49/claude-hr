@@ -38,7 +38,8 @@ expressions in 0.5.0 and earlier, whose time grows with the square of the length
 pattern left, the `--no-verify` backstop for the PowerShell tool and for a command that does not parse, reads a command over 8 KiB from its first and last
 4 KiB only; the word-based `--no-verify` check reads up to 64 KiB. `sudo`, `env`, `time`, `nice`, `timeout`, `nohup`, `exec`, `command` and `doas` are
 skipped together with their own options and values (`sudo -u deploy git push --tags`, `sudo -Eu root ...`, `timeout --kill-after=5 60 ...`), so the program
-behind them is the one judged, and the command line given to `env -S` is read like an `sh -c` script. Git's abbreviated long options (`--ha`, `--forc`, `--mir`) are matched. The four literal `Bash(claude-hr-ctl migrate export*)` / `import*` ask rules in the baseline stay as a second layer.
+behind them is the one judged, and the command line given to `env -S` is read like an `sh -c` script. Git's abbreviated long options (`--ha`, `--forc`, `--mir`), the abbreviated long options of `sudo` and `env` (`--us root`, `--sp`) and the spellings `.`, `./`, `:/` and `:(top)` of the whole tree are matched.
+What the check does not read is a longer list than this one can keep: a pathspec such as `*` or `:/.` written some other way, `git checkout -f`, a prefix program that is not in its table, and everything built at run time. Treat the ask as a seat belt for a slip, not as a gate for an adversary. The four literal `Bash(claude-hr-ctl migrate export*)` / `import*` ask rules in the baseline stay as a second layer.
 Server-side protection of branches and tags is the control.
 
 ## The end-of-turn gate and trust
