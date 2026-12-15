@@ -27,16 +27,17 @@
 **Outward and hard-to-undo commands (0.5.1).** The bash guard also asks (and refuses under `security.profile = "strict"`) before a command that
 pushes or publishes something, or deletes something, outside the working tree: pushing a tag (by name such as `v0.5.1`, `refs/tags/...`, `--tags`,
 `--follow-tags`), a force-push of any branch (`-f`, `--force`, `--force-with-lease`, `+ref`), deleting a branch or tag on the remote (`--delete`, `-d`,
-`:ref`) or locally (`git branch -D`, `git tag -d`), `gh release create` / `delete`, `gh repo delete`, `claude-hr-ctl migrate export` / `import` however
+`:ref`), `git push --mirror` and `--prune`, or locally (`git branch -D`, `git tag -d`), `gh release create` / `delete`, `gh repo delete`, `claude-hr-ctl migrate export` / `import` however
 the program is started (`python -m claude_hr.ctl`, `uv run claude-hr-ctl`, a full path) and `pilot apply` / `rollback`. Plain `git push origin main` or
 `origin feature`, `git branch -d` of a merged branch, `git tag v1`, `git tag -l`, `gh release view|list` and `gh repo view` are not asked about.
 This is a check of the text of one command, in command position only (a quoted message or an `echo` that merely contains the words asks for nothing),
 and it is not a security boundary: an alias, a variable, a script that runs git itself, `xargs` or a command built at run time are not seen, and the
 PowerShell tool and a command that does not parse are read more crudely (`sh -c '...'` is not followed there). A command over 64 KiB is looked at from
-its first and last 16 KiB only. The older patterns (`reset --hard`, `clean -f`, `checkout .`, `restore`, the `--no-verify` backstop) read a command over 8 KiB from
-its first and last 4 KiB only, because their time grows with the square of the length and a hook that runs past its 10 s limit lets the command through
-(the word-based `--no-verify` check still reads up to 64 KiB). A long command with `git reset --hard` in its middle is therefore not asked about:
-turning those patterns into word checks is a candidate for the next release. The four literal `Bash(claude-hr-ctl migrate export*)` / `import*` ask rules in the baseline stay as a second layer.
+its first and last 16 KiB only. `git reset --hard`, `git clean -f`, `git checkout .` and `git restore .` are judged on words too (they were regular
+expressions in 0.5.0 and earlier, whose time grows with the square of the length: a hook that runs past its 10 s limit lets the command through). The one
+pattern left, the `--no-verify` backstop for the PowerShell tool and for a command that does not parse, reads a command over 8 KiB from its first and last
+4 KiB only; the word-based `--no-verify` check reads up to 64 KiB. `sudo`, `env`, `time`, `nice`, `timeout`, `nohup`, `exec`, `command` and `doas` are
+skipped together with their own options (`sudo -u deploy git push --tags`), so the program behind them is the one judged. The four literal `Bash(claude-hr-ctl migrate export*)` / `import*` ask rules in the baseline stay as a second layer.
 Server-side protection of branches and tags is the control.
 
 ## The end-of-turn gate and trust

@@ -80,26 +80,6 @@ _NO_VERIFY_RE = re.compile(rf"(?ism){_GIT}\s--no-verify\b")
 _NO_VERIFY_WHY = "skips the repository's git hooks (--no-verify)"
 _COMMIT_N_WHY = "skips the repository's git hooks (git commit -n)"
 _HOOKS_PATH_WHY = "redirects the repository's git hooks (core.hooksPath)"
-# These patterns have gaps with no upper bound, so on a long line their time grows with the square of it (a lazy gap before
-# the verb and a greedy one after it), and with the cube for a pattern with a third gap: a force-push pattern of that kind
-# took 17 s on a 3 KB line of repeated words and a hook that runs past its timeout is killed, which lets the command through.
-# So git_risk() looks at a bounded amount of text only (_views), and the force-push is judged on words (_push_risk).
-GIT_RISKS: list[tuple[re.Pattern, str]] = [
-    (
-        re.compile(rf"(?ism){_GIT}\breset\b[^\n;&|]*\s--hard\b"),
-        "discards uncommitted work (git reset --hard)",
-    ),
-    (
-        re.compile(rf"(?ism){_GIT}\bclean\b[^\n;&|]*\s-[a-z]*f"),
-        "deletes untracked files (git clean -f)",
-    ),
-    (
-        re.compile(rf"(?ism){_GIT}\b(?:checkout\s+(?:--\s+)?\.|restore\s+(?:--\S+\s+)*\.)(?:\s|$)"),
-        "discards all uncommitted changes in the working tree",
-    ),
-]
-
-
 # Trusting a verify recipe is what lets a repository's own commands run unattended at the end of every turn, so only the
 # user does it (in their own terminal). The CLI refuses a Claude Code shell; this refuses the agent that tries anyway,
 # in every permission mode, as long as hooks run. Like every pattern here it is not a boundary (`sh -c "$(echo ...)"`).
@@ -297,10 +277,58 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
     return found
 
 
-def _segment_bypass(words: list[str], depth: int = 0) -> str | None:
-    i = 0
-    while i < len(words) and (_ENV_ASSIGN.match(words[i]) or words[i].lower() in _COMMAND_PREFIX):
+# the programs that run another program, and the options of theirs that take a value in the next word (`sudo -u root git ...`,
+# `env -u NAME git ...`, `nice -n 5 git ...`); a number of positional words come first for some (`timeout 60 git ...`)
+_PREFIX_OPTIONS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-T", "-U", "-r", "-t", "-D", "-R"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
+    "time": frozenset({"-f", "-o", "--format", "--output"}),
+    "exec": frozenset({"-a"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "command": frozenset(),
+    "nohup": frozenset(),
+}
+_PREFIX_POSITIONALS = {"timeout": 1}
+
+
+def _skip_prefix(words: list[str], i: int = 0) -> int:
+    """The index of the program a command really runs: after `VAR=x`, the shell's own words (`then`, `{`, `!`) and the programs
+    of _PREFIX_OPTIONS together with their options and their values."""
+    n = len(words)
+    while i < n:
+        word = words[i]
+        if _ENV_ASSIGN.match(word):
+            i += 1
+            continue
+        name = _program(word)
+        if word.lower() not in _COMMAND_PREFIX and name not in _PREFIX_OPTIONS:
+            break
         i += 1
+        takes_value = _PREFIX_OPTIONS.get(name)
+        if takes_value is None:  # then, do, {, !: nothing follows them but the command
+            continue
+        positionals = _PREFIX_POSITIONALS.get(name, 0)
+        while i < n:
+            option = words[i]
+            if option == "--":
+                i += 1
+                break
+            if option.startswith("-") and len(option) > 1:
+                i += (
+                    2 if option in takes_value else 1
+                )  # `-u root`; `-uroot`, `--user=root` and `-i` take no next word
+            elif positionals and not _ENV_ASSIGN.match(option):
+                positionals -= 1
+                i += 1
+            else:
+                break
+    return i
+
+
+def _segment_bypass(words: list[str], depth: int = 0) -> str | None:
+    i = _skip_prefix(words)
     if depth < _DEPTH:
         for inner in _nested_commands(words, i):
             try:
@@ -362,7 +390,7 @@ def _segment_bypass(words: list[str], depth: int = 0) -> str | None:
 
 
 def git_risk(command: str, tool: str = "") -> str | None:
-    """Why `command` deserves a confirmation (hook bypasses, outward and hard-to-undo actions, GIT_RISKS), or None. `tool` is
+    """Why `command` deserves a confirmation (hook bypasses, outward and hard-to-undo actions), or None. `tool` is
     Claude Code's tool name ("Bash", "PowerShell"): PowerShell quotes differently, so the word-based checks are not used for
     it. Never raises: whatever goes wrong inside is no decision."""
     why = _no_verify_risk(command, tool)
@@ -371,19 +399,14 @@ def git_risk(command: str, tool: str = "") -> str | None:
     why = _outward_risk(command, tool)
     if why:
         return why
-    if "git" not in command.lower():  # every pattern below needs the word git
-        return None
-    for text in _views(command):
-        for pattern, why in GIT_RISKS:
-            if pattern.search(text):
-                return why
     return None
 
 
-# The regular expressions above and below look at a bounded amount of text (see GIT_RISKS): a command up to twice this is
-# read whole, a longer one from its first and its last _PATTERN_VIEW characters. The worst shape found (a line of `git push`
-# followed by an open parenthesis repeated) takes 0.5 s at this size and 7.8 s with a window of 16 KiB (the time grows with
-# the square of the length), against a hook timeout of 10 s: do not widen it without measuring that shape again.
+# The one regular expression that is left (the --no-verify backstop, used for the PowerShell tool and for a command the word
+# reader cannot parse) looks at a bounded amount of text: a command up to twice this is read whole, a longer one from its first
+# and its last _PATTERN_VIEW characters. The worst shape found (a line of `git push` followed by an open parenthesis repeated)
+# takes 0.5 s at this size and 7.8 s with a window of 16 KiB (the time grows with the square of the length), against a hook
+# timeout of 10 s: do not widen it without measuring that shape again.
 _PATTERN_VIEW = 4_096
 
 
@@ -528,9 +551,7 @@ def _crude_risk(text: str) -> str | None:
 
 
 def _segment_outward(words: list[str], depth: int = 0) -> str | None:
-    i = 0
-    while i < len(words) and (_ENV_ASSIGN.match(words[i]) or words[i].lower() in _COMMAND_PREFIX):
-        i += 1
+    i = _skip_prefix(words)
     if depth < _DEPTH:
         for inner in _nested_commands(words, i):
             try:
@@ -568,11 +589,39 @@ def _git_outward(words: list[str], j: int) -> str | None:
         return _branch_risk(args)
     if sub == "tag":
         return _tag_risk(args)
-    return None
+    return _discard_risk(sub, args)
+
+
+def _discard_risk(sub: str, args: list[str]) -> str | None:
+    """`git reset --hard`, `git clean -f`, `git checkout .`, `git restore .`: the work in the tree that no commit holds."""
+    if sub == "reset":
+        return "discards uncommitted work (git reset --hard)" if "--hard" in args else None
+    if sub == "clean":
+        for arg in args:
+            if arg == "--":
+                break
+            if arg == "--force" or (
+                arg.startswith("-") and not arg.startswith("--") and "f" in arg.lower()
+            ):
+                return "deletes untracked files (git clean -f)"
+        return None
+    if sub == "checkout":
+        rest = args[1:] if args[:1] == ["--"] else args
+        words = rest[:1]
+    elif sub == "restore":
+        skipped = 0
+        while skipped < len(args) and args[skipped].startswith(
+            "-"
+        ):  # `--staged`, `--source=HEAD`, a bare `--`
+            skipped += 1
+        words = args[skipped : skipped + 1]
+    else:
+        return None
+    return "discards all uncommitted changes in the working tree" if words == ["."] else None
 
 
 def _push_risk(args: list[str]) -> str | None:
-    force = delete = tags = follow = False
+    force = delete = tags = follow = mirror = prune = False
     repo_option = False
     refs: list[str] = []
     positionals = 0
@@ -598,6 +647,10 @@ def _push_risk(args: list[str]) -> str | None:
                 force = True
             elif _long_option(name, "--delete", 4):
                 delete = True
+            elif _long_option(name, "--mirror", 4):
+                mirror = True
+            elif _long_option(name, "--prune", 5):
+                prune = True
             elif _long_option(name, "--tags", 4):
                 tags = True
             elif _long_option(name, "--follow-tags", 5):
@@ -616,6 +669,10 @@ def _push_risk(args: list[str]) -> str | None:
             force = True
     if delete:
         return "deletes a branch or tag on the remote"
+    if mirror:
+        return "makes the remote an exact copy of this repository, deleting what it does not have (--mirror)"
+    if prune:
+        return "deletes the branches of the remote that this repository does not have (--prune)"
     if force:
         targets = (_ref_target(ref) for ref in refs)
         if any(

@@ -142,8 +142,74 @@ ASK_OUTWARD = [
     "FOO=1 sudo env X=2 claude-hr-ctl migrate export owner/repo",
     "cd r && uv run claude-hr-ctl migrate import owner/repo",
     "git push origin feature && git push origin v0.5.1",
+    # a program that runs another one, with its own options and their values (the security review of 0.5.1)
+    "sudo -u deploy git push --tags",
+    "sudo -E git push origin v0.5.1",
+    "sudo -u deploy -g staff git branch -D old",
+    "sudo --user=deploy git push --force origin feature",
+    "env -i git push --tags",
+    "env -u HOME git push origin v0.5.1",
+    "env -C /tmp git tag -d v1",
+    "env -S 'A=1' git push --tags",
+    "env -- git push --tags",
+    "timeout 60 git push origin v0.5.1",
+    "timeout -k 5 60 git push --tags",
+    "timeout --signal=KILL 60 git push --delete origin x",
+    "nice -n 5 git push --force origin feature",
+    "nohup git push --tags",
+    "time -p git push --tags",
+    "command git push --tags",
+    "exec git push --tags",
+    "doas -u root git push --tags",
+    "sudo -u deploy env -i X=1 timeout 9 git push --tags",
+    "/usr/bin/sudo -u deploy /usr/bin/git push --tags",
+    # --mirror and --prune delete on the remote
+    "git push --mirror",
+    "git push --mirror origin",
+    "git push origin --mirror",
+    "git push --mir origin",
+    "git push --prune origin 'refs/heads/*:refs/heads/*'",
+    "git push --prune origin",
+    # the older asks, now read on words
+    "git reset --hard",
+    "git reset --hard origin/main",
+    "git reset HEAD~1 --hard",
+    "git -C repo reset --hard",
+    "sudo -u x git reset --hard",
+    "git clean -f",
+    "git clean -fd",
+    "git clean -xdf",
+    "git clean -df",
+    "git clean --force",
+    "git clean -n -f",
+    "git checkout .",
+    "git checkout -- .",
+    "git restore .",
+    "git restore --staged .",
+    "git restore --source=HEAD~1 .",
+    "echo ok; git reset --hard",
 ]
 NO_ASK_OUTWARD = [
+    # the new words and options, used without any outward effect
+    "sudo -u deploy git status",
+    "sudo -u deploy git push origin feature",
+    "env -i git log --oneline",
+    "timeout 60 git push origin feature",
+    "nice -n 5 git fetch --tags",
+    "git push --dry-run origin feature",
+    "git reset HEAD file.txt",
+    "git reset --soft HEAD~1",
+    "git reset --mixed",
+    "git clean -n",
+    "git clean -nd",
+    "git clean --dry-run",
+    "git checkout feature",
+    "git checkout -b feature",
+    "git checkout -- file.txt",
+    "git restore file.txt",
+    "git restore --staged file.txt",
+    "echo 'git reset --hard'",
+    "git commit -m 'git clean -f'",
     # ordinary pushes and what looks like a tag, a force or a delete but is not
     "git push",
     "git push origin main",
@@ -572,6 +638,23 @@ def test_a_200_kb_padded_command_passes_through_the_whole_hook_in_bounded_time(m
     tail = guard_output(monkeypatch, capsys, pad + " ; git push --tags")[1]
     assert time.perf_counter() - started < 8
     assert spec_of(ask) and spec_of(tail)
+
+
+def test_the_older_asks_read_a_long_command_whole_up_to_the_word_reader_limit(monkeypatch, capsys):
+    """0.5.1 first read these through patterns that saw only the ends of a command over 8 KiB; the security review pointed at
+    the gap, so they are judged on words like the rest: a `git reset --hard` in the middle of a long command is found."""
+    pad = "a " * 5_000  # 10 KB
+    for risky in (
+        "git reset --hard",
+        "git clean -fd",
+        "git checkout .",
+        "git restore .",
+        "git push --mirror",
+    ):
+        for cmd in (f"{pad}\n{risky}\n{pad}", f"echo {pad}; {risky}; echo {pad}"):
+            assert 8_192 < len(cmd) < hooks._TOKEN_MAX
+            assert spec_of(guard_output(monkeypatch, capsys, cmd)[1]), (risky, len(cmd))
+    assert guard_output(monkeypatch, capsys, f"{pad}\ngit status\n{pad}") == (0, None)
 
 
 def test_the_regexes_look_at_a_bounded_amount_of_text():
