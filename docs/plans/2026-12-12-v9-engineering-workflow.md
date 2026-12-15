@@ -85,7 +85,7 @@ any VM rollout are not.
 | K1 | claudehr-omni and its routing variables are untouched and OmniRoute stays Planned | D4 | V9-GOV | test_omni_route_is_not_touched; nothing in src/claude_hr/eng writes a launcher or a provider variable | done | `test_omni_route_is_not_touched` in `tests/test_eng_gov.py`; `src/claude_hr/launcher.py` and `src/claude_hr/launchers.py` are unchanged against main |
 | K2 | Feature branch, the user's uv.lock change preserved as its own commit, launchers untouched, the ZIP in no commit | D3 | lead | git log on the branch; git ls-files lists nothing under build-inputs; src/claude_hr/launcher.py and launchers.py unchanged against main | done | the branch history (the uv.lock change of the owner is its own earlier commit); nothing under `build-inputs/` is tracked; `src/claude_hr/launcher.py` and `src/claude_hr/launchers.py` are unchanged against main |
 | K3 | Local only: no push, no pull request, no tag, no release, no VM rollout, no write to GitHub | D14 | lead | git remote and branch -r unchanged; no gh write command in the session; this repository's own hr-eng.toml leaves the GitHub destination empty; test children carry no GitHub token and an empty gh configuration | superseded | no push, pull request, tag or release was made; `[github] repo` of `.claude/hr-eng.toml` is empty |
-| K4 | Publication exactly as the owner authorized it on 2026-12-14: the feature branch, a pull request and its merge once CI is green; the v0.4.0 tag and any VM rollout only on the owner's separate go-ahead; the input ZIP and the unredacted brief are in no commit | D14 | lead | the pull request and its checks; `git ls-remote --tags origin` lists no v0.4.0 until the owner says so; `git ls-files` lists nothing under build-inputs and no unredacted brief | in-progress | |
+| K4 | Publication exactly as the owner authorized it on 2026-12-14: the feature branch, a pull request and its merge once CI is green; the v0.4.0 tag and any VM rollout only on the owner's separate go-ahead; the input ZIP and the unredacted brief are in no commit | D14 | lead | the pull request and its checks; `git ls-remote --tags origin` lists no v0.4.0 until the owner says so; `git ls-files` lists nothing under build-inputs and no unredacted brief | done | pull request 14 was merged as 0078d35 after all seven CI jobs passed (unit on ubuntu, windows and macos with Python 3.11 and 3.13, and linux-e2e); the annotated tag v0.4.0 was pushed 22 seconds after the merge and points at that commit (the owner's go-ahead for the tag and for a rollout is not recorded in any tracked file); `git ls-files` lists nothing under build-inputs and the brief in `docs/plans/briefs/2026-12-12-v9-build-plan.md` is the redacted copy whose sha256 is in the front matter |
 | T1 | The repository tests pass on Windows and on Linux | D6 | lead | the full suite from a clean export on Windows and under WSL Ubuntu (or the docker script when Docker runs) | in-progress | the full suite from a clean export on Windows and under WSL Ubuntu: reported out of band: the package and the suite runs are made from the candidate commit, so their digest and results cannot be written into a tracked file of it |
 | F1 | The candidate commit and the test results are reported | D9 | lead | the final report names the commit hash and the counts and commands of every suite run | in-progress | the final report names the candidate commit and the counts and commands of every suite |
 | F2 | Remaining blockers are reported, none hidden | D10 | lead | the final report lists open items from this plan | in-progress | the final report lists the remaining items; live checks L1 to L7 stay deferred |
@@ -116,7 +116,7 @@ any VM rollout are not.
 | V9-E2E | the five-step exercise as a test and a transcript | done |  | none |
 | V9-REVIEW | independent review panel and the security review | done |  | none |
 | V9-DOCS | README, OPERATIONS, SECURITY, DESIGN, CHANGELOG, defaults.toml, version bump, enrolling this repository | done |  | none |
-| V9-QUALIFY | closing pass on the final candidate commit: full suites on Windows and Linux, the v8 suite on Linux, the exercise, the pilot package and its sandbox install, interrupted upgrade and rollback | in-progress |  | commit, full suites on Windows and Linux, build the pilot package once, sandbox installs |
+| V9-QUALIFY | closing pass on the final candidate commit: full suites on Windows and Linux, the v8 suite on Linux, the exercise, the pilot package and its sandbox install, interrupted upgrade and rollback | in-progress |  | 0.4.0 is merged and tagged; what remains is the evidence reported out of band (S5, T1, P1, P2, P3, F1, F2): the owner closes those rows, or a later release records it |
 
 ## Blockers
 - Live-worker items L1 to L7 cannot be verified on this PC; they are reported as deferred, not claimed.
@@ -143,10 +143,22 @@ any VM rollout are not.
   risks that remain are written in `docs/SECURITY.md`.
 - Local CLI 2.1.346: `claude plugin validate` accepts Interrupt, PreCompact, SessionEnd, PostToolUseFailure and SubagentStop and flags an
   invented event as unknown (validator-level evidence; live delivery is L1).
+- Published 2026-12-14: pull request 14 was merged as 0078d35 after all seven CI jobs passed, and the annotated tag v0.4.0 points at that
+  commit (K4). The Objective and Scope above are worded as of revision 5, which called the tag and a worker rollout not yet done; the
+  tag now exists, a rollout is a separate step for every release, and no requirement changed.
+- Releases after 0.4.0 are not requirements of this plan: 0.5.0 (claude-migrate; pull requests 15 and 16, tag v0.5.0) and 0.5.1 (pull
+  request 17, merge 06f1170, tag v0.5.1: a Headroom smoke test that accepts a lossless proxy and records the failed stage, a wider Bash
+  guard, a tested claude.default_flags, docs) each passed every CI job, by name. 0.5.2 (linear-time secret-guard rules, a backstop for
+  --no-verify, this handoff refresh) is prepared on its release branch and tracked by the work item R052 in the ledger and the handoff.
+- Still open: L1 to L7 (a live worker; not verifiable on this PC); S5, T1, P1, P2, P3, F1 and F2 name evidence that is reported out of
+  band by design (suite counts, the package digest, the sandbox transcripts) and is recorded in no tracked file, so their rows were not
+  closed in this refresh; the Headroom start-up stall (a new Headroom release does not become ready within the 150 s wait on some
+  nights; the cause is unknown and the wait was not changed).
 
 ## Next action
-Open the pull request, wait for CI and merge it only when it is green. The v0.4.0 tag is the owner's decision: it moves every machine
-that follows releases, so a canary machine goes first. The live items L1 to L7 need a live worker.
+Finish the 0.5.2 patch release (work item R052; it is done once the tag v0.5.2 exists). Then: L1 to L7 need a live worker; each release
+reaches a worker only through a new pilot package (workers do not follow tags); the Headroom start-up stall has no known cause (since
+0.5.1 the update report names the stage that failed).
 
 ## Open questions
 - Whether the pilot installer should also support macOS (not required by the plan; Windows development and Linux workers only).
