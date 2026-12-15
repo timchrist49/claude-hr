@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.2
+**A patch release that makes the Bash guard hook fast on any command, so the 10 s hook limit (after which Claude Code runs the command anyway) can no longer be used up by padding.** No new feature to switch on.
+- **Fix: a long run of `env` words in front of `git` made the guard run past its limit (a defect of 0.5.1).** `env env env ... git push --tags` took 9.5 s at 24 KB and was killed at 32 KB, so nothing was asked. The `env -S` check
+  read the words after every `env` again; it now makes one pass and still reads every `env -S` command line. 64 KB of `env ` now takes about 0.2 s.
+- **Fix: the credential rules and the `--no-verify` check are linear.** The rules for reading credential files, `printenv`, `echo $SECRET`, `gh auth`, `op read` and `security find-*-password` had open-ended gaps that were read again from every
+  start: a reader word repeated 4000 times before a credential file took 15 s at 16 KB and 20 s at 20 KB, and the `--no-verify` pattern took 30 s on 16 000 line breaks. They are rewritten so each stretch of a command is read once. What they ask about
+  and block is unchanged: 876 000 generated commands and 16 million short word sequences gave no difference from the 0.5.1 rules. The worst padded input of 200 KB now takes about 0.4 s in the whole hook.
+- **The `--no-verify` check reads the whole command (up to 64 KiB).** It was held to the first and last 4 KiB of a command over 8 KiB because it was slow, so a `--no-verify` in the middle of a long command typed into the PowerShell tool, or into a command
+  that does not parse, was not seen.
+- **Docs: the handoff (`docs/handoff/CURRENT.md`) no longer describes the 0.4.0 pull request.** It states the current objective and the next step, which resolves itself once the tag exists.
+- **Still open:** the Headroom start-up stall (0.5.1 reports the stage that failed, the cause is not known), the live-worker items L1 to L7, and the VM, which needs a new pilot package for each release. The guard is a seat belt for a slip, not a gate for an adversary (SECURITY.md).
+
 ## 0.5.1
 **A patch release: the nightly Headroom upgrade can pass again, the Bash guard asks before more outward actions, and the docs say who chooses the model and the effort.**
 No new feature to switch on.
