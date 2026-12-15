@@ -66,6 +66,13 @@ plugins = [
   "hr-engineering@claude-hr",                       # 8 roles, 9 manual skills, 9 hooks that stay silent until .claude/hr-eng.toml exists
 ]
 
+[profiles.complete]
+description = "The owner's full setup, not the public default: engineering (standard + the hr-engineering workflow) + the third-party Ponytail plugin, which changes how the model writes code and is vendored at the pre-'band' commit 84740e3 (docs/ADDONS.md). Install with --profile complete or plugins.profile = \"complete\"."
+extends = "engineering"
+plugins = [
+  "ponytail@claude-hr",   # third-party, pinned to a reviewed commit in this repo's marketplace.json (never re-pin to v5.3+ without reading docs/ADDONS.md)
+]
+
 # Opt-in per project (NOT installed at user scope: large always-on cost outside the matching projects).
 # `claude-hr-ctl plugins suggest` looks at the current directory and tells you when to enable these.
 [project_scoped]

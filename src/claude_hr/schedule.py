@@ -173,6 +173,81 @@ def _systemd_user_ok() -> bool:
     return procutil.run(["systemctl", "--user", "show-environment"], timeout=8).returncode == 0
 
 
+# ---- lingering (Linux): the systemd --user timers stop when nobody is logged in unless the user lingers -----------------
+_USER_RE = re.compile(
+    r"[A-Za-z0-9._][A-Za-z0-9._-]{0,31}"
+)  # no leading "-": it would be read as an option
+
+
+def login_name() -> str | None:
+    """The name of the user running this process, or None. From the password database (the environment, which getpass
+    reads first, can name anyone), and only if it has a plain shape: it becomes ONE element of an argument list."""
+    try:
+        import pwd
+
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except Exception:  # noqa: BLE001 - no pwd module (Windows) or no entry: fall back to the environment, still validated
+        import getpass
+
+        try:
+            name = getpass.getuser()
+        except Exception:  # noqa: BLE001
+            return None
+    return name if _USER_RE.fullmatch(name) else None
+
+
+def _loginctl(run, *args: str):
+    """loginctl, never interactive (no polkit password prompt, stdin closed), a few seconds at most, no shell. `run` is
+    procutil.run unless a test passes another. THE ONLY place this module starts loginctl."""
+    return run(["loginctl", "--no-ask-password", *args], timeout=8, input_text="")
+
+
+def linger_state(user: str | None = None, run=None) -> str | None:
+    """'yes' / 'no' for Linger of `user` (default: this user), None when it cannot be told (not Linux, no loginctl, a
+    failure, a timeout, any other output). Never raises."""
+    try:
+        user = user or login_name()
+        if not paths.IS_LINUX or not user:
+            return None
+        r = _loginctl(run or procutil.run, "show-user", user, "--property=Linger", "--value")
+        value = (r.stdout or "").strip().lower()
+        return value if r.returncode == 0 and value in ("yes", "no") else None
+    except Exception:  # noqa: BLE001 - lingering is a nicety: it never fails setup or doctor
+        return None
+
+
+def timers_installed() -> bool:
+    """Are claude-hr's systemd user timers on disk? Filesystem only."""
+    d = paths.home() / ".config" / "systemd" / "user"
+    return any((d / f"{PREFIX}-{s}.timer").is_file() for s in JOBS)
+
+
+def is_headless() -> bool:
+    """No graphical session in this environment (no DISPLAY, no WAYLAND_DISPLAY): a server or a VM reached over ssh."""
+    return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def ensure_linger(run=None) -> str | None:
+    """Make the timers survive a logout on a machine nobody sits at: turn Linger on for THIS user when it is off (loginctl
+    allows that without root on many systems; never sudo, never a prompt). A desktop is left alone: its owner is logged in
+    when the jobs matter, and doctor says so. One line for the setup messages, None when nothing was done or it cannot be told."""
+    try:
+        user = login_name()
+        state = linger_state(user, run)
+        if not user or state is None:
+            return None
+        if state == "yes":
+            return "linger: on"
+        if not is_headless():
+            return None
+        r = _loginctl(run or procutil.run, "enable-linger", user)
+        if r.returncode == 0:
+            return "linger: enabled"
+        return f"linger: still off, needs root once (run: loginctl enable-linger {user})"
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def install(cfg: Config) -> list[str]:
     paths.ensure_dirs()
     sp = specs(cfg)
@@ -230,9 +305,9 @@ def install(cfg: Config) -> list[str]:
                 f"systemd timer {s.name}: "
                 + ("ok" if r.returncode == 0 else f"FAILED {r.stderr.strip()[:200]}")
             )
-        msgs.append(
-            "headless VM? run once as root: loginctl enable-linger $USER  (keeps timers running without a login)"
-        )
+        line = ensure_linger()
+        if line:
+            msgs.append(line)
     else:
         cur = procutil.run(["crontab", "-l"], timeout=10)
         if cur.returncode != 0 and "no crontab for" not in (cur.stderr + cur.stdout).lower():

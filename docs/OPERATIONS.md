@@ -76,6 +76,10 @@ All keys live in `~/.claude-hr/config.toml` (or `/etc/claude-hr/config.toml`, or
 | `footprint.budget_standard_tokens` | 0 | 0 = no cap (the default): `footprint` and `doctor` show the always-on estimate and nothing is refused or warned about. A number above 0 makes `doctor` warn, and `footprint --strict` exit 1, above it (standard profile only) |
 | `skills.max_description_chars` | 400 | `skills` and `plugins audit` flag longer listed descriptions |
 
+`doctor` also prints an INFO line, `plain claude`, when `claude` on PATH is the real Claude Code and not the claude-hr shim: editor
+extensions and scripts that start plain `claude` then skip claude-hr (proxy, limits, gate). Start `claude-hr`, or run
+`claude-hr-ctl shim install` and put `~/.claude-hr/bin` first on PATH. It reads PATH and the filesystem only.
+
 `doctor` reports, among the existing checks: the recipe state of the current repository (from any subdirectory), a missing `claude-hr-hook` on PATH, a foreign proxy or Headroom
 Desktop, `security-guidance` reviews that were skipped for lack of API credentials, `managed settings` (WARN when the baseline was applied by another claude-hr version or
 `setup --only settings` would still change something; FAIL on an unparsable `state/settings-merge.json`), `footprint` (the always-on token estimate for every profile; a WARN only if a cap is set with
@@ -158,8 +162,12 @@ which is disabled behind a proxy, hence ntfy.
 
 ## Scheduler specifics
 - **Windows**: Task Scheduler folder `\claude-hr\`, runs `pythonw.exe` (no console window), only while you are logged on.
-- **Linux**: `systemd --user` timers. On a headless VM run once as root: `loginctl enable-linger <user>`. Without
-  systemd (containers) it falls back to a marked cron block. `systemd-run --user` caps also need `dbus-user-session`.
+- **Linux**: `systemd --user` timers. On a headless machine (no `DISPLAY` or `WAYLAND_DISPLAY`) setup turns lingering on for
+  your own user (`loginctl enable-linger`, no root needed on most systems, never a prompt) and prints `linger: enabled`,
+  `linger: on` or, when the system refuses, `linger: still off, needs root once (run: loginctl enable-linger NAME)` (advice only: setup still succeeds); undo with `loginctl disable-linger`. A desktop is left alone. `doctor`
+  has a `linger` line: WARN when it is off on a headless machine (the daily update, the monitor and the proxy self-heal stop
+  while nobody is logged in), INFO on a desktop, OK when on; it is silent on Windows and macOS and where `loginctl` is missing.
+  Without systemd (containers) it falls back to a marked cron block. `systemd-run --user` caps also need `dbus-user-session`.
 - **macOS**: LaunchAgents `io.github.timchrist49.claude-hr.*`.
 
 ## Resource governor tuning (`~/.claude-hr/config.toml`)
@@ -221,11 +229,15 @@ claude-hr does not choose a model or an effort for you, and the managed `setting
 | What runs | Who decides it | Detail |
 |---|---|---|
 | The main conversation | You | Flags (`claude-hr --model opus --effort high`), `/model` and `/effort` inside the session, the `model`, `modelSettings` and `effortLevel` keys of your own `settings.json`, or `claude.default_flags` (below). |
-| A sub-agent | A model that Claude names in the call itself, else the `model:` line of the agent's own definition, else `CLAUDE_CODE_SUBAGENT_MODEL` when it is set, else the model of the conversation that started it (Claude Code's own order) | `hr-core` (every profile): `explorer` and `log-triage` on Haiku, `security-reviewer` on Opus. `hr-engineering` (only the `engineering` profile, and its hooks stay silent until a project is enrolled with `eng enroll`): `scout` on Haiku; `requirements-analyst`, `builder` and `tester` on Sonnet; `planner`, `plan-reviewer` and `reviewer` on Opus; `architect` on Fable, when Fable is available and authorised for the project. |
+| A sub-agent | A model that Claude names in the call itself, else the `model:` line of the agent's own definition, else `CLAUDE_CODE_SUBAGENT_MODEL` when it is set, else the model of the conversation that started it (Claude Code's own order) | `hr-core` (every profile): `explorer` and `log-triage` on Haiku, `security-reviewer` on Opus. `hr-engineering` (the `engineering` and `complete` profiles, and its hooks stay silent until a project is enrolled with `eng enroll`): `scout` on Haiku; `requirements-analyst`, `builder` and `tester` on Sonnet; `planner`, `plan-reviewer` and `reviewer` on Opus; `architect` on Fable, when Fable is available and authorised for the project. |
 | The agents of a Workflow | The model of your session: the shipped `hr-review-changes` and `hr-plan-execute` scripts name no model and no effort | `claude-hr-ctl workflows install` copies them into a project; they run only when you ask Claude for them. |
-| The effort of an agent or a skill | Nobody: none that claude-hr ships sets an `effort` | |
+| The effort of a sub-agent | The `effort:` line of the agent's own definition, else Claude Code's own rule (below). A per-call `effort` that Claude passes, or `CLAUDE_CODE_EFFORT_LEVEL`, wins over the line | `security-reviewer`, `planner`, `plan-reviewer`, `reviewer` and `architect` at `high`; `requirements-analyst`, `builder` and `tester` at `medium`. `explorer`, `log-triage` and `scout` (Haiku) set none. No skill or Workflow of claude-hr sets an effort. |
 
 Nothing in claude-hr picks a role or a model for a prompt by itself. `claude-hr-ctl eng route KIND` is a lookup (it makes no model call and starts nothing): the session, or you, still decides to delegate, and the delegation hook of the engineering plugin refuses a delegation that breaks the project's rules (a model that disagrees with the role, Fable that is not authorised, a spent budget). The one model value claude-hr can write for you is `tokens.subagent_model` (empty by default): when you fill it in, `CLAUDE_CODE_SUBAGENT_MODEL` goes into `settings.json` `env` for sub-agents that name no model themselves.
+
+**Effort per role.** Claude Code lets an agent definition carry `effort:` (`low`, `medium`, `high`, `xhigh`, `max`; the levels a model accepts depend on the model: Sonnet 5.5, Opus 5.5 and Fable accept all five, Opus 4.6 and Sonnet 4.6 have no `xhigh`, and a level above what the model supports runs at the highest supported level at or below it; checked against code.claude.com/docs/en/model-config and /sub-agents on 2026-12-15). A sub-agent on the session's own model with no `effort:` runs at the session's effort, so with `--effort ultracode` (`xhigh`) every delegated search, edit and test run would be paid at `xhigh`. The roles above therefore set their own: `medium` for the roles that execute (builder, tester, requirements-analyst) and `high` for those that plan, review or check security. The Haiku roles set none: the `haiku` alias is Haiku 5.5 on the Anthropic API but Haiku 4.5 on Bedrock, Google Cloud's Agent Platform and Foundry, and the docs list no effort levels for Haiku 4.5 and do not say what happens when one is set there; a sub-agent on a model other than the session's does not take the session's effort anyway. The role table (`tests/test_roles_effort.py`) is the source for these values. `claude-hr-ctl eng route` shows the role and the model, not the effort.
+
+**The delegation line and what it is not.** The managed CLAUDE.md asks the session, when it delegates (Agent calls, Workflow stages), to name the cheapest model and effort that can do the job instead of inheriting its own: search and log reading `haiku`, `low`; mechanical edits and test runs `sonnet`, `medium`; planning, review and security `opus`, `high`. It is one line (about 60 tokens in every session), a request to the model and not a guarantee. Routing in claude-hr is fixed roles plus that rule: there is no automatic router, and `ultracode` multiplies the number of sub-agents (by one measurement, 76 percent of one account's token cost was sub-agents and workflows), so the effort they run at matters more than it would in a plain session.
 
 **`--effort ultracode`** is two things at once: effort `xhigh`, and the separate Claude Code switch `ultracode` (Claude plans a multi-agent workflow for each substantial task, whatever the effort). It needs Claude Code 2.1.203 or later; an older one prints `Unknown --effort value 'ultracode'` and starts at the default effort. `ultracode` is **not** a valid value for `effortLevel` in `settings.json` or for `CLAUDE_CODE_EFFORT_LEVEL`: for every session Claude Code has its own `ultracode` settings key (`"ultracode": true`), which has not been tried here at user scope. claude-hr writes neither.
 
@@ -307,7 +319,7 @@ baseline:
 
 ## The engineering workflow (opt-in): enrolling a project, the pilot package
 Contract: [ENGINEERING.md](ENGINEERING.md). Nothing here runs until the `hr-engineering` plugin is installed
-(`claude-hr-ctl setup --profile engineering`, or `claude plugin install hr-engineering@claude-hr --scope project`) and a
+(`claude-hr-ctl setup --profile engineering`, or `--profile complete`, the maintainer's own setup, which is `engineering` plus Ponytail; or `claude plugin install hr-engineering@claude-hr --scope project`) and a
 project is enrolled.
 ```
 claude-hr-ctl eng enroll                      # dry run: what would change (files, the 3-line CLAUDE.md block, the plan template)

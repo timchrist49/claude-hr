@@ -19,7 +19,7 @@ repository.
 
 ## It is opt-in
 
-No profile installs it except `engineering`, and it is not part of `minimal`, `standard`, `process`, `audit`, `full` or
+No profile installs it except `engineering` and `complete` (which extends it), and it is not part of `minimal`, `standard`, `process`, `audit`, `full` or
 `lean-output`. A project is only affected once it has been enrolled.
 
 1. Install the plugin: `claude-hr-ctl setup --profile engineering`, or for one project only

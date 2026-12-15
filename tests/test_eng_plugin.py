@@ -173,7 +173,7 @@ def test_a_role_is_named_by_its_file_runs_on_the_model_of_its_family_and_asks_fo
     """A stray `permissionMode`, `hooks` or `mcpServers` key would be a privilege grant nobody reviewed."""
     fields, _ = agent(role)
     assert fields["name"] == role and fields["model"] == ROLES[role]
-    assert set(fields) <= {"name", "description", "model", "tools", "omitClaudeMd"}
+    assert set(fields) <= {"name", "description", "model", "effort", "tools", "omitClaudeMd"}
 
 
 @pytest.mark.parametrize("role", ROLES)

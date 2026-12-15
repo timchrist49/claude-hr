@@ -1527,7 +1527,16 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     s.add_argument("--skip", nargs="+", choices=ALL_STEPS)
     s.add_argument(
         "--profile",
-        choices=["minimal", "standard", "process", "audit", "full", "lean-output", "engineering"],
+        choices=[
+            "minimal",
+            "standard",
+            "process",
+            "audit",
+            "full",
+            "lean-output",
+            "engineering",
+            "complete",
+        ],
     )
     s.add_argument("--dry-run", action="store_true")
     s.add_argument(

@@ -221,6 +221,50 @@ def _unrouted_claude_check(cfg: Config) -> Check | None:
     )
 
 
+def _linger_check(run=None) -> Check | None:
+    """Linux with claude-hr's systemd user timers: without lingering they run only while someone is logged in, so a headless
+    VM silently loses its daily update and its monitor. OK when on; WARN when off on a machine that looks headless (no
+    DISPLAY, no WAYLAND_DISPLAY), INFO on a desktop. None (silent) when not Linux, no timers or it cannot be told."""
+    try:
+        if not paths.IS_LINUX or not schedule.timers_installed():
+            return None
+        state = schedule.linger_state(run=run)
+        if state is None:
+            return None
+        if state == "yes":
+            return Check("linger", OK, "on: the scheduled jobs run without anyone logged in")
+        user = schedule.login_name() or "$USER"
+        fix = f"run once as root: loginctl enable-linger {user}"
+        detail = "off: the scheduled jobs (daily update, monitor, proxy self-heal) stop while nobody is logged in"
+        if not schedule.is_headless():
+            return Check(
+                "linger",
+                INFO,
+                f"{detail}; on a desktop that is usually fine. To keep them running: {fix}",
+            )
+        return Check("linger", WARN, detail, fix)
+    except Exception:  # noqa: BLE001 - an optional probe (an unreadable folder, a odd platform) must never break doctor
+        return None
+
+
+def _plain_claude_check() -> Check | None:
+    """INFO when `claude` on PATH is the real Claude Code and not the claude-hr shim: editor extensions and scripts that
+    start plain `claude` then skip claude-hr (proxy, limits, gate). PATH and the filesystem only; stops at the first hit."""
+    try:
+        first = next(procutil.iter_which("claude"), None)
+        if first is None or procutil._is_shim(first):
+            return None
+        shim_dir = paths.bin_dir()
+    except Exception:  # noqa: BLE001 - an optional probe must never break doctor
+        return None
+    return Check(
+        "plain claude",
+        INFO,
+        f"plain claude does not go through claude-hr ({first}); start claude-hr, or run claude-hr-ctl shim install "
+        f"to install the shim (then put {shim_dir} first on PATH)",
+    )
+
+
 def _plan_meter_check() -> Check | None:
     """The plan meter from Headroom's last poll: a WARN when the 7-day window is full and extra usage (billed at API prices)
     is on or nearly used up, an INFO when the window is nearly full, otherwise one OK line. None without a poll."""
@@ -812,6 +856,9 @@ def run(cfg: Config, cwd: Path, deep: bool = False) -> list[Check]:
     unrouted = _unrouted_claude_check(cfg)
     if unrouted:
         out.append(unrouted)
+    plain = _plain_claude_check()
+    if plain:
+        out.append(plain)
     plan = _plan_meter_check()
     if plan:
         out.append(plan)
@@ -880,6 +927,9 @@ def run(cfg: Config, cwd: Path, deep: bool = False) -> list[Check]:
             "claude-hr-ctl schedule install" if "no scheduled" in jobs[0] else "",
         )
     )
+    linger = _linger_check()
+    if linger:
+        out.append(linger)
     try:
         out += creds.run_checks(cfg)
     except Exception as exc:  # noqa: BLE001 - e.g. an unparsable ~/.claude.json, already reported above

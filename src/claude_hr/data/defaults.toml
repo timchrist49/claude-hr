@@ -26,7 +26,7 @@ default_flags = []           # extra flags always prepended to interactive/headl
 env = {}                     # extra env vars written into settings.json `env`
 
 [plugins]
-profile = "standard"         # minimal | standard | process | audit | full | lean-output | engineering  (see src/claude_hr/data/plugins.toml); `setup --profile X` saves X here
+profile = "standard"         # minimal | standard | process | audit | full | lean-output | engineering | complete  (see src/claude_hr/data/plugins.toml); `setup --profile X` saves X here
 
 [engineering]
 # The hooks of the opt-in hr-engineering plugin (docs/ENGINEERING.md section 8) read these from the ENVIRONMENT only, not from
