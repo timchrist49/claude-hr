@@ -125,3 +125,57 @@ def test_learned_block_budget(sandbox, tmp_path):
     (tmp_path / "CLAUDE.local.md").write_text(block)
     (tmp_path / ".gitignore").write_text("CLAUDE.local.md\n")
     assert any("auto-learned" in f.message for f in lint(tmp_path).findings)
+
+
+# ---- the managed baseline: the delegation line -------------------------------------------------------------------------------
+BASELINE = (
+    Path(__file__).resolve().parents[1] / "src" / "claude_hr" / "data" / "claude-md" / "baseline.md"
+)
+
+
+def _baseline_sections() -> dict[str, str]:
+    import re
+
+    text = BASELINE.read_text(encoding="utf-8").replace("\r\n", "\n")
+    return {s.split("\n", 1)[0]: s for s in re.split(r"(?m)^(?=## )", text)}
+
+
+def test_the_baseline_asks_for_a_named_model_and_effort_when_delegating_in_at_most_three_lines():
+    context = _baseline_sections()["## Context"]
+    lines = [
+        ln
+        for ln in context.splitlines()
+        if "delegating" in ln or "haiku" in ln or "sonnet, medium" in ln
+    ]
+    assert 1 <= len(lines) <= 3
+    text = " ".join(lines)
+    for needle in (
+        "Agent calls",
+        "Workflow stages",
+        "cheapest model and effort",
+        "haiku, low",
+        "sonnet, medium",
+        "opus, high",
+    ):
+        assert needle in text, needle
+    assert all(len(ln) < 320 for ln in lines), "short lines: every session pays for them"
+
+
+def test_the_baseline_security_and_scope_wording_is_untouched():
+    import hashlib
+
+    sections = _baseline_sections()
+    digest = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in sections.items()}
+    assert (
+        digest["## Security"] == "049ed8f633217864f802d3a210a06f90b2bab0287b0aea0304bbf0936414db02"
+    )
+    assert digest["## Scope"] == "61fb4e5160c79d94ff7d538ec807169455624bfbcb028607311b2fa7918eb89d"
+
+
+def test_the_baseline_stays_small_and_lints_clean(sandbox, tmp_path):
+    """It is loaded in every session: about 20 lines and under 2.2 kB (the delegation line added 266 bytes, about 60 tokens)."""
+    text = BASELINE.read_text(encoding="utf-8")
+    assert len(text.splitlines()) <= 21 and len(text.encode()) < 2200
+    (tmp_path / "CLAUDE.md").write_text(text)
+    rep = lint(tmp_path)
+    assert not [f for f in rep.findings if f.severity == "fail"]
