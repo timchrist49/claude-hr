@@ -582,7 +582,9 @@ def test_hr_engineering_is_in_no_profile_but_engineering():
     assert "hr-engineering" in _profile_plugin_names(profiles, "engineering")
     assert profiles["engineering"].get("extends") == "standard"
     holders = {n for n in profiles if "hr-engineering" in _profile_plugin_names(profiles, n)}
-    assert holders == {"engineering"}, f"hr-engineering is installed by {sorted(holders)}"
+    assert holders == {"engineering", "complete"}, (
+        f"hr-engineering is installed by {sorted(holders)}"
+    )
 
 
 def test_the_hook_binary_is_called_by_name_with_no_shell_in_hr_gates():

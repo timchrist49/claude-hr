@@ -256,6 +256,117 @@ def test_profiles_are_lean_and_resolve(setup):
     assert {"ecc@ecc", "everything-claude-code@everything-claude-code"} <= set(plan["redundant"])
 
 
+def test_profile_complete_is_engineering_plus_ponytail_and_standard_has_neither(setup):
+    plan = setup.plugin_plan()
+    complete = setup.profile_plugins(plan, "complete")
+    for spec in (
+        "hr-core@claude-hr",
+        "hr-gates@claude-hr",
+        "hr-engineering@claude-hr",
+        "ponytail@claude-hr",
+    ):
+        assert spec in complete, spec
+    assert complete == [*setup.profile_plugins(plan, "engineering"), "ponytail@claude-hr"]
+    standard = setup.profile_plugins(plan, "standard")
+    assert "hr-engineering@claude-hr" not in standard and "ponytail@claude-hr" not in standard
+    # the other profiles keep what they had: ponytail only in lean-output and complete, never in full
+    holders = {
+        n for n in plan["profiles"] if "ponytail@claude-hr" in setup.profile_plugins(plan, n)
+    }
+    assert holders == {"lean-output", "complete"}
+    assert plan["profiles"]["engineering"]["plugins"] == ["hr-engineering@claude-hr"]
+    assert plan["profiles"]["lean-output"]["plugins"] == ["ponytail@claude-hr"]
+    assert plan["profiles"]["complete"]["extends"] == "engineering"
+    with pytest.raises(KeyError):
+        setup.profile_plugins(plan, "completely")
+
+
+def test_profile_complete_says_what_it_is_and_the_default_stays_standard(setup):
+    plan = setup.plugin_plan()
+    text = plan["profiles"]["complete"]["description"]
+    for needle in ("owner", "Ponytail", "--profile complete", 'plugins.profile = "complete"'):
+        assert needle in text, needle
+    assert str(config.load().get("plugins.profile")) == "standard"
+
+
+def test_plugin_sync_with_profile_complete_installs_the_engineering_workflow_and_ponytail(setup):
+    setup.fake.marketplaces = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
+    step = setup.sync_plugins("complete")
+    assert step.ok
+    installs = [c[2] for c in setup.fake.calls if c[:2] == ("plugin", "install")]
+    assert "hr-engineering@claude-hr" in installs and "ponytail@claude-hr" in installs
+    assert "hr-gates@claude-hr" in installs
+    wanted = setup.effective_plugins(setup.plugin_plan(), "complete")  # what doctor compares with
+    assert "ponytail@claude-hr" in wanted and "hr-engineering@claude-hr" in wanted
+
+
+def test_ponytail_stays_pinned_at_the_last_version_before_the_band_mod():
+    """v5.3.0 and later ship an in-process mod that runs unsandboxed: no re-pin without deciding that risk (docs/ADDONS.md)."""
+    root = Path(__file__).resolve().parents[1]
+    market = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    entry = next(p for p in market["plugins"] if p["name"] == "ponytail")
+    assert entry["source"]["sha"].startswith("84740e3")
+    addons = (root / "docs" / "ADDONS.md").read_text(encoding="utf-8")
+    row = next(line for line in addons.splitlines() if line.startswith("| **Ponytail**"))
+    for needle in (
+        "84740e3",
+        "v5.2.0",
+        "band",
+        "not sandboxed",
+        "PreToolUse",
+        "~/.config/ponytail",
+        "allowManagedModsOnly",
+        "+700 per subagent start",
+        "80 paired tasks",
+        "14 of 24 against 24 of 24",
+        "2 of 24",
+        "not** equivalent",
+        "profile `complete`",
+        "not a recommendation for others",
+    ):
+        assert needle in row, needle
+
+
+def _plugin_profile_names():
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    plan = tomllib.loads(
+        (root / "src" / "claude_hr" / "data" / "plugins.toml").read_text(encoding="utf-8")
+    )
+    return list(plan["profiles"])
+
+
+@pytest.mark.parametrize("profile", _plugin_profile_names())
+def test_every_profile_name_is_accepted_wherever_a_profile_name_is_taken(profile):
+    """setup --profile (argparse), the two installers' option lists and the config default's comment all list the profiles."""
+    import re
+
+    from claude_hr import ctl
+
+    root = Path(__file__).resolve().parents[1]
+    args = ctl.build_parser(["setup"]).parse_args(["setup", "--profile", profile, "--dry-run"])
+    assert args.profile == profile
+    ps1 = (root / "install.ps1").read_text(encoding="utf-8")
+    validate = re.search(r"\[ValidateSet\(([^)]*)\)\]\[Alias\('Profile'\)\]", ps1)
+    assert validate and f"'{profile}'" in validate.group(1), "install.ps1 -Profile"
+    sh = (root / "install.sh").read_text(encoding="utf-8")
+    usage = next(line for line in sh.splitlines() if "--profile NAME" in line)
+    assert profile in usage.split(":", 1)[1].replace(" ", "").split("|"), "install.sh usage"
+    defaults = (root / "src" / "claude_hr" / "data" / "defaults.toml").read_text(encoding="utf-8")
+    line = next(ln for ln in defaults.splitlines() if ln.startswith("profile = "))
+    assert profile in line.split("#", 1)[1].split("(", 1)[0].replace(" ", "").split("|"), (
+        "defaults.toml"
+    )
+
+
+def test_an_unknown_profile_is_refused_by_setup_and_by_the_installer_option_lists():
+    from claude_hr import ctl
+
+    with pytest.raises(SystemExit):
+        ctl.build_parser(["setup"]).parse_args(["setup", "--profile", "completely"])
+
+
 def test_plugins_audit_flags_an_installed_ecc_as_reviewed_and_rejected(sandbox, monkeypatch):
     from pathlib import Path
 

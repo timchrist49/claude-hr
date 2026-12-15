@@ -244,6 +244,12 @@ checks of the PR head. Automated tests use `FixtureRemote`; a live GitHub result
 | `reviewer` | opus | independent post-change review | read-only |
 | `architect` | fable | difficult architecture or material drift, when available and authorized | read-only |
 
+* **Effort.** The agent files also carry `effort:` so that a delegated role does not inherit the session's own effort (an
+  `ultracode` session runs at `xhigh`): `planner`, `plan-reviewer`, `reviewer` and `architect` at `high`;
+  `requirements-analyst`, `builder` and `tester` at `medium`. `scout` (Haiku) sets none: the `haiku` alias is a model that
+  accepts effort on the Anthropic API (Haiku 5.5) and one that the docs list no level for elsewhere (Haiku 4.5). A level the
+  model does not support runs at the highest supported level below it. `eng route` and the delegation hook do not read the
+  effort; they decide by role and model family only. `tests/test_roles_effort.py` holds the table.
 * Simple edits stay with the lead (`eng route tiny` never delegates). `eng route <kind>` picks a role without a model call and
   never routes to anything the project did not approve: Fable that is unavailable or not authorized gives `blocked` unless
   `[models] fallback` names an approved substitute; an exhausted retry, escalation or parallelism budget gives `blocked` too.
