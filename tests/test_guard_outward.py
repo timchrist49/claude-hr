@@ -190,6 +190,15 @@ ASK_OUTWARD = [
     "git checkout HEAD -- .",
     "git RESET --hard",
     "git Clean -f",
+    # long options that take no value and share their start with one that does (`--login` is not `--login-class`)
+    "sudo --login git push --tags",
+    "sudo --login --user root git push --tags",
+    "sudo --preserve-env git push --tags",
+    "sudo --shell git branch -D x",
+    "sudo --set-home git push origin v0.5.1",
+    "env --ignore-environment git push --tags",
+    "timeout --foreground 5 git push --tags",
+    "timeout --preserve-status 5 git push --tags",
     # abbreviated long options of a prefix program and of env -S, and the other spellings of the whole tree
     "sudo --us root git push --tags",
     "sudo --gro staff git push --tags",

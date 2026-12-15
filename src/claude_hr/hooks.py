@@ -311,6 +311,15 @@ _PREFIX_OPTIONS: dict[str, frozenset[str]] = {
     "nohup": frozenset(),
 }
 _PREFIX_POSITIONALS = {"timeout": 1}
+# the long options that take NO value but start the same way as one that does (`--login` and `--login-class` of sudo): they are
+# whole words, whatever getopt would make of a shorter prefix
+_PREFIX_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset(
+        {"--login", "--shell", "--stdin", "--set-home", "--preserve-env", "--background", "--edit"}
+    ),
+    "env": frozenset({"--ignore-environment", "--null", "--debug"}),
+    "timeout": frozenset({"--foreground", "--preserve-status", "--verbose"}),
+}
 
 
 def _skip_prefix(words: list[str], i: int = 0) -> int:
@@ -337,11 +346,16 @@ def _skip_prefix(words: list[str], i: int = 0) -> int:
                 break
             if option.startswith("--") and len(option) > 2:
                 # `--user root` takes the next word, `--user=root` carries it; getopt_long also takes `--us root`
-                name = option.partition("=")[0]
+                spelled = option.partition("=")[0]
                 longs = [o for o in takes_value if o.startswith("--")]
-                takes = "=" not in option and (
-                    name in takes_value
-                    or (len(name) > 3 and any(o.startswith(name) for o in longs))
+                takes = (
+                    "=" not in option
+                    and spelled
+                    not in _PREFIX_FLAGS.get(name, ())  # `--login` is whole: not `--login-class`
+                    and (
+                        spelled in takes_value
+                        or (len(spelled) > 3 and any(o.startswith(spelled) for o in longs))
+                    )
                 )
                 i += 2 if takes else 1
             elif option.startswith("-") and len(option) > 1:
