@@ -163,6 +163,33 @@ ASK_OUTWARD = [
     "doas -u root git push --tags",
     "sudo -u deploy env -i X=1 timeout 9 git push --tags",
     "/usr/bin/sudo -u deploy /usr/bin/git push --tags",
+    # long options of a prefix program, a short cluster that ends in a value option, and `env -S`
+    "sudo --user root git push --tags",
+    "sudo --user=root --group staff git push origin v0.5.1",
+    "sudo -Eu root git push --tags",
+    "sudo -iu root git branch -D x",
+    "sudo -a bsdauth git push --tags",
+    "env -S 'git push --tags'",
+    "env -S'git push --tags'",
+    "env --split-string='git push origin v0.5.1'",
+    "env -i -S 'A=1 git branch -D x'",
+    "timeout --kill-after=5 60 git push --tags",
+    "nice --adjustment=5 git push --tags",
+    # abbreviations that git accepts, a "." pathspec wherever it stands, and an upper-case subcommand
+    "git push --mi",
+    "git push --mir origin",
+    "git reset --ha",
+    "git reset --har HEAD~2",
+    "git clean --fo",
+    "git clean --forc -d",
+    "git restore -s HEAD .",
+    "git restore --source HEAD .",
+    "git restore --source=HEAD~1 --worktree .",
+    "git checkout HEAD .",
+    "git checkout main -- .",
+    "git checkout HEAD -- .",
+    "git RESET --hard",
+    "git Clean -f",
     # --mirror and --prune delete on the remote
     "git push --mirror",
     "git push --mirror origin",
@@ -191,6 +218,14 @@ ASK_OUTWARD = [
 ]
 NO_ASK_OUTWARD = [
     # the new words and options, used without any outward effect
+    "sudo --user root git status",
+    "sudo -Eu root git log",
+    "env -S 'git status'",
+    "git reset --h",
+    "git restore -s HEAD file.txt",
+    "git checkout HEAD file.txt",
+    "git checkout main -- file.txt",
+    "git clean --dry-run -d",
     "sudo -u deploy git status",
     "sudo -u deploy git push origin feature",
     "env -i git log --oneline",
@@ -377,6 +412,9 @@ def test_look_alikes_are_not_interrupted(monkeypatch, capsys, cmd):
 # Bash things (PowerShell has no such syntax).
 POWERSHELL_GAPS = {
     "GIT_SSH_COMMAND='ssh -i k' git push --tags",
+    "env -S 'git push --tags'",  # a command line inside an option's value is a Bash-reader feature
+    "env -S'git push --tags'",
+    "env --split-string='git push origin v0.5.1'",
     "sh -c 'git push --tags'",
     'bash -lc "git branch -D x"',
     "eval git push --tags",

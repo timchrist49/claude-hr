@@ -263,6 +263,18 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
         text = word.translate(_UNMASK)
         if "$(" in text or "`" in text:
             found += text.split("$(")[1:] + text.split("`")[1::2]
+    for j in range(
+        min(start, len(words))
+    ):  # `env -S 'git push --tags'`: the value of -S is a command line
+        if _program(words[j]) == "env":
+            for k in range(j + 1, min(start, len(words))):
+                option = words[k]
+                if option in ("-S", "--split-string") and k + 1 < len(words):
+                    found.append(words[k + 1].translate(_UNMASK))
+                elif option.startswith("--split-string="):
+                    found.append(option.partition("=")[2].translate(_UNMASK))
+                elif option.startswith("-S") and not option.startswith("--") and len(option) > 2:
+                    found.append(option[2:].translate(_UNMASK))
     if start < len(words):
         name = words[start].lower().rsplit("/", 1)[-1].removesuffix(".exe")
         if name == "eval":
@@ -280,7 +292,11 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
 # the programs that run another program, and the options of theirs that take a value in the next word (`sudo -u root git ...`,
 # `env -u NAME git ...`, `nice -n 5 git ...`); a number of positional words come first for some (`timeout 60 git ...`)
 _PREFIX_OPTIONS: dict[str, frozenset[str]] = {
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-T", "-U", "-r", "-t", "-D", "-R"}),
+    "sudo": frozenset(
+        {"-u", "-g", "-h", "-p", "-C", "-T", "-U", "-r", "-t", "-D", "-R", "-a", "-c"}
+        | {"--user", "--group", "--host", "--prompt", "--chdir", "--close-from", "--role", "--type"}
+        | {"--other-user", "--command-timeout", "--login-class", "--auth-type"}
+    ),
     "doas": frozenset({"-u", "-C"}),
     "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
     "time": frozenset({"-f", "-o", "--format", "--output"}),
@@ -315,10 +331,15 @@ def _skip_prefix(words: list[str], i: int = 0) -> int:
             if option == "--":
                 i += 1
                 break
-            if option.startswith("-") and len(option) > 1:
+            if option.startswith("--") and len(option) > 2:
                 i += (
                     2 if option in takes_value else 1
-                )  # `-u root`; `-uroot`, `--user=root` and `-i` take no next word
+                )  # `--user root`; `--user=root` carries its value
+            elif option.startswith("-") and len(option) > 1:
+                # a cluster of short options ends at the first letter that takes a value: `-u root` and `-Eu root` take the next
+                # word, `-uroot` carries it, `-i` takes none
+                at = next((n for n, ch in enumerate(option[1:], 1) if f"-{ch}" in takes_value), 0)
+                i += 2 if at == len(option) - 1 else 1
             elif positionals and not _ENV_ASSIGN.match(option):
                 positionals -= 1
                 i += 1
@@ -582,7 +603,7 @@ def _git_outward(words: list[str], j: int) -> str | None:
             break
     if j >= len(words):
         return None
-    sub, args = words[j], words[j + 1 :]
+    sub, args = words[j].lower(), words[j + 1 :]
     if sub == "push":
         return _push_risk(args)
     if sub == "branch":
@@ -595,29 +616,27 @@ def _git_outward(words: list[str], j: int) -> str | None:
 def _discard_risk(sub: str, args: list[str]) -> str | None:
     """`git reset --hard`, `git clean -f`, `git checkout .`, `git restore .`: the work in the tree that no commit holds."""
     if sub == "reset":
-        return "discards uncommitted work (git reset --hard)" if "--hard" in args else None
+        # git takes an unambiguous abbreviation of a long option (`--ha`); `--h` would be --help
+        for arg in args:
+            if arg == "--":
+                break
+            if arg.startswith("--") and _long_option(arg.partition("=")[0], "--hard", 4):
+                return "discards uncommitted work (git reset --hard)"
+        return None
     if sub == "clean":
         for arg in args:
             if arg == "--":
                 break
-            if arg == "--force" or (
-                arg.startswith("-") and not arg.startswith("--") and "f" in arg.lower()
-            ):
+            if arg.startswith("--"):
+                if _long_option(arg.partition("=")[0], "--force", 3):
+                    return "deletes untracked files (git clean -f)"
+            elif arg.startswith("-") and "f" in arg.lower():
                 return "deletes untracked files (git clean -f)"
         return None
-    if sub == "checkout":
-        rest = args[1:] if args[:1] == ["--"] else args
-        words = rest[:1]
-    elif sub == "restore":
-        skipped = 0
-        while skipped < len(args) and args[skipped].startswith(
-            "-"
-        ):  # `--staged`, `--source=HEAD`, a bare `--`
-            skipped += 1
-        words = args[skipped : skipped + 1]
-    else:
-        return None
-    return "discards all uncommitted changes in the working tree" if words == ["."] else None
+    if sub in ("checkout", "restore"):
+        # a "." word is the whole tree, wherever the options (`-s HEAD`, `--source HEAD`, `HEAD`, `--`) put it
+        return "discards all uncommitted changes in the working tree" if "." in args else None
+    return None
 
 
 def _push_risk(args: list[str]) -> str | None:
@@ -647,7 +666,7 @@ def _push_risk(args: list[str]) -> str | None:
                 force = True
             elif _long_option(name, "--delete", 4):
                 delete = True
-            elif _long_option(name, "--mirror", 4):
+            elif _long_option(name, "--mirror", 3):
                 mirror = True
             elif _long_option(name, "--prune", 5):
                 prune = True
