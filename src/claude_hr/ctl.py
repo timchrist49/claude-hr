@@ -104,6 +104,16 @@ def cmd_launchers(a, cfg) -> int:
     return 0 if res.ok else 1
 
 
+PROFILE_IGNORED_NOTE = "note: --profile is ignored; claude-hr has one setup since 0.7.0"
+
+
+def _note_profile_ignored(a) -> None:
+    """`--profile X` (any string) was the plugin profile of 0.2 to 0.6. Scripts and the installers of those releases still pass
+    it: it is accepted, says so in one line and changes nothing (the config key is no longer read either)."""
+    if getattr(a, "profile", None) is not None:
+        out(PROFILE_IGNORED_NOTE)
+
+
 def cmd_setup(a, cfg) -> int:
     paths.ensure_dirs()
     steps = [s for s in ALL_STEPS if (not a.only or s in a.only) and s not in (a.skip or [])]
@@ -111,15 +121,7 @@ def cmd_setup(a, cfg) -> int:
     hr = Headroom(cfg)
     setup = ClaudeSetup(cfg, hr, claude, dry=a.dry_run)
     failed = 0
-    if a.profile:
-        cfg.data.setdefault("plugins", {})["profile"] = a.profile
-        if not a.dry_run:
-            # a profile chosen at install time must stick: doctor, `plugins sync` and every later `setup` read the config
-            ok, msg = _persist_config("plugins.profile", a.profile)
-            out(
-                f"[{'ok ' if ok else 'ERR'}] plugin profile: {msg if not ok else f'{a.profile} saved to {paths.user_config_file()}'}"
-            )
-            failed += 0 if ok else 1
+    _note_profile_ignored(a)
     if not a.dry_run and str(cfg.get("headroom.footprint", "auto")) == "lite":
         # the lite choice (often made with an environment variable for the installer) decides which Headroom extras later
         # reinstalls and upgrades use, so it must outlive this process
@@ -204,7 +206,7 @@ def cmd_setup(a, cfg) -> int:
     if not a.dry_run:
         write_json(
             st_file,
-            {"version": __version__, "ts": time.time(), "profile": cfg.get("plugins.profile")},
+            {"version": __version__, "ts": time.time()},
         )
         # Remember, per step, which release each part of the baseline came from (and which Claude config directory it went
         # to), so doctor and the daily update job can tell when a newer release (installed unattended) has not been applied
@@ -260,7 +262,13 @@ def cmd_uninstall(a, cfg) -> int:
         # whatever else happens below: the machine is no longer "set up", so no later update run re-applies the baseline
         claude_setup.clear_setup_markers()
     if claude and not a.dry_run:
-        for pid in ("hr-core@claude-hr", "hr-gates@claude-hr"):
+        # every plugin of the claude-hr marketplace (the one setup installs all four); the others come from other marketplaces
+        for pid in (
+            "hr-core@claude-hr",
+            "hr-gates@claude-hr",
+            "hr-engineering@claude-hr",
+            "ponytail@claude-hr",
+        ):
             procutil.run(
                 [str(claude), "plugin", "uninstall", pid, "--scope", "user", "-y"], timeout=120
             )
@@ -517,6 +525,7 @@ def cmd_headroom(a, cfg) -> int:
 
 
 def cmd_plugins(a, cfg) -> int:
+    _note_profile_ignored(a)
     claude = procutil.find_claude(str(cfg.get("claude.binary", "") or ""))
     if not claude:
         out("claude not found")
@@ -524,7 +533,7 @@ def cmd_plugins(a, cfg) -> int:
     hr = Headroom(cfg)
     setup = ClaudeSetup(cfg, hr, claude, dry=getattr(a, "dry_run", False))
     if a.action == "sync":
-        st = setup.sync_plugins(a.profile, prune=a.prune)
+        st = setup.sync_plugins(prune=a.prune)
         _print_step(st)
         return 0 if st.ok else 1
     if a.action == "update":
@@ -1070,6 +1079,19 @@ def cmd_job(a, cfg) -> int:
 # ---------------------------------------------------------------------------------------------
 # dev workflow: format / verify / audit / scaffold / footprint / trail
 # ---------------------------------------------------------------------------------------------
+def _tracked_enrolment(root: Path) -> bool:
+    """True when `root` is enrolled in the engineering workflow the TRACKED way (a reviewed, committed .claude/hr-eng.toml).
+    Anything else, including no enrolment, is False. Never raises."""
+    try:
+        from .eng import project
+
+        top = project.find_enrollment(root)
+        cfg = project.load_project(top) if top is not None else None
+        return cfg is not None and not cfg.private
+    except Exception:  # noqa: BLE001 - a question about a nicety must never stop `verify init`
+        return False
+
+
 def _repo_root() -> Path:
     return worktree.repo_root(Path.cwd()) or Path.cwd()
 
@@ -1186,6 +1208,12 @@ def cmd_verify(a, cfg) -> int:
         except (ValueError, OSError) as exc:
             out(f"cannot write {cp}: {verify.safe_text(str(exc))}")
             return 1
+        # a repository enrolled the tracked way (the owner's own, reviewed like code) may commit the recipe; in any other
+        # repository the file stays out of `git status` (the git exclude file of this clone), like the gate offer does
+        if not _tracked_enrolment(root):
+            kept = gate_offer.exclude_locally(root)
+            if kept in ("added", "already"):
+                out("(kept out of `git status` through .git/info/exclude)")
         out(
             f"wrote {cp}\nReview it (these commands run at the end of each Claude turn), then, in a terminal "
             "outside Claude Code: claude-hr-ctl verify trust"
@@ -1234,10 +1262,6 @@ def cmd_verify(a, cfg) -> int:
         if not (cfg.flag("gates.enabled", True) and cfg.flag("verify.gate", True)):
             out(
                 "note: gates.enabled or verify.gate is off in your config, so the end-of-turn gate will not run until you turn it on"
-            )
-        if str(cfg.get("plugins.profile", "standard")).strip().lower() == "minimal":
-            out(
-                "note: the minimal plugin profile does not install hr-gates (the end-of-turn hook): claude-hr-ctl setup --profile standard"
             )
         outcome = gate_offer.offer_now(root, cfg, out, explicit=True)
         return {"enabled": 0, "already-on": 0, "unavailable": 2}.get(outcome, 1)
@@ -1527,23 +1551,17 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     s.add_argument("--skip", nargs="+", choices=ALL_STEPS)
     s.add_argument(
         "--profile",
-        choices=[
-            "minimal",
-            "standard",
-            "process",
-            "audit",
-            "full",
-            "lean-output",
-            "engineering",
-            "complete",
-        ],
+        nargs="?",
+        const="",
+        metavar="NAME",
+        help=argparse.SUPPRESS,  # deprecated: accepted and ignored since 0.7.0 (one setup)
     )
     s.add_argument("--dry-run", action="store_true")
     s.add_argument(
         "--force", action="store_true", help="overwrite settings keys you changed yourself"
     )
     s.add_argument(
-        "--prune", action="store_true", help="uninstall user-scope plugins outside the profile"
+        "--prune", action="store_true", help="uninstall user-scope plugins outside the plugin list"
     )
     s.add_argument("--no-headroom-install", action="store_true")
     s.set_defaults(fn=cmd_setup)
@@ -1589,7 +1607,7 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
 
     s = sub.add_parser("plugins")
     s.add_argument("action", choices=["list", "sync", "update", "audit", "suggest"])
-    s.add_argument("--profile")
+    s.add_argument("--profile", nargs="?", const="", metavar="NAME", help=argparse.SUPPRESS)
     s.add_argument("--prune", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_plugins)

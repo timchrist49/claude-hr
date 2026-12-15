@@ -6,12 +6,12 @@ lets `cli_ext.register(sub, cli_common)` add the other groups when that module e
 function. A command function takes the parsed args and returns the exit code: 0 done, 1 blocked or conflicts (the
 blockers are printed), 2 refused (`eng: <reason>` on stderr).
 
-This module owns the core workflow: enroll, status, resume, recover, work, check, plan, handoff and doctor. Every
+This module owns the core workflow: enroll, unenroll, status, resume, recover, work, check, plan, handoff and doctor. Every
 other module is imported inside the function that needs it, so `--help` is fast and works outside a repository.
 Read-only verbs (status, resume without --note, work show|list|reconcile, check status, plan show|check|authoritative,
 handoff check, doctor) open the ledger with create=False and write no file.
 
-Readings of the contract (recorded as deviations): every verb but `enroll` needs an enrolled project; `handoff write` in
+Readings of the contract (recorded as deviations): every verb but `enroll` and `unenroll` needs an enrolled project; `handoff write` in
 a clone without a ledger keeps the committed state.json instead of replacing it with an empty one; plan IDs ever seen
 are kept in the ledger meta `ids_seen` (plus the committed state.json) so `plan check` catches a deleted row.
 
@@ -106,6 +106,43 @@ def _register_core(sub) -> None:
     s.add_argument("--client", help="client id (default: the folder name)")
     s.add_argument("--github", metavar="OWNER/REPO", help="the GitHub destination (default: none)")
     s.add_argument("--apply", action="store_true", help="write the files that do not exist yet")
+    s.add_argument(
+        "--private",
+        action="store_true",
+        help="enroll privately: plans and notes in the untracked .claude/hr/, listed in git's info/exclude, "
+        "nothing to commit (the SessionStart hook does this by itself in a git work tree)",
+    )
+    s.add_argument(
+        "--repair",
+        action="store_true",
+        help="with --private: put the exclude entry of a private project back and verify it with git",
+    )
+
+    s = _verb(
+        sub,
+        "unenroll",
+        cmd_unenroll,
+        "remove a PRIVATE enrollment (dry run unless --apply); .claude/hr/ is kept unless --purge",
+    )
+    s.add_argument(
+        "--apply", action="store_true", help="do it (the default only lists what would happen)"
+    )
+    s.add_argument(
+        "--purge",
+        action="store_true",
+        help="also delete .claude/hr/ (your plans, lessons and handoff of this repository)",
+    )
+    s.add_argument(
+        "--yes",
+        action="store_true",
+        help="with --purge: also delete the local ledger (work items and evidence) of this clone",
+    )
+    s.add_argument(
+        "--no-auto",
+        dest="no_auto",
+        action="store_true",
+        help="also stop the SessionStart hook from enrolling this repository again (a marker inside .git)",
+    )
 
     _verb(sub, "status", cmd_status, "project, binding, plan, open work, blockers, next action")
 
@@ -407,6 +444,96 @@ def _written_verb(result, rel: str) -> str:
     return verb(rel) if callable(verb) else "created"
 
 
+def _enroll_private(args, top: Path, existing, broken: bool) -> int:
+    from . import enroll, project
+
+    if broken:
+        return common.refuse(
+            f"{project.CONFIG_REL} exists but is invalid; fix it or remove it by hand first"
+        )
+    if args.repair:
+        if existing is None or not existing.private:
+            return common.refuse("this is not a private project: there is nothing to repair")
+        out = enroll.repair_private(top)
+        if not out.ok:
+            return common.refuse(f"not repaired: {out.reason}")
+        obj = {"repaired": True, "exclude": str(out.exclude), "block": out.block}
+        common.emit(
+            args.json,
+            obj,
+            [
+                f"exclude  {out.block}  {out.exclude}",
+                "git confirms that .claude/hr/ and .claude/hr-eng.toml are ignored (private: nothing to commit)",
+            ],
+        )
+        return common.EXIT_OK
+    if existing is not None and not existing.private:
+        return common.refuse(
+            f"this project is enrolled as tracked ({project.CONFIG_REL} is part of the repository), so a private "
+            "enrollment would hide a file that is committed. Keep the tracked enrollment, or remove it with git rm first"
+        )
+    out = enroll.enroll_private(top, apply=args.apply, client=args.client, github_repo=args.github)
+    if not out.ok:
+        return common.refuse(f"not enrolled, nothing was written: {out.reason}")
+    notes = list(out.notes)
+    if existing is not None and (args.client or args.github):
+        notes.append(
+            f"eng: {project.CONFIG_REL} exists and is kept: --client and --github change nothing; edit the file"
+        )
+    changes = any(not a.exists for a in out.actions)
+    where = out.exclude
+    if not args.apply:
+        from ..initrepo import format_plan
+
+        obj = {
+            "apply": False,
+            "mode": "private",
+            "changes": changes,
+            "exclude": str(where),
+            "actions": [{"path": a.path, "exists": a.exists} for a in out.actions],
+            "notes": notes,
+        }
+        text = [
+            f"would list .claude/hr-eng.toml and .claude/hr/ in {where} (then check that git ignores them)",
+            format_plan(out.actions, notes),
+            "already enrolled privately: nothing to change"
+            if not changes
+            else f"dry run: nothing was written; `{CTL} eng enroll --private --apply` creates the files above",
+        ]
+        common.emit(args.json, obj, text)
+        return common.EXIT_OK
+    result = out.result
+    assert result is not None
+    obj = {
+        "apply": True,
+        "mode": "private",
+        "changes": bool(result.written),
+        "exclude": str(where),
+        "block": out.block,
+        "written": list(result.written),
+        "how": {p: _written_verb(result, p) for p in result.written},
+        "skipped": list(result.skipped),
+        "errors": [{"path": p, "reason": r} for p, r in result.errors],
+        "notes": notes,
+    }
+    text = [f"exclude  {out.block}  {where}"]
+    text += [f"{_written_verb(result, p):<9}{p}" for p in result.written]
+    text += [f"kept     {p}" for p in result.skipped]
+    text += [f"error    {p}: {r}" for p, r in result.errors]
+    text += [f"note: {n}" for n in notes]
+    if not result.written and not result.errors:
+        text.append("already enrolled privately: nothing changed")
+    elif result.written:
+        text.append(
+            "enrolled privately: nothing to commit (git ignores .claude/hr/ and .claude/hr-eng.toml); "
+            f"remove it with `{CTL} eng unenroll`"
+        )
+    common.emit(args.json, obj, text)
+    if result.errors:
+        return common.refuse(f"{len(result.errors)} file(s) could not be written")
+    return common.EXIT_OK
+
+
 @common.guarded
 def cmd_enroll(args) -> int:
     from . import enroll, gitx, handoff, project
@@ -416,6 +543,16 @@ def cmd_enroll(args) -> int:
         existing = project.load_project(top)
     except EngError:
         existing = None  # plan_enrollment notes the broken file and keeps it
+    if args.repair and not args.private:
+        return common.refuse("--repair belongs to `eng enroll --private --repair`")
+    if args.private:
+        broken = existing is None and os.path.lexists(top / project.CONFIG_REL)
+        return _enroll_private(args, top, existing, broken)
+    if existing is not None and existing.private:
+        return common.refuse(
+            "this project is enrolled privately (.claude/hr/ is untracked); `eng enroll` would make it a tracked "
+            f"project. Remove the private enrollment first with `{CTL} eng unenroll`, or keep it as it is"
+        )
     actions, notes = enroll.plan_enrollment(top, client=args.client, github_repo=args.github)
     if existing is not None and (args.client or args.github):
         notes.append(
@@ -471,6 +608,230 @@ def cmd_enroll(args) -> int:
     common.emit(args.json, obj, text)
     if result.errors:
         return common.refuse(f"{len(result.errors)} file(s) could not be written")
+    return common.EXIT_OK
+
+
+def _rmtree(path: Path) -> None:
+    """Delete a folder tree; a read-only file (Windows) is made writable first. Never follows a link out of the tree."""
+    import shutil
+    import stat
+
+    def _force(func, target, exc) -> None:
+        # only Windows has the read-only attribute that blocks a delete, and chmod follows a symbolic link to its TARGET on
+        # POSIX (a link inside the folder must never change the mode of a file outside it): elsewhere the error stands
+        if os.name != "nt" or os.path.islink(target):
+            raise exc if isinstance(exc, BaseException) else exc[1]
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_force)
+    else:
+        shutil.rmtree(path, onerror=_force)
+
+
+def _listing(folder: Path) -> list[str]:
+    """The names inside `folder` (nothing when it is missing, a link or unreadable)."""
+    try:
+        if os.path.islink(folder) or not folder.is_dir():
+            return []
+        return os.listdir(folder)
+    except OSError:
+        return []
+
+
+def _empty_ledger(folder: Path) -> None:
+    """Delete everything in the ledger folder except the no-auto marker; the folder itself goes when nothing is left."""
+    from .. import gitexclude
+
+    for name in os.listdir(folder):
+        if name == gitexclude.NO_AUTO_NAME:
+            continue
+        path = folder / name
+        if path.is_dir() and not os.path.islink(path) and not gitexclude._is_link(path):
+            _rmtree(path)
+        else:
+            os.unlink(path)
+    if not os.listdir(folder):
+        folder.rmdir()
+
+
+@common.guarded
+def cmd_unenroll(args) -> int:
+    from .. import gitexclude
+    from . import gitx, project
+    from .project import PRIVATE_DIR, write_path_problem
+
+    if args.yes and not args.purge:
+        return common.refuse("--yes only confirms --purge (it deletes the local ledger too)")
+    top = gitx.toplevel(Path(os.getcwd()))
+    try:
+        cfg = project.load_project(top)
+    except EngError as exc:
+        return common.refuse(f"{exc}; its mode is unknown, so nothing was removed")
+    folder = top / PRIVATE_DIR
+    loc, why = gitexclude.locate(top)
+    block = gitexclude.block_state(loc.exclude) if loc is not None else "refused"
+    leftovers = os.path.lexists(folder) or block == "present"
+    if cfg is None:
+        if not args.no_auto and not (args.purge and leftovers):
+            return common.refuse(
+                "this repository has no engineering enrollment to remove "
+                f"(`{CTL} eng unenroll --no-auto` only stops the automatic one)"
+            )
+    elif not cfg.private:
+        return common.refuse(
+            "tracked project: nothing private to remove; use git rm "
+            f"({project.CONFIG_REL} and the files of the layout are part of the repository)"
+        )
+
+    if cfg is not None or (args.purge and os.path.lexists(folder)):
+        # the folder and the config are deleted only when git does not track anything there: a repository that commits
+        # .claude/hr/ or .claude/hr-eng.toml owns those files, and git that cannot answer is not a yes
+        tracked, tracked_why = gitexclude.tracked_conflicts(top)
+        if tracked or tracked_why:
+            shown = ", ".join(tracked[:3]) + (" ..." if len(tracked) > 3 else "")
+            return common.refuse(
+                f"git tracks files at the private paths ({shown}): they belong to the repository, so nothing was removed "
+                f"(use git rm)"
+                if tracked
+                else f"{tracked_why}; git has to confirm that nothing there is tracked, so nothing was removed"
+            )
+
+    keep_folder = cfg is not None and os.path.lexists(folder) and not args.purge
+    touch_exclude = cfg is not None or args.purge
+    # the exclude block is shared by every linked work tree of the clone: it is left as it is while another one still holds a
+    # private folder or config (or when git cannot say), otherwise its files would show up in that work tree's git status
+    shared_note = ""
+    if loc is not None and block == "present" and touch_exclude:
+        others, shared_why = gitexclude.other_worktrees_using_private(top)
+        if shared_why:
+            shared_note = f"{shared_why}, so the block is left as it is"
+        elif others:
+            names = ", ".join(str(o) for o in others[:3]) + (" ..." if len(others) > 3 else "")
+            shared_note = f"another work tree of this clone still has a private workspace ({names}), so the block is left as it is"
+    plan: list[tuple[str, str]] = []  # (what, detail) in the order they are done
+    if cfg is not None:
+        plan.append(("delete", project.CONFIG_REL))
+    if args.purge and os.path.lexists(folder):
+        plan.append(("delete", f"{PRIVATE_DIR}/ (plans, lessons, handoff of this repository)"))
+    if loc is not None and block == "present" and touch_exclude and shared_note:
+        plan.append(("keep", f"the claude-hr block of {loc.exclude}: {shared_note}"))
+    elif loc is not None and block == "present" and touch_exclude:
+        if keep_folder:
+            plan.append(
+                (
+                    "keep",
+                    f"only `/{PRIVATE_DIR}/` listed in {loc.exclude} (the folder stays out of git)",
+                )
+            )
+        else:
+            plan.append(("delete", f"the claude-hr block of {loc.exclude}"))
+    elif loc is None and touch_exclude and (cfg is not None or leftovers):
+        plan.append(("warn", f"cannot find git's exclude file ({why})"))
+    ledger_dir = (loc.common_dir / gitexclude.STATE_FOLDER) if loc is not None else None
+    # the no-auto marker lives in the ledger folder but is an opt-out, not ledger data: it stays
+    marker_kept = loc is not None and gitexclude.has_no_auto(loc.common_dir)
+    ledger_has_data = ledger_dir is not None and any(
+        name != gitexclude.NO_AUTO_NAME for name in _listing(ledger_dir)
+    )
+    if args.purge and ledger_dir is not None and ledger_has_data:
+        keeps = " (the no-auto marker stays)" if marker_kept else ""
+        if args.yes:
+            plan.append(
+                (
+                    "delete",
+                    f"the ledger {ledger_dir} (work items and evidence of this clone){keeps}",
+                )
+            )
+        else:
+            plan.append(("keep", f"the ledger {ledger_dir}; add --yes to delete it too"))
+    if keep_folder:
+        plan.append(("keep", f"{PRIVATE_DIR}/ (your plans and lessons; --purge deletes them)"))
+    if args.no_auto:
+        plan.append(("create", "the no-auto marker: this repository will not enroll itself again"))
+    elif cfg is not None:
+        plan.append(
+            (
+                "note",
+                "the next session enrolls this repository again by itself; add --no-auto to stop that "
+                "(CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0 turns it off everywhere)",
+            )
+        )
+    lines = [
+        f"{'would ' if not args.apply and what in ('delete', 'create') else ''}{what}: {detail}"
+        for what, detail in plan
+    ]
+    obj: dict[str, Any] = {
+        "apply": bool(args.apply),
+        "purge": bool(args.purge),
+        "steps": [{"what": w, "detail": d} for w, d in plan],
+    }
+    if not args.apply:
+        lines.append(f"dry run: nothing was changed; add --apply (`{CTL} eng unenroll --apply`)")
+        common.emit(args.json, obj, lines)
+        return common.EXIT_OK
+
+    done: list[str] = []
+    problems: list[str] = []
+    if cfg is not None:
+        try:
+            os.unlink(top / project.CONFIG_REL)
+            done.append(f"deleted {project.CONFIG_REL}")
+        except OSError as exc:
+            return common.refuse(
+                f"{project.CONFIG_REL} could not be deleted ({exc.strerror or exc})"
+            )
+    if args.purge and os.path.lexists(folder):
+        bad = write_path_problem(top, PRIVATE_DIR)
+        if bad or not folder.is_dir():
+            problems.append(f"{PRIVATE_DIR}/ was not deleted: {bad or 'it is not a plain folder'}")
+        else:
+            try:
+                _rmtree(folder)
+                done.append(f"deleted {PRIVATE_DIR}/")
+                claude = top / ".claude"
+                if claude.is_dir() and not any(claude.iterdir()):
+                    claude.rmdir()
+            except OSError as exc:
+                problems.append(
+                    f"{PRIVATE_DIR}/ could not be fully deleted ({exc.strerror or exc})"
+                )
+    if loc is not None and block == "present" and touch_exclude and shared_note:
+        done.append(f"left the claude-hr block of {loc.exclude} as it is: {shared_note}")
+    elif loc is not None and block == "present" and touch_exclude:
+        if keep_folder:
+            res = gitexclude.add_block(loc.exclude, gitexclude.KEPT_ENTRIES)
+            verb = "kept only /.claude/hr/ in"
+        else:
+            res = gitexclude.remove_block(loc.exclude)
+            verb = "removed the claude-hr block from"
+        (done if res.ok else problems).append(
+            f"{verb} {loc.exclude}" if res.ok else f"{loc.exclude} was not changed: {res.reason}"
+        )
+    if args.purge and args.yes and ledger_dir is not None and ledger_has_data:
+        if gitexclude._is_link(ledger_dir):
+            problems.append(f"{ledger_dir} is a symbolic link; it was not deleted")
+        else:
+            try:
+                _empty_ledger(ledger_dir)
+                done.append(
+                    f"deleted the ledger {ledger_dir}"
+                    + (" (kept the no-auto marker)" if marker_kept else "")
+                )
+            except OSError as exc:
+                problems.append(f"the ledger could not be fully deleted ({exc.strerror or exc})")
+    if args.no_auto:
+        if loc is not None and gitexclude.write_no_auto(loc.common_dir):
+            done.append("placed the no-auto marker (this repository will not enroll itself again)")
+        else:
+            problems.append("the no-auto marker could not be placed")
+    if keep_folder:
+        done.append(f"kept {PRIVATE_DIR}/ (and its exclude line, so it stays out of git)")
+    obj.update({"done": done, "problems": problems})
+    common.emit(args.json, obj, [*done, *[f"problem: {p}" for p in problems]])
+    if problems:
+        return common.refuse(f"{len(problems)} step(s) could not be completed")
     return common.EXIT_OK
 
 
@@ -554,6 +915,7 @@ def cmd_status(args) -> int:
             "client": cfg.client,
             "objective": cfg.objective,
             "github_repo": cfg.github_repo,
+            "mode": cfg.mode,
         },
         "binding": _binding(ctx),
         "plan": _plan_summary(ctx),
@@ -563,6 +925,10 @@ def cmd_status(args) -> int:
         "leaves": [],
     }
     lines = [f"project: {cfg.client}" + (f" ({cfg.objective})" if cfg.objective else "")]
+    if cfg.private:
+        lines.append(
+            "mode: private (.claude/hr/ is untracked and listed in git's info/exclude: nothing to commit)"
+        )
     lines.append(f"github: {cfg.github_repo or 'off (nothing talks to GitHub)'}")
     bind = obj["binding"]
     if bind["error"]:
@@ -1385,7 +1751,12 @@ def cmd_handoff_write(args) -> int:
         lines.append(
             "no ledger in this clone: the work items are the ones the handoff already held"
         )
-    lines.append(f"committing and pushing is your act: git add {folder} && git commit && git push")
+    if ctx.cfg.private:
+        lines.append("private: nothing to commit")
+    else:
+        lines.append(
+            f"committing and pushing is your act: git add {folder} && git commit && git push"
+        )
     common.emit(args.json, {"written": written, "source": source}, lines)
     return common.EXIT_OK
 
@@ -1395,6 +1766,9 @@ def _committed_state(ctx: common.Ctx) -> dict | None:
 
     from . import gitx, handoff
 
+    if ctx.cfg.private:
+        # nothing of a private project is committed: the file on disk is the shared form
+        return handoff.read_state(ctx.top, ctx.cfg.layout)
     rel = f"{ctx.cfg.layout.handoff}/{handoff.STATE_NAME}"
     rc, out, _ = gitx.run_git(ctx.top, "show", f"HEAD:{rel}")
     if rc != 0:
@@ -1458,15 +1832,25 @@ def cmd_handoff_check(args) -> int:
         "ledger": True,
     }
     folder = ctx.cfg.layout.handoff
+    private = ctx.cfg.private
+    kind = "private" if private else "committed"
     if committed is None:
-        lines = [f"no committed {folder}/state.json at HEAD"]
+        lines = [
+            f"no {folder}/state.json yet"
+            if private
+            else f"no committed {folder}/state.json at HEAD"
+        ]
     elif behind:
-        lines = ["the committed handoff is behind the ledger:"]
+        lines = [f"the {kind} handoff is behind the ledger:"]
     else:
-        lines = ["the committed handoff is up to date"]
+        lines = [f"the {kind} handoff is up to date"]
     lines += _lines(f"{d['work']}: {d['detail']}" for d in diffs)
     if behind:
-        lines.append(f"next: {CTL} eng handoff write, then commit and push {folder}/")
+        lines.append(
+            f"next: {CTL} eng handoff write (private: nothing to commit)"
+            if private
+            else f"next: {CTL} eng handoff write, then commit and push {folder}/"
+        )
     common.emit(args.json, obj, lines)
     return common.EXIT_BLOCKED if behind else common.EXIT_OK
 
@@ -1544,8 +1928,30 @@ def _plugin_enabled(ctx: common.Ctx) -> tuple[str, str]:
                 "ok" if on else "warn"
             ), f"{name} is {'enabled' if on else 'disabled'} in {place.name}"
     return "advice", (
-        f"{name} is not enabled in a settings file found here (profile `engineering`, or per project)"
+        f"{name} is not enabled in a settings file found here (`{CTL} setup` installs it with the rest of the setup, "
+        "or enable it for this project)"
     )
+
+
+def _private_item(ctx: common.Ctx) -> dict:
+    """The private project's safeguard: does git still ignore .claude/hr/ and .claude/hr-eng.toml (checked every time)?"""
+    from .. import gitexclude
+
+    ignored, detail = gitexclude.verify_private(ctx.top)
+    if ignored is True:
+        return _item(
+            "private",
+            "ok",
+            ".claude/hr/ and .claude/hr-eng.toml are ignored by git (private: nothing to commit)",
+        )
+    if ignored is False:
+        return _item(
+            "private",
+            "fail",
+            f"git no longer ignores {detail}: it would show in git status and could be committed; "
+            f"repair it with `{CTL} eng enroll --private --repair`",
+        )
+    return _item("private", "warn", f"git could not confirm that .claude/hr/ is ignored ({detail})")
 
 
 def _codeowners_item(ctx: common.Ctx) -> dict:
@@ -1570,7 +1976,14 @@ def _recipe_items(ctx: common.Ctx) -> list[dict]:
 
     rs = checks.load_recipe(ctx.top)
     if not rs.exists:
-        detail = f"no {checks.RECIPE_REL} ({CTL} verify init --write proposes one)"
+        if ctx.cfg is not None and ctx.cfg.private:
+            # `verify init --write` saves the file where git would show it; `verify enable` also lists it in info/exclude
+            detail = (
+                f"no {checks.RECIPE_REL} ({CTL} verify enable proposes one and keeps it out of git status; "
+                "`verify init --write` does not)"
+            )
+        else:
+            detail = f"no {checks.RECIPE_REL} ({CTL} verify init --write proposes one)"
         return [_item("recipe", "advice", detail)]
     if rs.error:
         return [_item("recipe", "fail", f"invalid: {rs.error}")]
@@ -1620,13 +2033,14 @@ def cmd_doctor(args) -> int:
         detail = f"none yet ({CTL} eng work new or {CTL} eng recover)"
         items.append(_item("ledger", "advice", detail))
     items += _recipe_items(ctx)
-    items.append(_codeowners_item(ctx))
+    items.append(_private_item(ctx) if ctx.cfg.private else _codeowners_item(ctx))
     items.append(_item("plugin", *_plugin_enabled(ctx)))
     items.append(
         _item(
             "footprint",
             "ok",
-            "in enrolled projects the SessionStart hook injects about 600 tokens at most and a prompt adds at "
+            "in enrolled projects (a git work tree enrolls itself privately at its first session) the SessionStart "
+            "hook injects about 600 tokens at most and a prompt adds at "
             f"most one line (`{CTL} footprint` measures the installed plugins)",
         )
     )

@@ -75,7 +75,10 @@ def require_enrolled(ctx: Ctx) -> ProjectConfig:
         raise EngError(
             "this repository is not enrolled in the engineering workflow",
             code="not-enrolled",
-            hint=f"enroll it with `{CTL} eng enroll --apply`",
+            hint=(
+                f"the first session in a git repository enrols it privately by itself; or run `{CTL} eng enroll --private --apply` "
+                f"(private, nothing to commit) or `{CTL} eng enroll --apply` (tracked, for a repository you own)"
+            ),
         )
     return ctx.cfg
 

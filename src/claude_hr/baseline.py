@@ -180,7 +180,7 @@ def build(
         env["CLAUDE_CODE_PROCESS_WRAPPER"] = process_wrapper
     if stop_review_mode(cfg) == "off":
         # security-guidance's end-of-turn model review (Opus, once per file-changing turn) is the one hidden recurring
-        # spend in the standard profile. Its regex layer and its commit/push review stay on; audit before merging with
+        # spend in the setup. Its regex layer and its commit/push review stay on; audit before merging with
         # /security-review or `claude-hr-ctl audit`. "plugin-default" leaves the plugin untouched.
         env["ENABLE_STOP_REVIEW"] = "0"
     sub = str(cfg.get("tokens.subagent_model", "") or "")

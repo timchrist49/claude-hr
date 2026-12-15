@@ -52,7 +52,7 @@ $gj = Get-Content "$sb\h\.claude\.claude.json" -Raw | ConvertFrom-Json
 Check "headroom + serena MCP registered" (($gj.mcpServers.PSObject.Properties.Name -contains 'headroom') -and ($gj.mcpServers.PSObject.Properties.Name -contains 'serena'))
 $pl = claude plugin list --json 2>&1 | Out-String | ConvertFrom-Json
 $names = @($pl | Where-Object { $_.scope -eq 'user' } | ForEach-Object { $_.id })
-Check "standard profile plugins installed (lean: >=6, incl. hr-gates)" (($names.Count -ge 6) -and ($names -match '^hr-gates@')) ($names -join ', ')
+Check "the setup plugins installed (lean: >=6, incl. hr-gates)" (($names.Count -ge 6) -and ($names -match '^hr-gates@')) ($names -join ', ')
 
 "== 4. launcher + hooks =="
 Check "passthrough --version" ((claude-hr --version 2>&1) -match 'Claude Code')

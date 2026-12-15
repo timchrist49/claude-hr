@@ -2322,12 +2322,13 @@ def pilot_preview(args: Any) -> int:
 def pilot_apply(args: Any) -> int:
     from . import pilot
 
-    profile = f" --profile {args.profile}" if args.profile else ""
     _refuse_from_tool_env(
-        f"unpack {args.package}, then `python3 -I UNPACKED/pilot.py apply {args.package} --sha256 {args.sha256}{profile}` "
+        f"unpack {args.package}, then `python3 -I UNPACKED/pilot.py apply {args.package} --sha256 {args.sha256}` "
         "(on Windows `py -3 -I UNPACKED\\pilot.py apply ...`); preview first with `claude-hr-ctl eng pilot preview`"
     )
-    result = pilot.apply(args.package, expected_sha256=args.sha256, profile=args.profile)
+    if args.profile is not None:
+        sys.stderr.write(pilot.PROFILE_NOTE + "\n")
+    result = pilot.apply(args.package, expected_sha256=args.sha256)
     _C.emit(bool(args.json), result.to_dict(), result.render().rstrip("\n"))
     return int(result.exit_code)
 
@@ -2343,12 +2344,13 @@ def pilot_health(args: Any) -> int:
 def pilot_rollback(args: Any) -> int:
     from . import pilot
 
-    flag = " --profile-only" if args.profile_only else ""
     _refuse_from_tool_env(
-        f"`python3 -I PILOT_PY rollback{flag}`, where PILOT_PY is pilot.py of the unpacked package or "
+        "`python3 -I PILOT_PY rollback`, where PILOT_PY is pilot.py of the unpacked package or "
         "src/claude_hr/eng/pilot.py under the claude-hr home's repo folder (on Windows `py -3 -I`)"
     )
-    result = pilot.rollback(profile_only=args.profile_only)
+    if args.profile_only:
+        sys.stderr.write(pilot.PROFILE_NOTE + "\n")
+    result = pilot.rollback(profile_only=bool(args.profile_only))
     _C.emit(bool(args.json), result.to_dict(), result.render().rstrip("\n"))
     return int(result.exit_code)
 
@@ -2371,7 +2373,7 @@ def _register_pilot(sub: Any) -> None:
     p.add_argument(
         "--sha256", required=True, metavar="DIGEST", help="the digest, received out of band"
     )
-    p.add_argument("--profile", metavar="NAME")
+    p.add_argument("--profile", metavar="NAME", help="ignored since 0.7.0")
     _leaf(
         inner,
         "health",
@@ -2379,4 +2381,4 @@ def _register_pilot(sub: Any) -> None:
         "check the installed claude-hr against the package recorded as installed",
     )
     p = _leaf(inner, "rollback", pilot_rollback, "restore the newest snapshot")
-    p.add_argument("--profile-only", action="store_true", help="remove only the engineering plugin")
+    p.add_argument("--profile-only", action="store_true", help="ignored since 0.7.0")

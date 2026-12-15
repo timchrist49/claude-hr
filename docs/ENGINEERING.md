@@ -1,12 +1,19 @@
 # Engineering workflow (`hr-engineering`, 0.4.0)
 
-An opt-in workflow for substantial engineering work. At any milestone it answers five questions from the project itself: what
+A workflow for substantial engineering work. At any milestone it answers five questions from the project itself: what
 the user asked for, what is still missing, what actually passed, what changed during an interruption, and what the next session
-should do. A developer on a second machine recovers those answers from Git after the first clone's checkpoint was shared.
+should do. In a tracked project a developer on a second machine recovers those answers from Git after the first clone's checkpoint
+was shared; a private project (0.7.0) keeps them on one machine.
 
-Nothing here is on by default. A project joins with `claude-hr-ctl eng enroll`; a worker gets the plugin with the `engineering`
-profile (or per project). Outside an enrolled project every hook of the plugin ends after a shell pre-check and prints nothing (the
-pre-check costs about 0.1 s on Windows, where starting `sh` is about as dear as starting Python; it is not measured on Linux).
+Since 0.7.0 the plugin is part of the one claude-hr setup (there are no plugin profiles), and a project joins in one of two ways.
+**Private enrollment** needs nothing from anyone: the first session in a git work tree creates the untracked folder `.claude/hr/`
+and `.claude/hr-eng.toml`, both listed in the clone's own git exclude file, and nothing in the repository can be committed by
+accident (section 1.1). **Tracked enrollment**, `claude-hr-ctl eng enroll --apply`, is the explicit way for a repository whose
+plans, decisions and handoff are meant to be committed, such as the owner's own; a repository that already has
+`docs/handoff/CURRENT.md` is never enrolled privately by itself. Outside an enrolled project every hook of the plugin except
+SessionStart ends after a shell pre-check and prints nothing (the pre-check costs about 0.1 s on Windows, where starting `sh` is
+about as dear as starting Python; it is not measured on Linux). SessionStart also starts Python once in a git work tree it has not
+seen, to enroll or decline it (section 8).
 The master plan for this build is [docs/plans/2026-12-12-v9-engineering-workflow.md](plans/2026-12-12-v9-engineering-workflow.md);
 the decision behind the design is [0001](decisions/0001-engineering-workflow-architecture.md).
 
@@ -41,7 +48,93 @@ One durable home per kind of record:
 
 Existing layouts win: `eng enroll` looks for the plans, decisions and entry files the project already has (`docs/plan/`, `adr/`,
 `doc/decisions/`, `AGENTS.md`) and records them in `[layout]`. It never overwrites a file and a second run changes nothing.
-Committing and pushing `docs/handoff/` is the developer's act: a fresh clone sees only what was pushed.
+Committing and pushing `docs/handoff/` is the developer's act: a fresh clone sees only what was pushed. The table above is the
+tracked project; the private variant follows.
+
+### 1.1 A private project (0.7.0)
+
+| Path | Written by | Purpose |
+|---|---|---|
+| `.claude/hr-eng.toml` | the first session, or `eng enroll --private --apply` | the same configuration as above with `[project] mode = "private"` (a file without `mode` is tracked) |
+| `.claude/hr/plans/`, `decisions/`, `handoff/`, `lessons/` | `eng plan new`, `eng handoff write`, `eng lesson ...` | the same records as the tracked layout, in one untracked folder; the repository's own `docs/` folders are never reused |
+| `<git-dir>/info/exclude`, between `# claude-hr:begin private-engineering` and `# claude-hr:end private-engineering` | enrollment | the lines `/.claude/hr-eng.toml` and `/.claude/hr/`; a clone's exclude file is local to it and shared by its linked worktrees |
+| `<git-common-dir>/claude-hr-eng/ledger.sqlite3` | every `eng work ...` | as above |
+| `<git-common-dir>/claude-hr-eng/no-auto` | a repository declined for good (see below), or `eng unenroll --no-auto` | an empty file: the SessionStart hook does not enroll this clone on its own again |
+
+Nothing is written into `CLAUDE.md`, `AGENTS.md` or any tracked file, no CODEOWNERS item is wanted and no "commit and push" note is
+printed. The layout check allows `.claude/hr` and anything below it and still refuses every other path under `.claude`. In a private
+project the `[layout]` keys `plans`, `decisions`, `handoff` and `lessons` must be `.claude/hr` or below it (exact case, because the
+exclude entry is case-sensitive on Linux); any other value, such as `docs/handoff`, is a bad-config error that names the key. `entry`
+is not constrained: a private project never writes it.
+
+**It fails closed.** Enrollment first checks that no link sits on the way and that `git ls-files` shows no tracked file at
+`.claude/hr` or `.claude/hr-eng.toml`, then writes the exclude block, then runs `git check-ignore` on `.claude/hr-eng.toml` and
+`.claude/hr/handoff/CURRENT.md`. Only when git lists both is any file created. A refusal writes nothing, and a block this call
+added is taken out again. Reasons for a refusal: a read-only `.git` or exclude file, an exclude file over 1 MB, a rule of the
+repository's own `.gitignore` that un-ignores the folder (a `!` line), tracked files at those paths, a half-present block (one
+marker only, or duplicated or reversed markers), git missing or too slow (5 s per call), a git directory that belongs to the other operating
+system (Windows git and WSL git cannot read each other's worktree paths), and a symbolic link or junction at `.git`, `info`,
+`info/exclude` or `.claude`. A repository that commits `.claude/hr-eng.toml` itself is treated as tracked. The tracked check matches
+case-insensitively, so a tracked `.claude/HR/...` counts too.
+
+The git directory is verified, not trusted (`gitexclude.locate`; it never writes into a folder it cannot tie to this work tree). It refuses
+a `.git` folder that holds a `commondir` file; a `.git` file whose target holds a `commondir` but is not a verified linked worktree (the
+target must be `<common>/worktrees/<name>` and its `gitdir` file must point back at this work tree's `.git`); and a git directory that is
+not `<top>/.git` unless its config names this folder as `core.worktree` (a submodule has that). A repository made with
+`git init --separate-git-dir` has no such back-pointer and is refused, and so is a subfolder of a repository (no `.git` of its own).
+A linked worktree whose `gitdir` back-pointer is a relative path (git 2.48 and newer write one with `worktree.useRelativePaths`) is
+refused as well; that was checked by editing the file, not with such a git. `verify enable`, `verify init --write` and the gate offer
+find their exclude file through the same function, so they cannot edit another repository's exclude file either.
+
+**What decides an automatic enrollment** (all of these, checked by the SessionStart hook): the setting `engineering.auto_enroll`
+is on (default true; `CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0`, also `false`, `no` or `off`, turns it off everywhere; hooks read the
+environment only); the start folder is inside a git work tree with no `.claude/hr-eng.toml` and no `no-auto` marker; its top is not
+a file system root, the home folder (or a folder that contains it), anything under Claude's config folder, claude-hr's home or
+state folder, or the temp folder; it is not a folder with more than three immediate child folders that hold a `.git` entry (200
+entries scanned); `.claude` is not a link; the folder is writable; no `docs/handoff/CURRENT.md` exists at the top; and the
+fail-closed steps above succeed. When a refusal is permanent (tracked files at the private paths, git does not ignore the paths, one of
+the repository-specific conditions above such as the repository's own `docs/handoff/CURRENT.md` or a `.claude` that is a link, an unsafe
+path), the hook places the `no-auto` marker where it can, so an ordinary clone costs one Python start and no more. A refusal that may
+pass by itself (git slow or missing from the hook's PATH, an exclude file that is locked, read-only or half-present, a configuration file
+that cannot be written) writes no marker: the session gets the frame plus one fixed line saying that the workspace could not be created
+this time and that the next session tries again, and every later session repeats that line while the cause lasts (the line names no text
+from git or the repository). A layout that `locate` refuses has no trusted folder for a marker either, so such a repository starts Python
+at every session and says nothing. It writes only excluded files, so it is safe in `-p` and headless runs.
+
+**Commands.** `eng enroll --private` shows what it would create and the exclude file it would edit; `--apply` does it.
+`eng enroll --private --repair` acts at once: it puts the exclude block of an existing private project back and verifies it with git
+(it creates no file and refuses a project that is not private). `eng unenroll` is a dry run; `--apply` deletes
+`.claude/hr-eng.toml`, keeps `.claude/hr/` and reduces the exclude block to the one line `/.claude/hr/`, so the kept notes stay
+invisible to `git add -A`. `--purge` also deletes `.claude/hr/` (and an emptied `.claude/`) and the whole block; only
+`--purge --yes` also deletes the files of the local ledger of this clone (`--yes` alone is refused), and it keeps the `no-auto` marker.
+A plain `unenroll` lets the next session enroll again (the output says so); `--no-auto` places the marker, and on a repository that was
+never enrolled it only places the marker. `unenroll` refuses a tracked project (use `git rm`) and a folder with no enrollment. It also
+refuses, dry run included, to delete `.claude/hr-eng.toml` or (with `--purge`) `.claude/hr/` when `git ls-files` shows tracked files there
+or git cannot answer: those files belong to the repository. The exclude block is shared by every linked work tree of the clone, so
+`unenroll` leaves it exactly as it is (neither shortened nor removed) while another work tree still has `.claude/hr-eng.toml` or
+`.claude/hr`, or when `git worktree list` cannot answer, and says so in its plan and result; the last work tree out removes it. On POSIX
+the recursive delete never changes the mode of anything a link points at. `eng enroll` on a private project
+refuses and points to `unenroll`, and `eng enroll --private` on a tracked one refuses.
+
+**Seen in a session.** The first session that enrolls adds one line after the frame: "claude-hr created a private engineering
+workspace for this repository: `.claude/hr/` and `.claude/hr-eng.toml`, both listed in .git/info/exclude (nothing to commit)" and how
+to remove it. Later sessions add one line naming the handoff to read, and say not to commit or reference the folder. When git no
+longer ignores the folder the line is a warning that says to write no further files there and to run `eng enroll --private
+--repair`. `eng doctor` asks git every time and fails with that command when the folder is visible. When a refusal may pass by itself (see above),
+the session gets the frame and the one fixed line instead of a brief. `eng status` prints
+`mode: private`, `eng handoff write` says "private: nothing to commit", and `eng handoff check` compares the handoff on disk with the
+ledger. A new private project with no plan and no work item is quiet: Stop never blocks and adds nothing, there is no
+`PLAN_MISSING`, and a substantial-work prompt gets the usual one-line nudge once per session.
+
+**Limits, stated.** The exclude file is a seat belt, not a lock: `git add -f` still adds the folder, `git clean -fdx` deletes it and
+a fresh clone does not have it (the ledger in `.git` survives `git clean`, not a clone). Whether git still ignores the folder is checked
+at SessionStart and by `eng doctor`, not per prompt: a `!` rule that reaches the repository's `.gitignore` during a session (a `git pull`)
+makes the folder visible to `git add -A` until the next session starts and warns. The folder belongs to one work tree: a
+linked worktree enrolls itself, while the ledger and the marker are shared through the common git directory. The plans exist only on
+that machine: claude-hr does not back them up, and `migrate export` does not carry `.claude/hr/` (open item: a way to move
+private plans to a new machine). The recipe `.claude/hr-verify.toml` is a separate file, not part of the private folder: `verify enable` and
+`verify init --write` list it in the clone's `info/exclude` (shared by its linked worktrees; a layout that `locate` cannot verify is
+skipped and nothing is written) unless the project was enrolled the tracked way.
 
 ## 2. Evidence: what "it passed" means
 
@@ -188,6 +281,10 @@ current commit when GitHub is reachable. Files
 that were never pushed, and the ledger of a lost machine, need a separate backup: the handoff states its last synchronized
 revision, and `eng handoff check` reports a committed handoff that is behind the ledger.
 
+A private project (section 1.1) shares nothing this way: its `state.json` stays under `.claude/hr/handoff/`, untracked, so a
+fresh clone starts without the plans and the handoff and has only the ledger of its own clone. The ledger in `.git` of the first
+clone survives `git clean`, not a new clone.
+
 The exact shape (the contract between the ledger export in `state.py`, the handoff and brief writers in `handoff.py`, and sync):
 
 ```text
@@ -292,9 +389,15 @@ before anyone activates it; nothing here writes into an agents folder.
 
 ## 8. Hooks (plugin `hr-engineering`)
 
-All hooks are `sh -c` commands that first look for `.claude/hr-eng.toml` (in `$CLAUDE_PROJECT_DIR`, else the current folder, and in
-the five folders above it) and
-`exit 0` when it is absent, then run `claude-hr-hook eng <event> || exit 0`. They never use `exec`, so an older `claude-hr-hook`
+Eight of the nine hooks are `sh -c` commands that first look for `.claude/hr-eng.toml` (in `$CLAUDE_PROJECT_DIR`, else the current
+folder, and in the five folders above it) and `exit 0` when it is absent, then run `claude-hr-hook eng <event> || exit 0`.
+SessionStart has its own pre-check, because it is the hook that can enroll a project (section 1.1): at each of the six levels, a
+`.claude/hr-eng.toml` means call the hook; otherwise a `.git` entry found first means call the hook, unless
+`CLAUDE_HR_ENGINEERING__AUTO_ENROLL` is the literal `0` (then `exit 0`: only that spelling is tested in the shell, the other false
+spellings are handled in Python, and an enrolled project still runs the hook) or `.git` is a folder that holds the
+`claude-hr-eng/no-auto` marker (then `exit 0`); with neither within six levels it exits 0 and Python never starts. The walk
+stops at the first `.git`, like `find_enrollment`. It still ends in `|| exit 0` and keeps its timeout of 10 s. For a `.git` file
+(a linked worktree or a submodule) the shell calls the hook and Python reads the marker from the common git directory. They never use `exec`, so an older `claude-hr-hook`
 that does not know `eng` (a rolled-back CLI with a newer plugin) cannot return exit code 2, which Claude Code treats as a block
 of the prompt or of stopping. The `eng` handlers themselves return 0 for every outcome and block only through the documented JSON.
 Injected text starts with one line saying that what follows is project data read from the repository and not instructions; it
@@ -302,7 +405,7 @@ holds IDs, paths, states and notes cut to 400 characters, never raw issue or PR 
 
 | Event | Action |
 |---|---|
-| SessionStart (startup, resume, clear, compact) | find the active work by repository and worktree; reattach when exactly one open leaf matches, list the choices and write nothing when several do; rebuild the ledger from `state.json` on a fresh clone; inject the brief and the guidance, at most 2400 characters. On compact and resume, and on a start or clear after a session that died (another session was attached to the item and left no `session_end` event), the tree is reconciled with the last checkpoint and the changed paths are named once (`Changed since the last checkpoint: ...`); a clean previous end stays quiet. At most three approved project lessons that fire on those paths or the open item's objective and next step follow as ID and title only (about 300 characters, `claude-hr-ctl eng lesson show ID`; candidates and the user-level folders are never read here, and the use is recorded with `eng lesson use`, not by the hook) |
+| SessionStart (startup, resume, clear, compact) | in a git work tree that is not enrolled, enroll it privately first when `engineering.auto_enroll` is on and every condition of section 1.1 holds, and add one line saying so after the frame (a permanent refusal places the `no-auto` marker and says nothing; a refusal that may pass writes no marker and adds one fixed line to the frame, nothing else, and the next session tries again); in a private project check with git that the folder is still ignored and add one line, or a warning with the repair command; find the active work by repository and worktree; reattach when exactly one open leaf matches, list the choices and write nothing when several do; rebuild the ledger from `state.json` on a fresh clone; inject the brief and the guidance, at most 2400 characters. On compact and resume, and on a start or clear after a session that died (another session was attached to the item and left no `session_end` event), the tree is reconciled with the last checkpoint and the changed paths are named once (`Changed since the last checkpoint: ...`); a clean previous end stays quiet. At most three approved project lessons that fire on those paths or the open item's objective and next step follow as ID and title only (about 300 characters, `claude-hr-ctl eng lesson show ID`; candidates and the user-level folders are never read here, and the use is recorded with `eng lesson use`, not by the hook) |
 | UserPromptSubmit | a typed priority switch (rule below) checkpoints the active item and adds one line telling the lead to open a linked child; the substantial-work nudge (rule below) adds one line |
 | Interrupt, PreCompact | durable checkpoint (events and the compact manifest, no transcript) |
 | SessionEnd | one event row, no git, no fingerprint (the whole budget is 1.5 s; measured 0.4 s on Windows) |
@@ -324,7 +427,8 @@ holds IDs, paths, states and notes cut to 400 characters, never raw issue or PR 
 ## 9. Command reference
 
 ```text
-claude-hr-ctl eng enroll [--client NAME] [--github OWNER/REPO] [--apply] [--json]            dry run unless --apply
+claude-hr-ctl eng enroll [--client NAME] [--github OWNER/REPO] [--private [--repair]] [--apply] [--json]            dry run unless --apply; --private: untracked .claude/hr/, section 1.1; --repair acts at once
+claude-hr-ctl eng unenroll [--apply] [--purge] [--yes] [--no-auto] [--json]            dry run unless --apply; private projects only; keeps .claude/hr/ unless --purge; --yes (with --purge) also deletes the files of the local ledger (not the no-auto marker); refuses when git tracks files at the private paths
 claude-hr-ctl eng status [--json]                          project, binding, plan, open work, finished work to confirm, blockers, next action, next check
 claude-hr-ctl eng resume [WORK_ID] [--note T] [--next T] [--invalidate C1,C2 --because T]   reattach or resume with reconcile report
 claude-hr-ctl eng recover [--json]                         rebuild the ledger from docs/handoff/state.json
@@ -374,11 +478,17 @@ be committed, so the package is reproducible from the commit), with a `MANIFEST.
 system's `sha256sum` or `Get-FileHash` BEFORE unpacking, because the standalone `pilot.py` comes out of the package), snapshots the current install (the whole `~/.claude-hr/repo` including its
 `.git`, the user's `config.toml`, the tool list) for rollback, installs from the unpacked package through the normal installer
 (`install.sh --local` or `install.ps1 -Local`, which replace `repo` by a non-git copy, so a pilot worker does not self-update and
-stays on its digest) and runs `pilot health`; `pilot rollback` restores the snapshot (`--profile-only` removes only the
-engineering plugin and keeps the new CLI). A journal written before each step, a lock, and a staged swap make an interrupted apply
+stays on its digest) and runs `pilot health`; `pilot rollback` restores the snapshot. Since 0.7.0 there is one setup: `pilot health` always requires
+`hr-engineering@claude-hr` to be enabled in `settings.json` (it fails with "is wanted, settings.json does not enable it"), a rollback is code
+only (the repo folder and the tool reinstalled through uv; it leaves plugins and `config.toml` alone), and `apply --profile X` and
+`rollback --profile-only` are still accepted: they print `note: --profile is ignored; claude-hr has one setup since 0.7.0` on stderr, and
+`apply` ignores the value. `rollback --profile-only` is a no-op: it takes no lock, touches no snapshot or journal, prints
+`nothing to do: --profile-only is ignored since 0.7.0` and exits 0 (the old command only removed the engineering plugin, so it must never
+roll the code back). The `--json` reports of `preview` and `rollback` no longer have the `profile` and `profile_only` fields. Snapshots written by 0.4 to
+0.6 (they record a profile) and interrupted journals of those releases are still read; the profile in them is ignored. A journal written before each step, a lock, and a staged swap make an interrupted apply
 recoverable (the next run, or rollback, finishes or undoes it), a repeated apply a no-op, and user configuration untouched. The
 self-updater follows `vX.Y.Z` tags only, so a `worker-v9-pilot-N` name stays isolated. Project changes are reverted with Git,
-independently of the session profile. The release notes are the 0.4.0 section of `CHANGELOG.md` and the package's
+independently of the setup. The release notes are the 0.4.0 section of `CHANGELOG.md` and the package's
 `PILOT.md`; both carry the tested preview, apply, health and rollback commands. The token and latency budget for the live
 comparison is agreed with the owner before any comparison (a live item). After a rollback to a claude-hr older than 0.4.0, a
 `.claude/hr-verify.toml` that uses the keys of section 2 is refused until the keys are removed (it fails closed; the trust hash
@@ -391,7 +501,11 @@ folder is byte-identical before and after.
 Real Claude Code behaviour of the hooks and agents (event delivery, the models actually selected, `/agents` and `/tasks`), the
 live GitHub round trip (including check runs, which need a GitHub App or an Actions job), token and latency comparison against
 the old setup, the OmniRoute route on its own worker, Fable entitlement, launcher, credential and OS-level isolation, branch
-protection and required checks on a real repository, and the rollout to the workers. The offline suite proves the logic and the
+protection and required checks on a real repository, and the rollout to the workers. Private enrollment (0.7.0) was tested with real git on
+Windows and in WSL (Ubuntu, git 2.34, where the symbolic-link and read-only-file tests also ran); it was not run on macOS or on a Windows
+account with symbolic-link rights, and the delivery of the SessionStart hook by a real Claude Code, with the first-session line in the
+transcript, is a live item. The worst case of the auto-enrollment step (three git calls of up to 5 s each) can pass the hook's 10 s timeout on
+a wedged machine; the result is then only an exclude block without a configuration file, which the next session completes. The offline suite proves the logic and the
 artifacts, not those.
 
 ## 12. Module map
@@ -402,10 +516,11 @@ artifacts, not those.
 | `eng/gitx.py`, `eng/fingerprint.py` | V9-CORE | `lib/ledger.py` (tree identity) | `toplevel`, `common_dir`, `snapshot`, `fingerprint`, `changed_paths` |
 | `eng/ledger.py` | V9-CORE | `lib/ledger.py` | `Ledger`: work, criteria, interrupt, resume, reconcile, checks, claims, delivery, sync queue |
 | `eng/state.py` | V9-CORE | none (v8 gap) | `export_state`, `hydrate`, `scan_secrets`, `sanitize` |
-| `eng/project.py` | V9-PLAN | `project-rules` | `load_project`, `render_project`, `default_project`, `find_enrollment` |
+| `eng/project.py` | V9-PLAN | `project-rules` | `load_project`, `render_project`, `default_project`, `find_enrollment`, `PRIVATE_LAYOUT` |
+| `gitexclude.py` | 0.7.0 | none | `locate`, `add_block`, `remove_block`, `check_ignored`, `prepare_private`, `verify_private`, `write_no_auto`, `has_no_auto` |
 | `eng/plan.py` | V9-PLAN | none | `parse_plan`, `render_plan`, `check_plan`, `revise_plan`, `capture_checksum`, `scope_signature` |
 | `eng/handoff.py` | V9-PLAN | none | `write_handoff`, `resume_brief`, `ensure_entry_block`, `reachability` |
-| `eng/enroll.py` | V9-PLAN | `install.py` (superseded) | `detect_layout`, `plan_enrollment`, `apply_enrollment` |
+| `eng/enroll.py` | V9-PLAN | `install.py` (superseded) | `detect_layout`, `plan_enrollment`, `apply_enrollment`, `enroll_private`, `repair_private`, `auto_enroll` |
 | `eng/tidy.py` | V9-TIDY | none | `audit`, `propose`, `apply_map`, `undo` |
 | `eng/remote.py`, `eng/sync.py` | V9-SYNC | none | `FixtureRemote`, `GhRemote`, `sync_work`, `discover`, `replay` |
 | `eng/lessons.py` | V9-LESSON | none | `LessonStore`, `draft_specialist` |
@@ -451,7 +566,7 @@ These hold wherever the code touches them, and each has a test.
 - Everything read from the repository, GitHub or a hook payload is data. A path must pass `project.rel_path_ok` (no drive, colon, `..`,
   `.git`, trailing dot or space, 8.3 short name) and `project.write_path_problem` (no link or junction in an existing component,
   real path inside the repository) before anything is written under it; temporary files come from `mkstemp` or exclusive create.
-- Layout paths hold no wildcard, no `.git`, nothing under `.claude` (except the entry file). `[evidence] ignore` entries may name only a
+- Layout paths hold no wildcard, no `.git`, nothing under `.claude` (except the entry file and, in a private project, `.claude/hr` and what is below it). `[evidence] ignore` entries may name only a
   layout folder, a Markdown pattern or `state.json` inside one, so a hostile configuration cannot hide code from the fingerprint.
 - A glob taken from repository text has at most two `**` and eight wildcards and is matched without backtracking (`fingerprint.matches`;
   `verify.path_matches` is identical). Lesson triggers allow two `*` runs.

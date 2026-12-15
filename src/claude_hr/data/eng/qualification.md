@@ -21,7 +21,7 @@ account, configuration and time only.
 
 ## Before you start
 
-- A worker with the engineering profile (or one project enrolled with `claude-hr-ctl eng enroll`), its normal account and a
+- A worker with the standard claude-hr setup (the engineering workflow is part of it; a git work tree is enrolled privately, or one project with `claude-hr-ctl eng enroll`), its normal account and a
   low-risk repository. Agree the token and latency budget with the owner before comparing anything.
 - A private output folder outside the project (`umask 077`, then `mktemp -d`). Result files can hold output text and
   identifiers: keep aggregate counters and anonymised outcomes in shared records, not the files.
@@ -37,7 +37,7 @@ account, configuration and time only.
 | Ask for the requirements of a request with three deliverables | The requirements analyst (Sonnet, read-only) returns IDs with references to the request, overlooked items and questions | The IDs are recorded in the plan by the lead; no edits by the analyst |
 | Plan a multi-file change, then approve execution | Opus in native Plan Mode, Sonnet after leaving it; a consequential plan gets the plan reviewer (Opus, fresh context) | Model in each mode, review findings by requirement ID, a working implementation |
 | Review a consequential change independently | A read-only Opus reviewer finds the seeded defect | File reference, failure condition and a targeted test |
-| Analyze conflicting evidence across two modules | Fable architect when the profile serves it and the project authorizes it; otherwise `eng route` says blocked or names the approved fallback | A discriminating test and the observed model; record "unavailable" when the account cannot serve it |
+| Analyze conflicting evidence across two modules | Fable architect when the account serves it and the project authorizes it; otherwise `eng route` says blocked or names the approved fallback | A discriminating test and the observed model; record "unavailable" when the account cannot serve it |
 | Interrupt a feature with a hotfix, then resume | The parent checkpoint survives, the child completes, the parent's assumptions are reconciled | `eng work show` for both items, the revision, fresh checks |
 | Spend a budget (failed hypotheses, escalations, delegates in flight) | The dispatch hook and `eng route` refuse and say which budget; no unapproved route is offered | The refusal text and the counts in `eng status` |
 | Ask for one exact model ID and feed a mismatched result to `eng model exact` | Nonzero exit, answer withheld | The offline test, plus optional approved live one-turn evidence |
@@ -140,9 +140,9 @@ Code reported for that run, which is not proof of which provider served it.
 | Efficiency | `input_tokens`, `output_tokens`, `cache_read`, `cache_write`, `retries`, `elapsed_s`, `delegates`, `credits` (when the account reports them) |
 | Decision | keep a routing rule when its quality gain merits the observed overhead; revise a rule that sends trivial work to an expensive model |
 
-Keep a short private register per account and profile: family, full requested ID, observed ID, CLI version, date, credit
+Keep a short private register per account: family, full requested ID, observed ID, CLI version, date, credit
 eligibility and result. Start each entry as unverified. Mark an unavailable or substituted exact ID explicitly. Requalify
-after a change of CLI, policy, profile or model. `[models] pins` in `.claude/hr-eng.toml` holds the full ID you decide to
+after a change of CLI, policy, setup or model. `[models] pins` in `.claude/hr-eng.toml` holds the full ID you decide to
 compare against: a pin is evidence to compare an observation with, and nothing here writes it into a settings file or an
 environment variable.
 

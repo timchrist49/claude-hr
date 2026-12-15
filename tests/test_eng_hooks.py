@@ -148,12 +148,24 @@ def test_not_enrolled_every_event_exits_0_and_prints_nothing(tmp_path):
         "tool_input": {"subagent_type": "hr-engineering:planner", "model": "haiku"},
         "hook_event_name": "Interrupt",
     }
+    # SessionStart enrols a git work tree privately (tests/test_eng_private.py); with that switched off the repository
+    # stays untouched and every event is silent
+    off = {"CLAUDE_HR_ENGINEERING__AUTO_ENROLL": "0"}
     for event in EVENTS:
-        result = hook(event, payload, cwd=top)
+        result = hook(event, payload, cwd=top, env=off)
         assert (result.returncode, result.stdout) == (0, ""), event
     result = hook("start", {"source": "startup"}, cwd=outside)
     assert (result.returncode, result.stdout) == (0, "")
-    assert not (Path(git(top, "rev-parse", "--git-common-dir")) / "claude-hr-eng").exists()
+    common = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    assert not (Path(common) / "claude-hr-eng").exists()
+    assert not (top / ".claude").exists()
+    for event in EVENTS:
+        if (
+            event != "start"
+        ):  # the other five never enrol: no project, no output, even with auto-enrollment on
+            result = hook(event, payload, cwd=top)
+            assert (result.returncode, result.stdout) == (0, ""), event
+    assert not (top / ".claude").exists()
 
 
 def test_every_handler_survives_garbage_an_empty_payload_and_a_broken_ledger(tmp_path):
@@ -880,8 +892,8 @@ def test_the_plugin_hook_commands_run_end_to_end_through_sh(tmp_path):
     plain = make_repo(tmp_path / "plain")
     folder = _shim(tmp_path)
 
-    def via_sh(event: str, where: Path, payload: dict):
-        env = child_env({"CLAUDE_PROJECT_DIR": where.as_posix()})
+    def via_sh(event: str, where: Path, payload: dict, extra_env: dict | None = None):
+        env = child_env({"CLAUDE_PROJECT_DIR": where.as_posix(), **(extra_env or {})})
         env["PATH"] = str(folder) + os.pathsep + env.get("PATH", "")
         return subprocess.run(
             [shutil.which("sh"), "-c", commands[event]],
@@ -899,10 +911,25 @@ def test_the_plugin_hook_commands_run_end_to_end_through_sh(tmp_path):
     stopped = via_sh("Stop", top, {"session_id": "sh1", "last_assistant_message": "done"})
     assert stopped.returncode == 0 and json.loads(stopped.stdout)["decision"] == "block"
     for event in commands:
+        # a repository that is not enrolled: nothing, and SessionStart too once auto-enrollment is switched off
         quiet = via_sh(
-            event, plain, {"session_id": "x", "prompt": "urgent", "last_assistant_message": "done"}
+            event,
+            plain,
+            {"session_id": "x", "prompt": "urgent", "last_assistant_message": "done"},
+            {"CLAUDE_HR_ENGINEERING__AUTO_ENROLL": "0"},
         )
         assert (quiet.returncode, quiet.stdout) == (0, ""), event
+    assert not (plain / ".claude").exists()
+    # with it on, SessionStart is the one event that enrols (privately: git status stays empty)
+    for event in commands:
+        if event != "SessionStart":
+            quiet = via_sh(event, plain, {"session_id": "x", "prompt": "urgent"})
+            assert (quiet.returncode, quiet.stdout) == (0, ""), event
+    first = via_sh("SessionStart", plain, {"source": "startup", "session_id": "x"})
+    assert first.returncode == 0 and "private engineering workspace" in context(
+        json.loads(first.stdout)
+    )
+    assert git(plain, "status", "--porcelain") == ""
 
 
 # ---- findings of the security review of the hooks ------------------------------------------------------------------------

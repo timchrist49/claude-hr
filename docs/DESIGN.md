@@ -80,11 +80,17 @@ feature-flag fetching (removing `/skill-doctor`, plugin sync and other flagged f
 Third-party plugins come only from Anthropic's catalog, where every external entry is pinned to a 40-character SHA, or
 from this repo (the single exception is `headroom-snip` from Headroom's own marketplace, installed when
 `headroom.install_plugins` is true). `plugins sync` treats a plugin as installed if the same *name* is installed from any marketplace (no
-duplicate skills) and never removes anything without `--prune`. Measured always-on cost with `claude plugin details`
-(0.1.x `standard`, with Superpowers): ≈ **1.3k tokens**/session (superpowers 703, hr-core 269, feature-dev 194,
-claude-md-management 116), plus about 0.8-1k tokens of Superpowers' SessionStart injection that `plugin details` does not
-count. 0.2.0's `standard` is lean (`claude-hr-ctl footprint`: our own two plugins about 160 tokens); Superpowers and feature-dev
-moved to the opt-in `process` profile.
+duplicate skills) and never removes anything without `--prune`. Since 0.7.0 there is one list of eight plugins and no profile
+(`hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip`, `hr-engineering`, the pinned
+`ponytail`): 0.2.0 to 0.6.0 had eight profiles (`minimal` to `complete`) that differed by a few plugins each; the owner replaced them
+with one list in 0.7.0, which `doctor` compares the machine with and the update job can converge to. Measured always-on cost with `claude plugin details` (0.1.x, with Superpowers): ≈ **1.3k tokens**/session
+(superpowers 703, hr-core 269, feature-dev 194, claude-md-management 116), plus about 0.8-1k tokens of Superpowers' SessionStart
+injection that `plugin details` does not count. 0.2.0 dropped Superpowers and feature-dev from the default (`claude-hr-ctl
+footprint`: our own two plugins about 160 tokens), and 0.7.0 stopped installing them, claude-security and skill-creator at all: a
+machine that has them keeps them, anyone can add them with `claude plugin install`, and the cost of what the list does hold is in
+ADDONS (`hr-engineering` about 400 tokens for its roles, Ponytail about 1.6k). The daily update adds a plugin of the list that is
+missing (SECURITY.md, "Third-party plugin code"); because that is unattended code installation, it is limited to what `setup` could
+install without `-y` and without adding a marketplace, and a plugin that needs a decision is reported as pending.
 The Vercel plugin (35 skills, 200+ MCP tools) is *suggested per project*, not installed globally. Headroom's own
 `headroom` hooks plugin is **not** installed: it spawns a Python process on every Bash/PowerShell tool call to
 ensure a `headroom init` deployment that claude-hr already manages. `headroom-snip` (live savings band) is.
@@ -182,7 +188,7 @@ provably there: starting an interactive session in a normal terminal.
   committing the generated file (it is the user's local choice, so it is kept out of `git status` through `.git/info/exclude`
   instead of the repository's `.gitignore`).
 
-### 15. The engineering workflow (0.4.0, opt-in)
+### 15. The engineering workflow (0.4.0; one setup and private enrollment since 0.7.0)
 Contract: [ENGINEERING.md](ENGINEERING.md); decision record: [0001](decisions/0001-engineering-workflow-architecture.md); plan:
 `docs/plans/2026-12-12-v9-engineering-workflow.md`. Problem: a green unit test hid a broken archive, a second clone could not
 recover the first clone's goal, and nothing tied the request, the plan, the evidence and the handoff together.
@@ -204,7 +210,14 @@ recover the first clone's goal, and nothing tied the request, the plan, the evid
   enrollment leaves empty.
 - *Rejected:* auto-binding to `origin` (a clone of a fork would write to the wrong repository), letting an approved lesson edit a
   skill, hook or recipe (a learned procedure cannot certify its own change), a service for shared state (Git is the only store
-  a second machine is certain to share), and putting the workflow in the standard profile (its hooks start Python per prompt).
+  a second machine is certain to share), and putting the workflow in the standard profile (its hooks start Python per prompt;
+  0.7.0 reversed this, see below).
+- *0.7.0: part of the one setup, enrolled privately.* The plugin is in the one list, and the first session in a git work tree creates
+  an untracked `.claude/hr/` and `.claude/hr-eng.toml`, both listed in that clone's own `info/exclude`, so nothing reaches a client's
+  repository (ENGINEERING.md section 1.1). The cost the 0.4.0 decision wanted to avoid is kept small: a folder that is not a git work
+  tree still costs only the shell check, and a git work tree costs one Python start to enroll or to decline it. The price of private
+  enrollment is that the plans exist on one machine only (no recovery by a fresh clone, no backup, not carried by `migrate`); the
+  tracked enrollment stays for repositories whose plans belong in Git.
 - *Honest limits:* the offline suite proves the logic and the artifacts, not real Claude Code hook delivery, a live GitHub round
   trip, the token and latency cost against the old setup, Fable entitlement, or the routed OmniRoute worker (ENGINEERING.md
   section 11).
@@ -227,7 +240,7 @@ recover the first clone's goal, and nothing tied the request, the plan, the evid
 | Formatter missing, slow or failing; check times out or cannot start; state file unwritable; any bug in the gate | The turn ends normally; the reason is in `trail` / `logs/crash.log`. Running out of the overall time budget, or a check that cannot start, never blocks; a check that exceeds its own `timeout_s` is a failed check and does block (capped by `verify.gate_max_blocks`) |
 
 ## Decisions confirmed with the owner (2026-10-15)
-MIT license (switched from all-rights-reserved when the repo went public); default plugin profile `standard` including Superpowers; `claude.privacy = standard` (error reporting off, telemetry left on so flag-gated features work); two saved Workflows, `hr-review-changes` and `hr-plan-execute`, installed per project on request and never run automatically (both validated offline by stubbed drivers, not by spawning agents). 2026-10-16, owner delegated all decisions for 0.2.0 ("I trust your judgement"): lean `standard` profile (Superpowers and feature-dev to `process`), `hr-gates`, manual-only workflow skills, trusted verify recipes, per-turn security review off.
+MIT license (switched from all-rights-reserved when the repo went public); default plugin profile `standard` including Superpowers (since replaced: 0.7.0 has one setup and no profiles); `claude.privacy = standard` (error reporting off, telemetry left on so flag-gated features work); two saved Workflows, `hr-review-changes` and `hr-plan-execute`, installed per project on request and never run automatically (both validated offline by stubbed drivers, not by spawning agents). 2026-10-16, owner delegated all decisions for 0.2.0 ("I trust your judgement"): lean `standard` profile (Superpowers and feature-dev to `process`), `hr-gates`, manual-only workflow skills, trusted verify recipes, per-turn security review off.
 
 ## Not verified
 macOS end to end (launchd plists and BSD tools are unit-tested only); Windows `statusLine` shell behaviour in an

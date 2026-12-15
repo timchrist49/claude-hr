@@ -15,15 +15,27 @@ class FakeClaude:
         self.calls = []
         self.installed = installed or []
         self.marketplaces = marketplaces or []
+        self.timeouts = {}
+        self.inputs = {}
+        self.install_rc = {}  # plugin spec -> exit code of `plugin install` (default 0)
 
-    def __call__(self, setup, *args, timeout=120):
+    def __call__(self, setup, *args, timeout=120, input_text=None):
         self.calls.append(args)
+        self.timeouts[args] = timeout
+        self.inputs[args] = input_text
         out = ""
         if args[:3] == ("plugin", "list", "--json"):
             out = json.dumps(self.installed)
         elif args[:4] == ("plugin", "marketplace", "list", "--json"):
             out = json.dumps([{"name": n} for n in self.marketplaces])
-        return subprocess.CompletedProcess(args, 0, out, "")
+        rc = 0
+        if args[:2] == ("plugin", "install"):
+            rc = self.install_rc.get(args[2], 0)
+            if rc:
+                return subprocess.CompletedProcess(
+                    args, rc, "", "confirm the marketplace command (needs a terminal)"
+                )
+        return subprocess.CompletedProcess(args, rc, out, "")
 
 
 @pytest.fixture
@@ -34,7 +46,9 @@ def setup(sandbox, monkeypatch):
     monkeypatch.setattr(
         claude_setup.ClaudeSetup,
         "_claude",
-        lambda self, *a, timeout=120: fake(self, *a, timeout=timeout),
+        lambda self, *a, timeout=120, input_text=None: fake(
+            self, *a, timeout=timeout, input_text=input_text
+        ),
     )
     s.fake = fake
     return s
@@ -124,36 +138,67 @@ def test_strict_profile_adds_hardening(sandbox, monkeypatch):
     assert doc["env"]["DISABLE_TELEMETRY"] == "1"
 
 
-def test_plugin_profiles_resolve_and_reference_known_marketplaces(setup):
+ALL_PLUGINS = [
+    "hr-core@claude-hr",
+    "hr-gates@claude-hr",
+    "claude-md-management@claude-plugins-official",
+    "security-guidance@claude-plugins-official",
+    "context7@claude-plugins-official",
+    "headroom-snip@headroom-marketplace",
+    "hr-engineering@claude-hr",
+    "ponytail@claude-hr",
+]
+ALL_MARKETPLACES = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
+
+
+def test_one_plugin_list_holds_the_eight_ids_and_there_are_no_profiles(setup):
     plan = setup.plugin_plan()
-    minimal = setup.profile_plugins(plan, "minimal")
-    standard = setup.profile_plugins(plan, "standard")
-    full = setup.profile_plugins(plan, "full")
-    assert minimal == ["hr-core@claude-hr"]
-    assert set(minimal) < set(standard) < set(full)
-    for spec in full:
+    assert "profiles" not in plan
+    assert plan["plugins"] == ALL_PLUGINS
+    assert setup.wanted_plugins(plan) == ALL_PLUGINS
+    for spec in ALL_PLUGINS:
         assert spec.split("@")[1] in plan["marketplaces"], spec
-    with pytest.raises(KeyError):
-        setup.profile_plugins(plan, "nope")
+    assert not hasattr(setup, "profile_plugins")
+    # the extras of the old profiles are no longer installable by claude-hr
+    for gone in (
+        "superpowers",
+        "feature-dev",
+        "claude-security",
+        "skill-creator",
+        "code-simplifier",
+    ):
+        assert not [s for s in setup.effective_plugins(plan) if s.startswith(gone + "@")], gone
+    assert "code-simplifier@claude-plugins-official" in plan["redundant"]
+    # Everything Claude Code was reviewed and rejected (docs/ADDONS.md): an install under either name is flagged
+    assert {"ecc@ecc", "everything-claude-code@everything-claude-code"} <= set(plan["redundant"])
 
 
 def test_plugin_sync_skips_same_name_from_any_marketplace(setup):
     setup.fake.installed = [
         {"id": "superpowers@anthropic-plugin-directory", "scope": "user", "enabled": True}
     ]
-    setup.fake.marketplaces = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
-    setup.sync_plugins("standard")
+    setup.fake.marketplaces = ALL_MARKETPLACES
+    setup.sync_plugins()
     installs = [c for c in setup.fake.calls if c[:2] == ("plugin", "install")]
     assert all("superpowers" not in c[2] for c in installs)  # no duplicate skills
     assert any("claude-md-management" in c[2] for c in installs)
 
+    setup.fake.installed = [
+        {"id": "context7@some-other-marketplace", "scope": "user", "enabled": True}
+    ]
+    setup.fake.calls.clear()
+    setup.sync_plugins()
+    assert not [
+        c for c in setup.fake.calls if c[:2] == ("plugin", "install") and "context7" in c[2]
+    ]
+
 
 def test_plugin_sync_never_prunes_without_flag(setup):
     setup.fake.installed = [{"id": "vercel@x", "scope": "user", "enabled": True}]
-    setup.fake.marketplaces = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
-    setup.sync_plugins("minimal")
+    setup.fake.marketplaces = ALL_MARKETPLACES
+    setup.sync_plugins()
     assert not [c for c in setup.fake.calls if c[:2] == ("plugin", "uninstall")]
-    setup.sync_plugins("minimal", prune=True)
+    setup.sync_plugins(prune=True)
     assert [c for c in setup.fake.calls if c[:2] == ("plugin", "uninstall")]
 
 
@@ -161,7 +206,7 @@ def test_headroom_marketplace_is_gated_by_config(setup, monkeypatch):
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "false")
     setup.cfg = config.load()
     setup.fake.marketplaces = ["claude-hr", "claude-plugins-official"]
-    setup.sync_plugins("standard")
+    setup.sync_plugins()
     adds = [c for c in setup.fake.calls if c[:3] == ("plugin", "marketplace", "add")]
     assert not any("headroomlabs-ai" in c[-1] for c in adds)
     assert not any(
@@ -236,67 +281,16 @@ def test_strict_profile_refuses_risky_git_instead_of_asking(sandbox, monkeypatch
     assert doc["env"]["CLAUDE_HR_GIT_GUARD"] == "deny"
 
 
-def test_profiles_are_lean_and_resolve(setup):
-    plan = setup.plugin_plan()
-    standard = setup.profile_plugins(plan, "standard")
-    # the always-on cost of standard stays small: no process-heavy or overlapping plugins by default
-    for heavy in ("superpowers", "feature-dev", "code-simplifier", "claude-security"):
-        assert not [s for s in standard if s.startswith(heavy + "@")], heavy
-    assert "hr-gates@claude-hr" in standard and "hr-core@claude-hr" in standard
-    process = setup.profile_plugins(plan, "process")
-    assert {"superpowers@claude-plugins-official", "feature-dev@claude-plugins-official"} <= set(
-        process
-    )
-    assert "claude-security@claude-plugins-official" in setup.profile_plugins(plan, "audit")
-    full = set(setup.profile_plugins(plan, "full"))
-    assert set(process) < full and "skill-creator@claude-plugins-official" in full
-    assert "ponytail@claude-hr" not in full  # third-party behaviour layer stays a deliberate choice
-    assert "code-simplifier@claude-plugins-official" in plan["redundant"]
-    # Everything Claude Code was reviewed and rejected (docs/ADDONS.md): an install under either name is flagged
-    assert {"ecc@ecc", "everything-claude-code@everything-claude-code"} <= set(plan["redundant"])
-
-
-def test_profile_complete_is_engineering_plus_ponytail_and_standard_has_neither(setup):
-    plan = setup.plugin_plan()
-    complete = setup.profile_plugins(plan, "complete")
-    for spec in (
-        "hr-core@claude-hr",
-        "hr-gates@claude-hr",
-        "hr-engineering@claude-hr",
-        "ponytail@claude-hr",
-    ):
-        assert spec in complete, spec
-    assert complete == [*setup.profile_plugins(plan, "engineering"), "ponytail@claude-hr"]
-    standard = setup.profile_plugins(plan, "standard")
-    assert "hr-engineering@claude-hr" not in standard and "ponytail@claude-hr" not in standard
-    # the other profiles keep what they had: ponytail only in lean-output and complete, never in full
-    holders = {
-        n for n in plan["profiles"] if "ponytail@claude-hr" in setup.profile_plugins(plan, n)
-    }
-    assert holders == {"lean-output", "complete"}
-    assert plan["profiles"]["engineering"]["plugins"] == ["hr-engineering@claude-hr"]
-    assert plan["profiles"]["lean-output"]["plugins"] == ["ponytail@claude-hr"]
-    assert plan["profiles"]["complete"]["extends"] == "engineering"
-    with pytest.raises(KeyError):
-        setup.profile_plugins(plan, "completely")
-
-
-def test_profile_complete_says_what_it_is_and_the_default_stays_standard(setup):
-    plan = setup.plugin_plan()
-    text = plan["profiles"]["complete"]["description"]
-    for needle in ("owner", "Ponytail", "--profile complete", 'plugins.profile = "complete"'):
-        assert needle in text, needle
-    assert str(config.load().get("plugins.profile")) == "standard"
-
-
-def test_plugin_sync_with_profile_complete_installs_the_engineering_workflow_and_ponytail(setup):
-    setup.fake.marketplaces = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
-    step = setup.sync_plugins("complete")
+def test_plugin_sync_installs_the_whole_list_including_the_engineering_workflow_and_ponytail(setup):
+    setup.fake.marketplaces = ALL_MARKETPLACES
+    step = setup.sync_plugins()
     assert step.ok
     installs = [c[2] for c in setup.fake.calls if c[:2] == ("plugin", "install")]
-    assert "hr-engineering@claude-hr" in installs and "ponytail@claude-hr" in installs
-    assert "hr-gates@claude-hr" in installs
-    wanted = setup.effective_plugins(setup.plugin_plan(), "complete")  # what doctor compares with
+    assert installs == ALL_PLUGINS
+    assert all(
+        "-y" in c for c in setup.fake.calls if c[:2] == ("plugin", "install")
+    )  # attended: as before
+    wanted = setup.effective_plugins(setup.plugin_plan())  # what doctor compares with
     assert "ponytail@claude-hr" in wanted and "hr-engineering@claude-hr" in wanted
 
 
@@ -321,50 +315,77 @@ def test_ponytail_stays_pinned_at_the_last_version_before_the_band_mod():
         "14 of 24 against 24 of 24",
         "2 of 24",
         "not** equivalent",
-        "profile `complete`",
         "not a recommendation for others",
     ):
         assert needle in row, needle
 
 
-def _plugin_profile_names():
-    import tomllib
-
-    root = Path(__file__).resolve().parents[1]
-    plan = tomllib.loads(
-        (root / "src" / "claude_hr" / "data" / "plugins.toml").read_text(encoding="utf-8")
-    )
-    return list(plan["profiles"])
-
-
-@pytest.mark.parametrize("profile", _plugin_profile_names())
-def test_every_profile_name_is_accepted_wherever_a_profile_name_is_taken(profile):
-    """setup --profile (argparse), the two installers' option lists and the config default's comment all list the profiles."""
-    import re
-
+@pytest.mark.parametrize("profile", ["complete", "minimal", "standard", "no-such-profile"])
+def test_profile_anything_is_accepted_ignored_and_changes_nothing(
+    sandbox, monkeypatch, capsys, profile
+):
+    """`setup --profile X` and `plugins sync --profile X` (any string) still parse, print one line and write nothing."""
     from claude_hr import ctl
 
-    root = Path(__file__).resolve().parents[1]
+    note = "note: --profile is ignored; claude-hr has one setup since 0.7.0"
     args = ctl.build_parser(["setup"]).parse_args(["setup", "--profile", profile, "--dry-run"])
     assert args.profile == profile
-    ps1 = (root / "install.ps1").read_text(encoding="utf-8")
-    validate = re.search(r"\[ValidateSet\(([^)]*)\)\]\[Alias\('Profile'\)\]", ps1)
-    assert validate and f"'{profile}'" in validate.group(1), "install.ps1 -Profile"
-    sh = (root / "install.sh").read_text(encoding="utf-8")
-    usage = next(line for line in sh.splitlines() if "--profile NAME" in line)
-    assert profile in usage.split(":", 1)[1].replace(" ", "").split("|"), "install.sh usage"
-    defaults = (root / "src" / "claude_hr" / "data" / "defaults.toml").read_text(encoding="utf-8")
-    line = next(ln for ln in defaults.splitlines() if ln.startswith("profile = "))
-    assert profile in line.split("#", 1)[1].split("(", 1)[0].replace(" ", "").split("|"), (
-        "defaults.toml"
+    assert (
+        ctl.build_parser(["plugins"]).parse_args(["plugins", "sync", "--profile", profile]).profile
+        == profile
     )
+    assert ctl.build_parser(["setup"]).parse_args(["setup", "--profile"]).profile == ""
+    help_text = ctl.build_parser(["setup"]).format_help()
+    assert "--profile" not in help_text  # deprecated: hidden from --help
+    monkeypatch.setattr(ctl.procutil, "find_claude", lambda *a, **k: None)
+    before = set(sandbox_files(sandbox))
+    assert ctl._run(["setup", "--only", "settings", "--dry-run", "--profile", profile]) == 0
+    out = capsys.readouterr().out
+    assert out.count(note) == 1
+    assert "plugin profile" not in out
+    assert set(sandbox_files(sandbox)) == before  # --dry-run + --profile writes nothing at all
+    assert (
+        ctl._run(["plugins", "sync", "--profile", profile]) == 127
+    )  # no claude: the note comes first
+    assert capsys.readouterr().out.splitlines()[0] == note
+    assert not config.load().get(
+        "plugins.profile"
+    )  # the key is gone from the defaults and never written
+    assert not paths.user_config_file().exists()  # nothing was persisted
 
 
-def test_an_unknown_profile_is_refused_by_setup_and_by_the_installer_option_lists():
-    from claude_hr import ctl
+def sandbox_files(sandbox):
+    out = []
+    for base in {paths.hr_home(), paths.claude_home()}:
+        if base.exists():
+            out += [
+                str(p.relative_to(base)) + ":" + str(p.stat().st_size)
+                for p in base.rglob("*")
+                if p.is_file()
+            ]
+    return out
 
-    with pytest.raises(SystemExit):
-        ctl.build_parser(["setup"]).parse_args(["setup", "--profile", "completely"])
+
+def test_an_old_config_with_plugins_profile_loads_without_error_or_warning(
+    sandbox, capsys, monkeypatch
+):
+    paths.user_config_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.user_config_file().write_text('[plugins]\nprofile = "standard"\n', encoding="utf-8")
+    cfg = config.load()
+    assert cfg.get("headroom.enabled") is not None  # the rest of the config is intact
+    monkeypatch.setenv("CLAUDE_HR_PLUGINS__PROFILE", "full")
+    cfg = config.load()
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err == ""
+    # nothing reads the key: the plan and the installed list are the same whatever it says
+    s = claude_setup.ClaudeSetup(cfg, Headroom(cfg), Path("/fake/claude"))
+    assert s.effective_plugins(s.plugin_plan()) == ALL_PLUGINS
+    import tomllib
+
+    defaults = tomllib.loads(
+        (paths.package_data_dir() / "defaults.toml").read_text(encoding="utf-8")
+    )
+    assert "plugins" not in defaults  # the [plugins] profile key is gone from the defaults
 
 
 def test_plugins_audit_flags_an_installed_ecc_as_reviewed_and_rejected(sandbox, monkeypatch):
@@ -671,6 +692,31 @@ def test_uninstall_skips_an_unreadable_settings_file_runs_the_rest_and_exits_non
     # ... the steps after the failed one still ran
 
 
+def test_uninstall_removes_all_four_plugins_of_the_claude_hr_marketplace_and_the_marketplace(
+    setup, sandbox, monkeypatch
+):
+    """One setup installs four plugins from the claude-hr marketplace; removing the marketplace while two of them stay
+    installed (the 0.6.0 behaviour for hr-engineering and ponytail) leaves plugins that can no longer be updated."""
+    calls: list[list[str]] = []
+    ctl = _quiet_uninstall(monkeypatch)
+    monkeypatch.setattr(ctl.procutil, "find_claude", lambda *a, **k: "claude")
+
+    def fake_run(cmd, **kw):
+        calls.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ctl.procutil, "run", fake_run)
+    assert ctl._run(["uninstall"]) in (0, 1)
+    removed = [c[3] for c in calls if c[1:3] == ["plugin", "uninstall"]]
+    assert sorted(removed) == [
+        "hr-core@claude-hr",
+        "hr-engineering@claude-hr",
+        "hr-gates@claude-hr",
+        "ponytail@claude-hr",
+    ]
+    assert ["claude", "plugin", "marketplace", "remove", "claude-hr"] in calls
+
+
 def test_uninstall_purge_keeps_the_ownership_record_when_settings_could_not_be_reverted(
     setup, sandbox, monkeypatch, capsys
 ):
@@ -728,12 +774,12 @@ def test_uninstall_clears_the_markers_even_when_settings_could_not_be_reverted(
 
 def test_effective_plugins_drop_a_marketplace_that_is_switched_off(setup, monkeypatch):
     plan = setup.plugin_plan()
-    assert "headroom-snip@headroom-marketplace" in setup.effective_plugins(plan, "standard")
+    assert "headroom-snip@headroom-marketplace" in setup.effective_plugins(plan)
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "false")
     setup.cfg = config.load()
-    eff = setup.effective_plugins(plan, "standard")
+    eff = setup.effective_plugins(plan)
     assert "headroom-snip@headroom-marketplace" not in eff and "hr-gates@claude-hr" in eff
-    assert "headroom-snip@headroom-marketplace" in setup.profile_plugins(plan, "standard")
+    assert "headroom-snip@headroom-marketplace" in setup.wanted_plugins(plan)
 
 
 def test_plugin_listing_tolerates_wrapped_or_odd_output(setup):
@@ -888,9 +934,13 @@ class _Cli:
     def __init__(self, answers):
         self.answers = answers
         self.calls = []
+        self.timeouts = {}
+        self.inputs = {}
 
-    def __call__(self, setup, *args, timeout=120):
+    def __call__(self, setup, *args, timeout=120, input_text=None):
         self.calls.append(args)
+        self.timeouts[args] = timeout
+        self.inputs[args] = input_text
         for prefix in sorted(self.answers, key=len, reverse=True):
             if args[: len(prefix)] == prefix:
                 rc, out, err = self.answers[prefix]
@@ -902,7 +952,11 @@ def _setup_with(monkeypatch, answers):
     cfg = config.load()
     cli = _Cli(answers)
     monkeypatch.setattr(
-        claude_setup.ClaudeSetup, "_claude", lambda self, *a, timeout=120: cli(self, *a)
+        claude_setup.ClaudeSetup,
+        "_claude",
+        lambda self, *a, timeout=120, input_text=None: cli(
+            self, *a, timeout=timeout, input_text=input_text
+        ),
     )
     return claude_setup.ClaudeSetup(cfg, Headroom(cfg), Path("/fake/claude")), cli
 
@@ -954,3 +1008,226 @@ def test_update_marketplaces_fails_when_it_cannot_tell_what_is_installed(sandbox
         step.lines[-1] == "could not check plugins: `claude plugin list` exited 1: claude is broken"
     )
     assert not [c for c in cli.calls if c[:2] == ("plugin", "update")]
+
+
+# ---- the unattended plugins step (what the daily update job runs after a claude-hr upgrade) ------------------------------
+MARKETPLACES = ("plugin", "marketplace", "list", "--json")
+
+
+def _marketplaces_json(names=tuple(ALL_MARKETPLACES)):
+    return json.dumps([{"name": n} for n in names])
+
+
+def _installed_json(*specs):
+    return json.dumps([{"id": s, "scope": "user", "enabled": True} for s in specs])
+
+
+def _installs(cli):
+    return [c for c in cli.calls if c[:2] == ("plugin", "install")]
+
+
+def test_unattended_sync_adds_the_missing_plugins_without_y_without_a_marketplace_add_and_without_prune(
+    sandbox, monkeypatch
+):
+    have = _installed_json(
+        "hr-core@claude-hr", "context7@claude-plugins-official", "stray@elsewhere"
+    )
+    s, cli = _setup_with(
+        monkeypatch, {LIST: (0, have, ""), MARKETPLACES: (0, _marketplaces_json(), "")}
+    )
+    step = s.sync_plugins(prune=True, unattended=True)  # prune is not honoured unattended
+    assert step.ok and step.changed and step.needs == []
+    assert [c[2] for c in _installs(cli)] == [
+        p for p in ALL_PLUGINS if p.split("@")[0] not in {"hr-core", "context7"}
+    ]
+    for c in _installs(cli):
+        assert "-y" not in c and "--yes" not in c, c
+        assert c[3:] == ("--scope", "user")
+        assert cli.timeouts[c] == 120  # not the 600 s of an attended install
+        assert cli.inputs[c] == ""  # stdin closed: nothing can wait for an answer
+    assert not [c for c in cli.calls if c[:3] == ("plugin", "marketplace", "add")]
+    assert not [c for c in cli.calls if c[:2] == ("plugin", "uninstall")]
+    assert all(
+        c[:2] in {("plugin", "install"), ("plugin", "list"), ("plugin", "marketplace")}
+        for c in cli.calls
+    )
+
+
+def test_unattended_sync_run_twice_changes_nothing(sandbox, monkeypatch):
+    everything = _installed_json(*ALL_PLUGINS)
+    s, cli = _setup_with(
+        monkeypatch, {LIST: (0, everything, ""), MARKETPLACES: (0, _marketplaces_json(), "")}
+    )
+    step = s.sync_plugins(unattended=True)
+    assert step.ok and not step.changed and step.needs == []
+    assert not _installs(cli)
+    again = s.sync_plugins(unattended=True)
+    assert not again.changed and not _installs(cli)
+
+
+def test_unattended_sync_never_adds_a_marketplace_it_reports_it_as_pending(sandbox, monkeypatch):
+    s, cli = _setup_with(
+        monkeypatch,
+        {
+            LIST: (0, _installed_json(), ""),
+            MARKETPLACES: (0, _marketplaces_json(["claude-hr"]), ""),
+        },
+    )
+    step = s.sync_plugins(unattended=True)
+    assert not [c for c in cli.calls if c[:3] == ("plugin", "marketplace", "add")]
+    assert {c[2] for c in _installs(cli)} == {p for p in ALL_PLUGINS if p.endswith("@claude-hr")}
+    text = " ".join(step.lines)
+    assert "pending: marketplace claude-plugins-official not registered, run setup" in text
+    assert "pending: marketplace headroom-marketplace not registered, run setup" in text
+    assert any(
+        "claude-plugins-official" in n and "not registered" in n for n in step.needs
+    )  # never a success
+
+
+def test_unattended_sync_a_removed_marketplace_whose_plugins_are_all_installed_is_complete(
+    sandbox, monkeypatch
+):
+    s, cli = _setup_with(
+        monkeypatch,
+        {
+            LIST: (0, _installed_json(*ALL_PLUGINS), ""),
+            MARKETPLACES: (
+                0,
+                _marketplaces_json(["claude-hr"]),
+                "",
+            ),  # the others were removed by hand
+        },
+    )
+    step = s.sync_plugins(unattended=True)
+    assert step.needs == [] and not step.changed and not _installs(cli)
+    assert "pending" not in " ".join(step.lines)
+
+
+def test_unattended_sync_a_removed_marketplace_with_a_missing_plugin_is_pending_naming_it(
+    sandbox, monkeypatch
+):
+    have = _installed_json(*[p for p in ALL_PLUGINS if not p.endswith("@headroom-marketplace")])
+    s, cli = _setup_with(
+        monkeypatch,
+        {
+            LIST: (0, have, ""),
+            MARKETPLACES: (0, _marketplaces_json(["claude-hr", "claude-plugins-official"]), ""),
+        },
+    )
+    step = s.sync_plugins(unattended=True)
+    assert not _installs(cli) and not step.changed
+    assert step.needs == [
+        "marketplace headroom-marketplace not registered, run `claude-hr-ctl setup`"
+    ]
+
+
+def test_unattended_sync_changed_is_set_only_after_a_successful_install(sandbox, monkeypatch):
+    s, _ = _setup_with(
+        monkeypatch,
+        {
+            LIST: (0, _installed_json(), ""),
+            MARKETPLACES: (0, _marketplaces_json(), ""),
+            ("plugin", "install"): (1, "", "nope\n"),
+        },
+    )
+    step = s.sync_plugins(unattended=True)
+    assert not step.changed and step.needs
+
+
+def test_every_unattended_claude_call_runs_in_the_state_dir(sandbox, monkeypatch):
+    seen = []
+
+    def fake_run(cmd, timeout=60, env=None, cwd=None, input_text=None):
+        seen.append((tuple(cmd[1:3]), cwd))
+        out = "[]"
+        if cmd[1:4] == ["plugin", "marketplace", "list"]:
+            out = _marketplaces_json()
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(claude_setup.procutil, "run", fake_run)
+    cfg = config.load()
+    s = claude_setup.ClaudeSetup(cfg, Headroom(cfg), Path("/fake/claude"))
+    s.sync_plugins(unattended=True)
+    assert len(seen) > 3 and {c for _, c in seen} == {paths.state_dir()}
+    assert s._cwd is None  # the interactive path is untouched afterwards
+    seen.clear()
+    s._claude("plugin", "list")
+    assert seen == [(("plugin", "list"), None)]
+
+
+def test_unattended_sync_leaves_out_a_marketplace_that_is_switched_off(sandbox, monkeypatch):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "false")
+    s, cli = _setup_with(
+        monkeypatch,
+        {
+            LIST: (0, _installed_json(), ""),
+            MARKETPLACES: (0, _marketplaces_json(["claude-hr", "claude-plugins-official"]), ""),
+        },
+    )
+    s.cfg = config.load()
+    step = s.sync_plugins(unattended=True)
+    assert step.needs == []  # a gated marketplace is not pending: it is not wanted
+    assert "headroom-snip@headroom-marketplace" not in [c[2] for c in _installs(cli)]
+    assert len(_installs(cli)) == len(ALL_PLUGINS) - 1
+
+
+def test_unattended_sync_is_skipped_without_claude(sandbox, monkeypatch):
+    cfg = config.load()
+    s = claude_setup.ClaudeSetup(cfg, Headroom(cfg), None)
+    step = s.sync_plugins(unattended=True)
+    assert "skipped: claude not installed" in step.lines
+    assert step.needs and not step.changed  # pending, so the next update tries again
+
+
+def test_unattended_sync_reports_a_plugin_that_needs_a_person_as_pending_never_as_success(
+    sandbox, monkeypatch
+):
+    s, cli = _setup_with(
+        monkeypatch,
+        {
+            LIST: (0, _installed_json(), ""),
+            MARKETPLACES: (0, _marketplaces_json(), ""),
+            ("plugin", "install"): (
+                1,
+                "",
+                "this plugin runs a marketplace-declared command: pass -y when not interactive\n",
+            ),
+        },
+    )
+    step = s.sync_plugins(unattended=True)
+    assert len(step.needs) == len(ALL_PLUGINS)  # every one is named, none is claimed as installed
+    assert all("run `claude-hr-ctl plugins sync` yourself" in n for n in step.needs)
+    assert all("-y" not in c for c in _installs(cli))  # it was never retried with -y
+
+
+def test_unattended_sync_fails_open_when_claude_cannot_list_or_raises(sandbox, monkeypatch):
+    s, _ = _setup_with(
+        monkeypatch, {LIST: (1, "", "broken"), MARKETPLACES: (0, _marketplaces_json(), "")}
+    )
+    step = s.sync_plugins(unattended=True)
+    assert step.needs and not step.changed
+    s, _ = _setup_with(monkeypatch, {LIST: (0, "[]", ""), MARKETPLACES: (1, "", "no")})
+    step = s.sync_plugins(unattended=True)
+    assert step.needs and "marketplace list" in step.lines[0]
+
+    def boom(self, plan):
+        raise RuntimeError("kaput")
+
+    monkeypatch.setattr(claude_setup.ClaudeSetup, "effective_plugins", boom)
+    step = s.sync_plugins(unattended=True)
+    assert step.needs and "RuntimeError" in step.needs[0]
+
+
+def test_unattended_dry_run_installs_nothing(sandbox, monkeypatch):
+    s, cli = _setup_with(
+        monkeypatch, {LIST: (0, _installed_json(), ""), MARKETPLACES: (0, _marketplaces_json(), "")}
+    )
+    s.dry = True
+    step = s.sync_plugins(unattended=True)
+    assert step.changed and not _installs(cli)
+    assert not [c for c in cli.calls if c[:3] == ("plugin", "marketplace", "update")]
+
+
+def test_plugins_is_an_unattended_step():
+    assert claude_setup.UNATTENDED_STEPS == ("settings", "claude-md", "plugins")
+    assert set(claude_setup.UNATTENDED_STEPS) <= set(claude_setup.BASELINE_STEPS)

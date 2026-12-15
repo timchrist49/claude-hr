@@ -25,16 +25,15 @@ statusline = true            # install the claude-hr status line (model | ctx | 
 default_flags = []           # extra flags always prepended to interactive/headless launches
 env = {}                     # extra env vars written into settings.json `env`
 
-[plugins]
-profile = "standard"         # minimal | standard | process | audit | full | lean-output | engineering | complete  (see src/claude_hr/data/plugins.toml); `setup --profile X` saves X here
-
 [engineering]
 # The hooks of the opt-in hr-engineering plugin (docs/ENGINEERING.md section 8) read these from the ENVIRONMENT only, not from
 # config.toml: loading the config files costs about 120 ms and a hook runs on every prompt. Set them in the shell or in Claude
-# Code's settings `env`, for example CLAUDE_HR_ENGINEERING__STOP_BLOCK=0. They do nothing in a project that is not enrolled.
+# Code's settings `env`, for example CLAUDE_HR_ENGINEERING__STOP_BLOCK=0. They do nothing in a project that is not enrolled
+# (auto_enroll below is what enrolls a git work tree privately on its first session).
 nudge = true                 # CLAUDE_HR_ENGINEERING__NUDGE: one short line when a prompt switches priorities or starts substantial work with no work item open
 stop_block = true            # CLAUDE_HR_ENGINEERING__STOP_BLOCK: block a Stop once per tree state when the last message claims completion but `eng work finish` would refuse
 inject_chars = 2400          # CLAUDE_HR_ENGINEERING__INJECT_CHARS: the most characters the SessionStart brief may add (400 to 2400; 2400 is about 600 tokens)
+auto_enroll = true            # CLAUDE_HR_ENGINEERING__AUTO_ENROLL: a git work tree is enrolled privately (untracked .claude/hr/ and .claude/hr-eng.toml, listed in the clone's own git exclude file, nothing to commit) on its first session; 0 turns that off
 
 [skills]
 max_description_chars = 400   # `claude-hr-ctl skills` / `plugins audit` flag an installed skill whose listed description is longer than this
@@ -176,7 +175,7 @@ gate = true                  # false: never run the gate (the commands stay avai
 offer = "ask"                # ask: when you start an interactive `claude-hr` session in a git repository in a normal terminal, offer to turn the gate on, ONCE per folder
                              #   (one keystroke; Enter = yes unless the folder's agent settings look risky; a "no" is remembered; nothing is asked in -p, agents, subcommands,
                              #   a Claude Code shell or without a terminal). off: never ask (`claude-hr-ctl verify enable` still works). Needs gates.enabled and gate = true;
-                             #   the minimal plugin profile has no gate, so it is not offered there. There is no setting that answers the question for you.
+                             #   There is no setting that answers the question for you.
 gate_max_blocks = 2          # at most this many times per unchanged working tree (Claude Code's own cap is 8)
 gate_timeout_s = 120         # per turn, for all checks together (a recipe check's own timeout_s is cut to what is left, and a check cut short by this budget is reported to you and never blocks); see the 150 s hook budget under [gates]
 tier = "fast"                # which tier of the recipe the gate runs: fast | full

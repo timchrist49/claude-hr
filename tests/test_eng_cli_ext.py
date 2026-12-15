@@ -942,11 +942,16 @@ def test_pilot_health_and_rollback_map_the_report_to_the_exit_code(eng, tmp_path
 
     monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "elsewhere"))
     monkeypatch.setattr(pilot, "health", lambda: Report(1))
-    monkeypatch.setattr(pilot, "rollback", lambda profile_only=False: Report(0))
+    monkeypatch.setattr(pilot, "rollback", lambda **kw: Report(0))
     health = eng(tmp_path, "pilot", "health")
     assert (health.code, health.out) == (1, "report 1\n")
     assert json.loads(eng(tmp_path, "pilot", "health", "--json").out) == {"exit_code": 1}
     assert eng(tmp_path, "pilot", "rollback", "--profile-only").code == 0
+    seen = []
+    monkeypatch.setattr(pilot, "rollback", lambda **kw: seen.append(kw) or Report(0))
+    eng(tmp_path, "pilot", "rollback", "--profile-only")
+    eng(tmp_path, "pilot", "rollback")
+    assert seen == [{"profile_only": True}, {"profile_only": False}]
 
 
 # ---- through the real entry point ---------------------------------------------------------------------------------------------

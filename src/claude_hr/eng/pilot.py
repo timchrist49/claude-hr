@@ -9,16 +9,17 @@ its own from the unpacked package (``python3 -I pilot.py <command>``) as well as
   deterministic: sorted entries, the commit time as every mtime, owner 0 with no names, modes 0644/0755, gzip mtime 0.
 * ``preview(package, expected_sha256=...)``: changes nothing. Checks the digest given out of band, extracts into a fresh
   temporary folder with a safe extractor, checks the manifest and says what apply would replace and what it leaves.
-* ``apply(package, expected_sha256=..., profile=None)``: lock, journal, snapshot of the current install, the normal installer
+* ``apply(package, expected_sha256=..., profile=None)`` (``profile`` is accepted and ignored since 0.7.0): lock, journal, snapshot of the current install, the normal installer
   (``install.sh --local`` / ``install.ps1 -Local``), health; any failure after the snapshot restores it.
-* ``health()``: the installed version, the hook, the three launcher names, the engineering plugin when the profile has it,
+* ``health()``: the installed version, the hook, the three launcher names, the engineering plugin,
   ``claude --version``, and the ``claudehr-omni`` launcher unchanged since the snapshot.
-* ``rollback(profile_only=False)``: restores the newest snapshot (the repo folder with its .git, the tool reinstalled from it,
-  the previous plugin profile), or with ``profile_only`` only the plugin profile.
+* ``rollback(profile_only=False)``: restores the newest snapshot (the repo folder with its .git, the tool reinstalled from it);
+  code only, plugins are left alone. ``rollback(profile_only=True)`` is a true no-op since 0.7.0 (no lock, no snapshot, no
+  journal touched): the old "remove only the engineering plugin" command must never roll the code back.
 
 Limits: every location comes from the environment given (CLAUDE_HR_HOME, CLAUDE_HR_USER_HOME, CLAUDE_CONFIG_DIR, UV_TOOL_DIR,
 UV_TOOL_BIN_DIR, HOME or USERPROFILE). pilot.py itself never writes config.toml, settings, memory or projects: the installer and
-claude-hr-ctl do what they always do, and a profile change on rollback goes through ``claude-hr-ctl config set``. The
+claude-hr-ctl do what they always do. The
 ``claudehr-omni`` launcher is only hashed, never run or changed. The real tool folders are not copied into a snapshot; rollback
 reinstalls the tool from the snapshot of the repo folder. With CLAUDE_HR_PILOT_SANDBOX=1 the installer steps refuse to run unless
 the tool folders and the claude-hr and Claude homes are redirected. CLAUDE_HR_PILOT_CRASH_AT=<step> makes a step exit with code
@@ -62,21 +63,17 @@ PACKAGE_PREFIX = "claude-hr-worker-v9-pilot-"
 PACKAGE_RE = re.compile(r"claude-hr-worker-v9-pilot-([1-9][0-9]{0,3})\Z")
 FORMAT = 1  # of BUILD.json
 STEPS = ("verified", "extracted", "snapshot", "installing", "health", "done")
-ROLLBACK_STEPS = ("restoring", "reinstalling", "profile", "done")
+ROLLBACK_STEPS = ("restoring", "reinstalling", "done")
+OLD_STEPS = ("profile",)  # journals of 0.4 to 0.6 may end at this step; it is read, never written
 LAUNCHERS = ("claude-hr", "claude-hr-ctl", "claude-hr-hook")
 ENG_PLUGIN = "hr-engineering@claude-hr"
-ENG_PROFILE = "engineering"
-ENG_PROFILES = (
-    ENG_PROFILE,
-    "complete",
-)  # the profiles that include hr-engineering ("complete" extends it)
-DEFAULT_PROFILE = "standard"  # src/claude_hr/data/defaults.toml, [plugins] profile
 OMNI_LAUNCHER = "claudehr-omni"  # only hashed and reported: nothing here runs or changes it
 KEEP_SNAPSHOTS = 3
 CRASH_ENV = "CLAUDE_HR_PILOT_CRASH_AT"
 SANDBOX_ENV = "CLAUDE_HR_PILOT_SANDBOX"
 SANDBOX_REQUIRED = ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "CLAUDE_HR_HOME", "CLAUDE_CONFIG_DIR")
-PROFILE_RE = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
+PROFILE_NOTE = "note: --profile is ignored; claude-hr has one setup since 0.7.0"
+PROFILE_ONLY_NOOP = "nothing to do: --profile-only is ignored since 0.7.0"
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[.+-][0-9A-Za-z.+-]+)?)")
 
@@ -179,7 +176,6 @@ class PreviewReport:
     replaces: list[str]
     leaves: list[str]
     omni: dict[str, str]
-    profile: str
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -242,7 +238,6 @@ class ApplyReport:
 class RollbackReport:
     ok: bool
     snapshot: int | None
-    profile_only: bool
     message: str = ""
     restored: list[str] = field(default_factory=list)
     recovered: list[str] = field(default_factory=list)
@@ -259,7 +254,10 @@ class RollbackReport:
         out = [f"recovered: {r}" for r in self.recovered]
         out += [f"ran: {c}" for c in self.commands]
         out += [f"restored: {r}" for r in self.restored]
-        out.append(("rolled back: " if self.ok else "ROLLBACK FAILED: ") + self.message)
+        if self.ok and self.message.startswith(PROFILE_ONLY_NOOP):
+            out.append(self.message)
+        else:
+            out.append(("rolled back: " if self.ok else "ROLLBACK FAILED: ") + self.message)
         return "\n".join(out) + "\n"
 
 
@@ -502,48 +500,6 @@ def _uv_tool_list(P: _Paths) -> str:
         return "uv was not found on the search path\n"
     rc, text = _probe([uv, "tool", "list"], P.child_env())
     return f"$ uv tool list (exit {rc})\n{text}\n"
-
-
-def _config_profile(P: _Paths) -> str:
-    """plugins.profile as written in config.toml ('' when unset or unreadable). Read only."""
-    try:
-        text = P.config.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ""
-    try:
-        import tomllib
-    except (
-        ImportError
-    ):  # Python before 3.11 (Ubuntu 22.04's python3 is 3.10): the one key is read by hand
-        return _profile_by_hand(text)
-    try:
-        data = tomllib.loads(text)
-    except ValueError:
-        return ""
-    value = (data.get("plugins") or {}).get("profile", "") if isinstance(data, dict) else ""
-    return value if isinstance(value, str) else ""
-
-
-def _profile_by_hand(text: str) -> str:
-    """`profile = "NAME"` of the [plugins] table of a config.toml, for a Python that has no tomllib; '' when absent."""
-    section = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            section = line.split("#", 1)[0].strip()
-        elif section == "[plugins]":
-            found = re.match(r"""profile\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')\s*(?:#.*)?$""", line)
-            if found:
-                return found.group(1) if found.group(1) is not None else found.group(2)
-    return ""
-
-
-def _effective_profile(P: _Paths) -> str:
-    return (
-        (P.env.get("CLAUDE_HR_PLUGINS__PROFILE") or "").strip().strip("\"'")
-        or _config_profile(P)
-        or DEFAULT_PROFILE
-    )
 
 
 def _enabled_plugins(P: _Paths) -> dict:
@@ -993,12 +949,10 @@ def preview(
     git_note = (
         ", a git checkout: its .git goes into the snapshot" if (P.repo / ".git").exists() else ""
     )
-    current = _config_profile(P)
     replaces = [
         f"{P.repo} (the installed source folder{git_note}) by a copy of the package source without .git, so this "
         "worker stops following release tags and stays on this digest",
         f"the claude-hr tool environment in {P.tool_dir} and its commands {', '.join(LAUNCHERS)}",
-        f"the plugin profile only when --profile is given (config.toml now says: {current or 'nothing, the default'})",
     ]
     leaves = [
         f"{P.config} (pilot.py never writes it; it is copied into the snapshot)",
@@ -1023,7 +977,6 @@ def preview(
         replaces=replaces,
         leaves=leaves,
         omni=_omni(P),
-        profile=current,
     )
 
 
@@ -1086,19 +1039,13 @@ def _health(P: _Paths, expected: str) -> HealthReport:
         )
     )
 
-    profile = _effective_profile(P)
-    if profile not in ENG_PROFILES:
-        items.append(
-            HealthItem("engineering plugin", True, f"profile {profile} does not include it")
-        )
-    else:
-        on = _enabled_plugins(P).get(ENG_PLUGIN) is True
-        why = (
-            f"{ENG_PLUGIN} is enabled"
-            if on
-            else f"profile {profile} wants {ENG_PLUGIN}, settings.json does not enable it"
-        )
-        items.append(HealthItem("engineering plugin", on, why))
+    on = _enabled_plugins(P).get(ENG_PLUGIN) is True
+    why = (
+        f"{ENG_PLUGIN} is enabled"
+        if on
+        else f"{ENG_PLUGIN} is wanted, settings.json does not enable it"
+    )
+    items.append(HealthItem("engineering plugin", on, why))
 
     claude = P.which("claude")
     if not claude:
@@ -1374,7 +1321,6 @@ def _take_snapshot(P: _Paths, digest: str) -> int:
         "repo_tree": _tree_hash(P.repo) if repo_present else "",
         "config_present": bool(config_sha),
         "config_sha256": config_sha,
-        "profile": _config_profile(P),
         "installed_version": installed,
         "install_record": _read_json(P.installed) or None,
         "launcher_hashes": _omni(P),
@@ -1413,48 +1359,8 @@ def _swap_in(src: Path, target: Path) -> None:
     _rmtree(old)
 
 
-def _restore_profile(P: _Paths, run: _Run, meta: dict) -> tuple[bool, list[str]]:
-    """Put the previous plugin profile back through the tools themselves: Claude Code removes the engineering plugin,
-    claude-hr-ctl writes the profile (pilot.py never writes config.toml)."""
-    ok, lines = True, []
-    prev = str(meta.get("profile") or "")
-    if prev not in ENG_PROFILES and ENG_PLUGIN in _enabled_plugins(P):
-        claude = P.which("claude")
-        if not claude:
-            return False, [
-                *lines,
-                f"claude was not found on PATH: remove {ENG_PLUGIN} yourself (claude plugin uninstall {ENG_PLUGIN})",
-            ]
-        rc = run([claude, "plugin", "uninstall", ENG_PLUGIN, "--scope", "user", "-y"])
-        ok = ok and rc == 0
-        lines.append(
-            f"{ENG_PLUGIN} removed" if rc == 0 else f"removing {ENG_PLUGIN} failed (exit {rc})"
-        )
-    current = _config_profile(P)
-    want = prev or DEFAULT_PROFILE
-    if current and current != want:
-        if not PROFILE_RE.match(want):
-            return False, [*lines, f"the recorded profile {want!r} is not a profile name"]
-        ctl = P.which("claude-hr-ctl")
-        if not ctl:
-            return False, [
-                *lines,
-                "claude-hr-ctl was not found: the plugin profile was not restored",
-            ]
-        rc = run([ctl, "config", "set", "plugins.profile", want])
-        ok = ok and rc == 0
-        lines.append(
-            f"plugin profile {want}"
-            if rc == 0
-            else f"setting the plugin profile {want} failed (exit {rc})"
-        )
-    else:
-        lines.append(f"plugin profile {current or 'default'} unchanged")
-    return ok, lines
-
-
 def _restore_install(P: _Paths, run: _Run, n: int, journal: _Journal | None = None) -> list[str]:
-    """Snapshot `n` back: the repo folder (with its .git), the tool reinstalled from it, the profile, the pilot record."""
+    """Snapshot `n` back: the repo folder (with its .git), the tool reinstalled from it, the pilot record."""
     snap = P.snapshots / str(n)
     meta = _read_json(snap / "meta.json")
     if not meta:
@@ -1482,11 +1388,6 @@ def _restore_install(P: _Paths, run: _Run, n: int, journal: _Journal | None = No
         raise PilotError(
             f"reinstalling the previous claude-hr failed (exit {rc})", code="restore-failed"
         )
-    if journal:
-        journal.step("profile")
-    ok, lines = _restore_profile(P, run, meta)
-    if not ok:
-        raise PilotError("; ".join(lines), code="restore-failed")
     record = meta.get("install_record")
     if record:
         _write_atomic(P.installed, _dumps(record).encode("utf-8"))
@@ -1495,7 +1396,6 @@ def _restore_install(P: _Paths, run: _Run, n: int, journal: _Journal | None = No
     return [
         f"{P.repo} from snapshot {n}",
         f"claude-hr {meta.get('installed_version') or '(none)'}",
-        *lines,
     ]
 
 
@@ -1536,7 +1436,13 @@ def _recover(P: _Paths, run: _Run) -> list[str]:
     data = _read_json(P.journal)
     op = data.get("op")
     if op == "rollback" and data.get("state") in ("running", "failed"):
-        report = _rollback_locked(P, run, bool(data.get("profile_only")))
+        if data.get("profile_only"):
+            # an interrupted 0.4 to 0.6 "rollback --profile-only": its only job (the plugin profile) no longer exists
+            _Journal(P, data).finish("done")
+            return [
+                "closed an interrupted profile-only rollback of an older claude-hr: nothing to finish"
+            ]
+        report = _rollback_locked(P, run)
         if not report.ok:
             raise PilotError(
                 f"an earlier rollback did not finish and still fails: {report.message}",
@@ -1552,7 +1458,7 @@ def _recover(P: _Paths, run: _Run) -> list[str]:
         "installing",
         "restoring",
         "reinstalling",
-        "profile",
+        *OLD_STEPS,
     ):
         return [
             f"undid the apply interrupted at '{last}': " + "; ".join(_undo_apply(P, run, journal))
@@ -1580,7 +1486,7 @@ def _recover(P: _Paths, run: _Run) -> list[str]:
 
 
 # ---- apply and rollback -------------------------------------------------------------------------------------------------
-def _installer_argv(P: _Paths, source: Path, profile: str | None) -> list[str]:
+def _installer_argv(P: _Paths, source: Path) -> list[str]:
     sandbox = _sandboxed(P.env)
     if os.name == "nt":
         root = P.env.get("SystemRoot") or "C:\\Windows"
@@ -1596,8 +1502,6 @@ def _installer_argv(P: _Paths, source: Path, profile: str | None) -> list[str]:
             str(source / "install.ps1"),
         ]
         argv += ["-Local", str(source)]
-        if profile:
-            argv += ["-Profile", profile]
         if sandbox:
             argv += ["-SkipSchedule", "-NoHeadroomInstall"]
         return argv
@@ -1608,8 +1512,6 @@ def _installer_argv(P: _Paths, source: Path, profile: str | None) -> list[str]:
         str(source),
         "--no-modify-path",
     ]
-    if profile:
-        argv += ["--profile", profile]
     if sandbox:
         argv += ["--skip-schedule", "--no-headroom-install"]
     return argv
@@ -1630,8 +1532,6 @@ def apply(
     env = _env(env)
     P = _Paths(env)
     expected = _norm_digest(expected_sha256)
-    if profile is not None and not PROFILE_RE.match(profile):
-        raise PilotError(f"not a profile name: {profile!r}", code="bad-profile")
     _guard_sandbox(env)
     if not Path(package).is_file():
         raise PilotError(f"no package file at {package}", code="not-a-package")
@@ -1645,8 +1545,8 @@ def apply(
     with _Lock(P.lock):
         recovered = _recover(P, run)
         record = _read_json(P.installed)
-        # the same digest, still the version it installed, and no other profile asked for: nothing to do
-        if record.get("digest") == expected and profile in (None, _config_profile(P)):
+        # the same digest, still the version it installed: nothing to do
+        if record.get("digest") == expected:
             installed, _ = _installed_version(P)
             if installed and installed == record.get("version"):
                 return ApplyReport(
@@ -1691,7 +1591,7 @@ def apply(
         report: HealthReport | None = None
         try:
             journal.step("installing")
-            rc = run(_installer_argv(P, top / "source", profile))
+            rc = run(_installer_argv(P, top / "source"))
             if rc != 0:
                 failure = f"the installer exited with {rc}"
             else:
@@ -1739,7 +1639,7 @@ def apply(
         )
 
 
-def _rollback_locked(P: _Paths, run: _Run, profile_only: bool) -> RollbackReport:
+def _rollback_locked(P: _Paths, run: _Run) -> RollbackReport:
     numbers = _snapshot_numbers(P)
     if not numbers:
         raise PilotError(
@@ -1750,7 +1650,6 @@ def _rollback_locked(P: _Paths, run: _Run, profile_only: bool) -> RollbackReport
         P,
         {
             "op": "rollback",
-            "profile_only": profile_only,
             "snapshot": n,
             "state": "running",
             "steps": [],
@@ -1758,22 +1657,14 @@ def _rollback_locked(P: _Paths, run: _Run, profile_only: bool) -> RollbackReport
     )
     journal.save()
     try:
-        if profile_only:
-            journal.step("profile")
-            ok, lines = _restore_profile(P, run, _read_json(P.snapshots / str(n) / "meta.json"))
-            if not ok:
-                raise PilotError("; ".join(lines), code="restore-failed")
-            restored = [*lines, "the installed claude-hr is kept"]
-        else:
-            restored = _restore_install(P, run, n, journal)
+        restored = _restore_install(P, run, n, journal)
         journal.step("done")
     except (PilotError, OSError) as exc:
         journal.finish("failed")
-        return RollbackReport(False, n, profile_only, str(exc), [], [], run.commands)
+        return RollbackReport(False, n, str(exc), [], [], run.commands)
     journal.finish("done")
-    what = "the plugin profile" if profile_only else "the previous install"
     return RollbackReport(
-        True, n, profile_only, f"{what} from snapshot {n}", restored, [], run.commands
+        True, n, f"the previous install from snapshot {n}", restored, [], run.commands
     )
 
 
@@ -1783,7 +1674,10 @@ def rollback(
     env: dict[str, str] | None = None,
     installer_runner: Runner | None = None,
 ) -> RollbackReport:
-    """Restore the newest snapshot (or, with `profile_only`, only the plugin profile). Safe to repeat; refuses without one."""
+    """Restore the newest snapshot (code only). `profile_only` makes it a no-op: that flag only ever removed the engineering
+    plugin, which no longer exists, so an old runbook calling it must not roll the code back. Safe to repeat; refuses without one."""
+    if profile_only:
+        return RollbackReport(True, None, PROFILE_ONLY_NOOP)
     env = _env(env)
     P = _Paths(env)
     _guard_sandbox(env)
@@ -1797,13 +1691,12 @@ def rollback(
             return RollbackReport(
                 True,
                 None,
-                profile_only,
                 "the interrupted apply was undone; the install is the one from before it",
                 [],
                 recovered,
                 run.commands,
             )
-        report = _rollback_locked(P, run, profile_only)
+        report = _rollback_locked(P, run)
         report.recovered = recovered
         report.commands = run.commands
         return report
@@ -1830,10 +1723,10 @@ def _parser():
         s.add_argument("package")
         s.add_argument("--sha256", required=True, help="the digest, received out of band")
         if name == "apply":
-            s.add_argument("--profile")
+            s.add_argument("--profile", help="ignored since 0.7.0")
     sub.add_parser("health", help="check the installed claude-hr")
     s = sub.add_parser("rollback", help="restore the newest snapshot")
-    s.add_argument("--profile-only", action="store_true")
+    s.add_argument("--profile-only", action="store_true", help="ignored since 0.7.0")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true")
     return p
@@ -1841,6 +1734,8 @@ def _parser():
 
 def main(argv: list[str] | None = None) -> int:
     a = _parser().parse_args(argv)
+    if getattr(a, "profile", None) is not None or getattr(a, "profile_only", False):
+        sys.stderr.write(PROFILE_NOTE + "\n")
     try:
         if a.command == "build":
             result: Any = build(a.repo, a.out, number=a.number)

@@ -809,48 +809,110 @@ def test_a_reinstall_that_never_finished_is_retried(managed_repo, monkeypatch, s
 
 
 # ---- after an unattended self-update the new release's baseline must be applied (wiring review) ------------------------
-# What the unattended job may re-apply is the settings baseline and the CLAUDE.md block, and nothing else: no plugin install,
-# no marketplace, no `-y` (SECURITY.md), and only for a step `setup` recorded, in the Claude config dir it recorded.
-@pytest.fixture
-def upgraded_machine(sandbox, monkeypatch):
-    """A machine `setup --only settings claude-md` ran on under an older release (0.1.9, whose stop-review default was
-    different). The claude CLI is faked at the one place ClaudeSetup calls it, and nothing that installs Headroom or touches
-    the scheduler may run."""
+# What the unattended job may re-apply is the settings baseline, the CLAUDE.md block and (since 0.7.0) the MISSING plugins of
+# the one list: it never adds a marketplace, never passes `-y`, never prunes, and only for a step `setup` recorded, in the
+# Claude config dir it recorded.
+ALL_PLUGINS = [
+    "hr-core@claude-hr",
+    "hr-gates@claude-hr",
+    "claude-md-management@claude-plugins-official",
+    "security-guidance@claude-plugins-official",
+    "context7@claude-plugins-official",
+    "headroom-snip@headroom-marketplace",
+    "hr-engineering@claude-hr",
+    "ponytail@claude-hr",
+]
+
+
+class FakeClaudeCli:
+    """The `claude plugin ...` CLI as a tiny stateful fake: it remembers the marketplaces added and the plugins installed."""
+
+    def __init__(self):
+        self.calls = []
+        self.marketplaces = []
+        self.installed = []
+        self.install_rc = {}  # plugin id -> exit code of its install
+        self.timeouts = {}
+        self.inputs = {}
+
+    def __call__(self, setup, *args, timeout=120, input_text=None):
+        self.calls.append(args)
+        self.timeouts[args] = timeout
+        self.inputs[args] = input_text
+        if args[:4] == ("plugin", "marketplace", "list", "--json"):
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps([{"name": n} for n in self.marketplaces]), ""
+            )
+        if args[:3] == ("plugin", "list", "--json"):
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.installed), "")
+        if args[:3] == ("plugin", "marketplace", "add"):
+            src = args[-1]
+            name = (
+                "claude-plugins-official"
+                if src.endswith("claude-plugins-official")
+                else "headroom-marketplace"
+                if src.endswith("headroom")
+                else "claude-hr"
+            )
+            self.marketplaces.append(name)
+        if args[:2] == ("plugin", "install"):
+            rc = self.install_rc.get(args[2], 0)
+            if rc:
+                return subprocess.CompletedProcess(
+                    args, rc, "", "needs a person: confirm it yourself\n"
+                )
+            self.installed.append({"id": args[2], "scope": "user", "enabled": True})
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+def _machine(sandbox, monkeypatch, steps):
+    """A machine `setup --only <steps>` ran on under an older release (0.1.9, whose stop-review default was different). The
+    claude CLI is faked at the one place ClaudeSetup calls it, and nothing that installs Headroom or touches the scheduler may
+    run."""
     from claude_hr import claude_setup, ctl, schedule
     from claude_hr.headroom import Headroom
 
-    calls = []
-
-    def fake_claude(self, *args, timeout=120):
-        calls.append(args)
-        listing = args[:3] == ("plugin", "list", "--json") or args[:3] == (
-            "plugin",
-            "marketplace",
-            "list",
-        )
-        return subprocess.CompletedProcess(args, 0, "[]" if listing else "", "")
+    cli = FakeClaudeCli()
 
     def forbidden(*a, **k):
         raise AssertionError(
             "re-applying the baseline must not install Headroom or touch the scheduler"
         )
 
-    monkeypatch.setattr(claude_setup.ClaudeSetup, "_claude", fake_claude)
+    monkeypatch.setattr(
+        claude_setup.ClaudeSetup, "_claude", lambda self, *a, **k: cli(self, *a, **k)
+    )
     monkeypatch.setattr(Headroom, "install", forbidden)
     monkeypatch.setattr(schedule, "install", forbidden)
     monkeypatch.setattr(updater.procutil, "find_claude", lambda *a, **k: Path("/fake/claude"))
+    monkeypatch.setattr(ctl.procutil, "find_claude", lambda *a, **k: Path("/fake/claude"))
     with monkeypatch.context() as old:
         old.setattr("claude_hr.__version__", "0.1.9")
         old.setenv("CLAUDE_HR_SECURITY__STOP_REVIEW", "plugin-default")
-        assert ctl._run(["setup", "--only", "settings", "claude-md"]) == 0
-    calls.clear()
+        assert ctl._run(["setup", "--only", *steps]) == 0
+    cli.calls.clear()
     u = updater.Updater(config.load())
     u.claude = Path("/fake/claude")
-    u.calls = calls
+    u.calls = cli.calls
+    u.cli = cli
     return u
 
 
-def test_reapply_baseline_applies_settings_and_claude_md_once_and_never_touches_plugins(
+@pytest.fixture
+def upgraded_machine(sandbox, monkeypatch):
+    """settings and claude-md only: `setup --skip plugins` (or a release that did not record the step)."""
+    return _machine(sandbox, monkeypatch, ["settings", "claude-md"])
+
+
+@pytest.fixture
+def upgraded_full_machine(sandbox, monkeypatch):
+    """A machine on which `setup` applied settings, claude-md and plugins (every plugin of the list installed)."""
+    u = _machine(sandbox, monkeypatch, ["settings", "claude-md", "plugins"])
+    assert [p["id"] for p in u.cli.installed] == ALL_PLUGINS
+    return u
+
+
+def test_reapply_baseline_applies_settings_and_claude_md_once_and_leaves_plugins_alone_when_setup_skipped_them(
     upgraded_machine,
 ):
     from claude_hr import __version__, claude_setup, paths
@@ -861,11 +923,11 @@ def test_reapply_baseline_applies_settings_and_claude_md_once_and_never_touches_
     res = u.reapply_baseline()
     assert res.component == "baseline" and res.action == "updated", res.detail
     assert "settings ok" in res.detail and "claude-md ok" in res.detail
-    assert "plugins" not in res.detail
+    assert "plugins" not in res.detail  # `setup --skip plugins` stays skipped
     doc = json.loads(paths.claude_settings().read_text(encoding="utf-8"))
     assert doc["env"]["ENABLE_STOP_REVIEW"] == "0"  # what this release's baseline adds
     assert "CLAUDE-HR:BEGIN" in paths.claude_user_md().read_text(encoding="utf-8")
-    # unattended: no plugin install, no marketplace, no -y, not even a `claude` call
+    # the plugins step was never recorded: no plugin install, no marketplace, no -y, not even a `claude` call
     assert u.calls == []
     assert claude_setup.applied_version("settings") == __version__
     assert claude_setup.applied_version("claude-md") == __version__
@@ -876,13 +938,135 @@ def test_reapply_baseline_applies_settings_and_claude_md_once_and_never_touches_
 
 def test_reapply_baseline_does_not_need_claude_code_installed(upgraded_machine):
     u = upgraded_machine
-    u.claude = None  # plugins are not part of it, so a missing claude is not a failure
+    u.claude = None  # plugins were skipped by `setup` here, so a missing claude is not a failure
     res = u.reapply_baseline()
     assert res.action == "updated", res.detail
 
 
-def test_the_full_update_run_never_installs_a_plugin_or_passes_y(upgraded_machine, monkeypatch):
-    """SECURITY.md: unattended updates never pass `-y` and never add a marketplace or install a plugin."""
+def test_the_full_machine_without_claude_says_skipped_and_retries_at_the_next_update(
+    upgraded_full_machine,
+):
+    from claude_hr import claude_setup
+
+    u = upgraded_full_machine
+    u.claude = None
+    res = u.reapply_baseline()
+    assert (
+        res.action == "updated" and "settings ok" in res.detail and "plugins PENDING" in res.detail
+    )
+    assert (
+        "claude is not installed" in res.pending and "tried again at the next update" in res.pending
+    )
+    assert (
+        claude_setup.applied_version("plugins") == "0.1.9"
+    )  # not recorded: the next update retries
+    assert claude_setup.applied_version("settings") == claude_setup.running_version()
+    assert u.calls == []
+    u.claude = Path("/fake/claude")  # claude arrives
+    res = u.reapply_baseline()
+    assert res.action == "updated" and not res.pending, res.detail
+    assert claude_setup.applied_version("plugins") == claude_setup.running_version()
+    assert u.reapply_baseline() is None
+
+
+def test_unattended_convergence_adds_the_missing_plugin_without_y_or_a_marketplace_or_prune(
+    upgraded_full_machine,
+):
+    """The new release's list holds a plugin this machine lacks (here: the owner removed context7; for a real upgrade it is
+    hr-engineering or ponytail): the update job adds it, with stdin closed and no `-y`, and touches nothing else."""
+    from claude_hr import claude_setup
+
+    u = upgraded_full_machine
+    u.cli.installed = [p for p in u.cli.installed if not p["id"].startswith("context7@")]
+    u.cli.installed.append({"id": "stray@elsewhere", "scope": "user", "enabled": True})
+    res = u.reapply_baseline()
+    assert res.action == "updated" and "plugins ok (changed)" in res.detail, res.detail
+    assert not res.pending
+    installs = [c for c in u.calls if c[:2] == ("plugin", "install")]
+    assert installs == [
+        ("plugin", "install", "context7@claude-plugins-official", "--scope", "user")
+    ]
+    assert u.cli.timeouts[installs[0]] == 120 and u.cli.inputs[installs[0]] == ""
+    for call in u.calls:
+        assert "-y" not in call and "--yes" not in call, call
+        assert call[:3] != ("plugin", "marketplace", "add") and call[:2] != ("plugin", "uninstall")
+    assert "stray@elsewhere" in [p["id"] for p in u.cli.installed]  # nothing pruned
+    assert claude_setup.applied_version("plugins") == claude_setup.running_version()
+    # a second run changes nothing: the record says this release is applied
+    u.calls.clear()
+    assert u.reapply_baseline() is None and u.calls == []
+
+
+def test_unattended_convergence_reports_a_marketplace_that_is_not_registered_and_retries(
+    upgraded_full_machine,
+):
+    from claude_hr import claude_setup
+
+    u = upgraded_full_machine
+    u.cli.marketplaces = ["claude-hr"]  # the other two were removed by hand
+    u.cli.installed = [p for p in u.cli.installed if p["id"].endswith("@claude-hr")]
+    res = u.reapply_baseline()
+    assert (
+        "plugins PENDING" in res.detail
+        and "not registered, run `claude-hr-ctl setup`" in res.pending
+    )
+    assert not [c for c in u.calls if c[:3] == ("plugin", "marketplace", "add")]
+    assert claude_setup.applied_version("plugins") == "0.1.9"  # pending is never recorded as done
+    assert u.reapply_baseline().pending  # ... so the next update says it again
+
+
+def test_unattended_convergence_reports_a_plugin_that_needs_a_person_as_pending(
+    upgraded_full_machine,
+):
+    from claude_hr import claude_setup
+
+    u = upgraded_full_machine
+    u.cli.installed = [p for p in u.cli.installed if not p["id"].startswith("ponytail@")]
+    u.cli.install_rc["ponytail@claude-hr"] = 1
+    res = u.reapply_baseline()
+    assert res.action == "updated"  # nothing failed: it waits for a person
+    assert (
+        "plugins PENDING" in res.detail
+        and "ponytail@claude-hr was not installed unattended" in res.pending
+    )
+    assert "plugins sync" in res.pending
+    assert all("-y" not in c for c in u.calls)  # no retry with -y
+    assert claude_setup.applied_version("plugins") == "0.1.9"
+    assert (
+        updater._pending(res) == res.pending and updater._label(res, updater.Report()) == "updated"
+    )
+
+
+def test_unattended_convergence_is_version_gated_so_a_plugin_removed_by_hand_stays_removed(
+    upgraded_full_machine,
+):
+    """Same release: nothing runs (the record says plugins were applied by this version), whatever is installed."""
+    from claude_hr import claude_setup
+
+    u = upgraded_full_machine
+    assert u.reapply_baseline().action == "updated"
+    u.cli.installed = []
+    u.calls.clear()
+    assert claude_setup.unattended_reapply() == ([], "")
+    assert u.reapply_baseline() is None and u.calls == []
+
+
+def test_the_dry_run_names_the_plugins_step(upgraded_full_machine):
+    u = upgraded_full_machine
+    u.dry = True
+    res = u.reapply_baseline()
+    assert (
+        res.action == "available"
+        and res.detail == "would re-apply settings and claude-md and plugins"
+    )
+    assert u.calls == []
+
+
+def test_the_full_update_run_never_installs_a_plugin_or_passes_y_on_a_machine_that_skipped_plugins(
+    upgraded_machine, monkeypatch
+):
+    """SECURITY.md: unattended updates never pass `-y` and never add a marketplace; they install no plugin on a machine whose
+    `setup` skipped the plugins step."""
     u = upgraded_machine
     for name in ("update_claude", "update_headroom", "update_self", "update_proxy"):
         comp = name.split("_", 1)[1]
@@ -1304,10 +1488,11 @@ def test_update_claude_only_runs_claude_codes_own_updater(sandbox, monkeypatch):
     assert seen == [[str(Path("/fake/claude")), "update"]]
 
 
-def test_an_update_run_from_a_claude_code_shell_works_but_never_installs_a_plugin(
+def test_an_update_run_from_a_claude_code_shell_works_and_never_passes_y_or_adds_a_marketplace(
     upgraded_machine, monkeypatch, capsys
 ):
-    """It is non-interactive and asks nobody anything; installing a missing profile plugin is `plugins sync`, never this."""
+    """It is non-interactive and asks nobody anything. On this machine `setup` skipped the plugins step, so nothing is installed
+    either; on a machine that recorded it the missing plugins are added (tests above), still without `-y`."""
     from claude_hr import ctl, human
 
     monkeypatch.setenv("CLAUDECODE", "1")

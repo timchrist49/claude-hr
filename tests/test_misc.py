@@ -379,31 +379,29 @@ def test_doctor_says_so_when_linux_memory_caps_are_inactive(sandbox, monkeypatch
     assert caps and caps[0].status == "ok"
 
 
-def test_setup_profile_is_saved_so_doctor_and_later_setups_keep_it(sandbox):
-    """Regression: `install --profile minimal` applied to one run only; doctor then reported the standard plugins as missing."""
-    import tomllib
-
+def test_setup_profile_is_ignored_and_never_saved(sandbox, capsys):
+    """Since 0.7.0 there is one setup: `--profile X` is accepted, says so in one line and writes nothing to the config."""
     from claude_hr import ctl
 
-    assert config.load().get("plugins.profile") == "standard"
+    note = "note: --profile is ignored; claude-hr has one setup since 0.7.0"
     assert ctl._run(["setup", "--only", "claude-md", "--profile", "minimal", "--dry-run"]) == 0
-    assert not paths.user_config_file().exists()  # a dry run changes nothing
+    assert capsys.readouterr().out.count(note) == 1
+    assert not paths.user_config_file().exists()
     assert ctl._run(["setup", "--only", "claude-md", "--profile", "minimal"]) == 0
-    assert (
-        tomllib.loads(paths.user_config_file().read_text(encoding="utf-8"))["plugins"]["profile"]
-        == "minimal"
-    )
-    assert config.load().get("plugins.profile") == "minimal"
-    assert (
-        ctl._run(["config", "set", "plugins.profile", "full"]) == 0
-    )  # `config set` still works through the same helper
-    assert config.load().get("plugins.profile") == "full"
+    assert capsys.readouterr().out.count(note) == 1
+    assert not paths.user_config_file().exists()  # nothing is persisted any more
+    assert not config.load().get("plugins.profile")
+    assert ctl._run(["setup", "--only", "claude-md"]) == 0
+    assert note not in capsys.readouterr().out  # without the option there is no note
 
 
 # ---- config persistence (found by the 0.1.3 review) --------------------------------------------------------------------
-def test_setup_profile_keeps_comments_and_non_bmp_text_in_an_existing_config(sandbox):
-    """`setup --profile` used to rewrite config.toml with ensure_ascii escapes (surrogate pairs are invalid TOML), which broke
-    every later claude-hr-ctl command, and it dropped the user's comments even when the profile did not change."""
+def test_config_set_keeps_comments_and_non_bmp_text_and_an_old_plugins_profile_is_harmless(
+    sandbox, capsys
+):
+    """Writing the config used to rewrite config.toml with ensure_ascii escapes (surrogate pairs are invalid TOML), which broke
+    every later claude-hr-ctl command, and it dropped the user's comments. A config of 0.2 to 0.6 that still has
+    `[plugins] profile` loads without a word, and `setup --profile X` leaves the file alone."""
     import tomllib
 
     from claude_hr import ctl
@@ -412,16 +410,18 @@ def test_setup_profile_keeps_comments_and_non_bmp_text_in_an_existing_config(san
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
     original = '# my notes\n[monitor]\nalert_command = "notify-send \U0001f6a8"\n[plugins]\nprofile = "minimal"\n'
     cfg_file.write_text(original, encoding="utf-8")
-    assert ctl._run(["setup", "--only", "claude-md", "--profile", "minimal"]) == 0
+    capsys.readouterr()
+    assert config.load().get("monitor.alert_command") == "notify-send \U0001f6a8"
+    cap = capsys.readouterr()
     assert (
-        cfg_file.read_text(encoding="utf-8") == original
-    )  # unchanged value -> file untouched, comment kept
+        cap.out == "" and cap.err == ""
+    )  # no error, no warning for the key nothing reads any more
     assert ctl._run(["setup", "--only", "claude-md", "--profile", "full"]) == 0
+    assert cfg_file.read_text(encoding="utf-8") == original  # untouched, comment kept
+    assert ctl._run(["config", "set", "headroom.port", "8799"]) == 0
     data = tomllib.loads(cfg_file.read_text(encoding="utf-8"))  # still valid TOML
-    assert (
-        data["monitor"]["alert_command"] == "notify-send \U0001f6a8"
-        and data["plugins"]["profile"] == "full"
-    )
+    assert data["monitor"]["alert_command"] == "notify-send \U0001f6a8"
+    assert data["headroom"]["port"] == 8799 and data["plugins"]["profile"] == "minimal"
     assert config.load().get("monitor.alert_command") == "notify-send \U0001f6a8"
 
 
@@ -452,7 +452,7 @@ def test_a_config_file_with_a_bom_loads_and_can_be_edited(sandbox):
         b"\xef\xbb\xbf[resources]\nmax_sessions = 3\n"
     )  # what Windows PowerShell 5.1 `Set-Content -Encoding UTF8` writes
     assert config.load().get("resources.max_sessions") == 3
-    assert ctl._run(["config", "set", "plugins.profile", "full"]) == 0
+    assert ctl._run(["config", "set", "headroom.port", "8799"]) == 0
     assert (
         not f.read_bytes().startswith(b"\xef\xbb\xbf")
         and config.load().get("resources.max_sessions") == 3
@@ -472,18 +472,18 @@ def test_persist_failures_are_reported_not_raised(sandbox, monkeypatch):
         monkeypatch.context() as scoped
     ):  # NOT monkeypatch.undo(): that would also undo the sandbox environment
         scoped.setattr(type(f), "write_text", deny)
-        ok, msg = ctl._persist_config("plugins.profile", "minimal")
+        ok, msg = ctl._persist_config("headroom.port", "8799")
     assert ok is False and "read-only" in msg
     assert str(paths.hr_home()).startswith(str(sandbox))  # still inside the sandbox
-    f.write_text('plugins = "not a table"\n', encoding="utf-8")
-    ok, msg = ctl._persist_config("plugins.profile", "minimal")
+    f.write_text('headroom = "not a table"\n', encoding="utf-8")
+    ok, msg = ctl._persist_config("headroom.port", "8799")
     assert ok is False and "not a table" in msg
 
 
 def test_config_set_without_a_value_is_rejected(sandbox):
     from claude_hr import ctl
 
-    assert ctl._run(["config", "set", "plugins.profile"]) == 2
+    assert ctl._run(["config", "set", "headroom.port"]) == 2
     assert not paths.user_config_file().exists()
 
 

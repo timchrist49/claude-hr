@@ -64,19 +64,17 @@ def test_versions_agree():
     assert all(e["version"] == version for e in own)
 
 
-def test_ecc_is_not_wired_into_any_profile_or_the_marketplace():
+def test_ecc_is_not_wired_into_the_plugin_list_or_the_marketplace():
     """Everything Claude Code (affaan-m/ECC) was reviewed and rejected (docs/ADDONS.md). This keeps a later edit from adding
     it without a decision: relax the test only together with a reviewed change to the admission rules (rule 6). It looks at
-    the plugins of every profile, [project_scoped], the marketplaces the plan adds, and every marketplace.json entry. The
+    the plugin list, [project_scoped], the marketplaces the plan adds, and every marketplace.json entry. The
     [redundant] table is deliberately excluded: that is where an installed ECC gets flagged."""
     import tomllib
 
     plan = tomllib.loads(
         (ROOT / "src" / "claude_hr" / "data" / "plugins.toml").read_text(encoding="utf-8")
     )
-    ids = [
-        pid for profile in plan.get("profiles", {}).values() for pid in profile.get("plugins", [])
-    ]
+    ids = list(plan.get("plugins", []))
     ids += list(plan.get("project_scoped", {}))
     mk = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     texts = [pid.lower() for pid in ids] + [json.dumps(entry).lower() for entry in mk["plugins"]]
@@ -87,7 +85,7 @@ def test_ecc_is_not_wired_into_any_profile_or_the_marketplace():
     banned = re.compile(r"(?<![a-z0-9])ecc(?![a-z0-9])|everything-claude-code|affaan-m")
     hits = [t[:80] for t in texts if banned.search(t)]
     assert not hits, (
-        f"ECC appears in a profile or the marketplace: {hits}. It was reviewed and rejected; change this only through a "
+        f"ECC appears in the plugin list or the marketplace: {hits}. It was reviewed and rejected; change this only through a "
         "deliberate, reviewed decision (docs/ADDONS.md, admission rule 6)."
     )
 
@@ -529,9 +527,9 @@ def test_hr_gates_is_one_silent_stop_hook_and_nothing_else():
 
 
 # Changed on purpose for the hr-engineering plugin (docs/decisions/0001): this pin used to say that none of our hooks adds
-# context. hr-engineering's SessionStart (`eng start`) and UserPromptSubmit (`eng prompt`) hooks do, in a project that enrolled
-# itself with .claude/hr-eng.toml and nowhere else, and only a bounded text. That is acceptable because the plugin is opt-in
-# (the next test: no profile but `engineering` installs it). Until footprint.py learned those two commands, `_OWN_HOOK` called
+# context. hr-engineering's SessionStart (`eng start`) and UserPromptSubmit (`eng prompt`) hooks do, in a project that is
+# enrolled (privately, since 0.7.0, or through .claude/hr-eng.toml) and nowhere else, and only a bounded text. Since 0.7.0 the
+# plugin is part of the one list (the next test pins that list to the eight known plugins). Until footprint.py learned those two commands, `_OWN_HOOK` called
 # every `claude-hr-hook` command silent, so the old pin could not have noticed an injecting hook. Extend this set only
 # through a reviewed decision.
 CONTEXT_INJECTING_PLUGINS = {"hr-engineering"}
@@ -556,35 +554,36 @@ def test_only_the_opt_in_engineering_plugin_adds_context_and_hr_gates_costs_noth
     )
 
 
-def _profile_plugin_names(profiles: dict, name: str, _seen: frozenset = frozenset()) -> set[str]:
-    """Plugin names (without @marketplace) a profile installs, following `extends` as `plugins sync` does."""
-    if name in _seen:
-        return set()
-    profile = profiles[name]
-    names = {pid.split("@")[0] for pid in profile.get("plugins", [])}
-    if profile.get("extends"):
-        names |= _profile_plugin_names(profiles, profile["extends"], _seen | {name})
-    return names
-
-
-def test_hr_engineering_is_in_no_profile_but_engineering():
-    """The pin above is acceptable only while the plugin stays opt-in: it costs about 400 tokens of role listing everywhere
-    and starts Python on every prompt of an enrolled project. Inheritance counts: a profile that extends `engineering` would
-    hand it over as well."""
+def test_the_one_plugin_list_is_the_eight_known_plugins_and_has_no_profiles():
+    """Since 0.7.0 claude-hr has one setup: the standard plugin set + hr-engineering + the pinned Ponytail. Adding a plugin to
+    the list is a decision (admission rules in docs/ADDONS.md), so a change here is made on purpose with this test."""
     import tomllib
 
     plan = tomllib.loads(
         (ROOT / "src" / "claude_hr" / "data" / "plugins.toml").read_text(encoding="utf-8")
     )
-    profiles = plan["profiles"]
-    for name in ("minimal", "standard", "process", "audit", "full", "lean-output"):
-        assert "hr-engineering" not in _profile_plugin_names(profiles, name), name
-    assert "hr-engineering" in _profile_plugin_names(profiles, "engineering")
-    assert profiles["engineering"].get("extends") == "standard"
-    holders = {n for n in profiles if "hr-engineering" in _profile_plugin_names(profiles, n)}
-    assert holders == {"engineering", "complete"}, (
-        f"hr-engineering is installed by {sorted(holders)}"
+    assert "profiles" not in plan
+    assert plan["plugins"] == [
+        "hr-core@claude-hr",
+        "hr-gates@claude-hr",
+        "claude-md-management@claude-plugins-official",
+        "security-guidance@claude-plugins-official",
+        "context7@claude-plugins-official",
+        "headroom-snip@headroom-marketplace",
+        "hr-engineering@claude-hr",
+        "ponytail@claude-hr",
+    ]
+    own = {p.name for p in (ROOT / "plugins").iterdir() if p.is_dir()}
+    listed_own = {pid.split("@")[0] for pid in plan["plugins"] if pid.endswith("@claude-hr")}
+    assert listed_own - {"ponytail"} == own, (
+        listed_own,
+        own,
+    )  # Ponytail is pinned in marketplace.json, not under plugins/
+    defaults = tomllib.loads(
+        (ROOT / "src" / "claude_hr" / "data" / "defaults.toml").read_text(encoding="utf-8")
     )
+    assert "plugins" not in defaults, "the [plugins] profile key was removed in 0.7.0"
+    assert defaults["engineering"]["auto_enroll"] is True
 
 
 def test_the_hook_binary_is_called_by_name_with_no_shell_in_hr_gates():

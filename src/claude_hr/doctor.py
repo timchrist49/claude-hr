@@ -131,8 +131,8 @@ def state_inside_warning() -> str:
 
 
 def _footprint_check(cfg: Config, listing: list[dict]) -> Check | None:
-    """Estimated always-on tokens of the installed plugins, for every profile. There is no cap unless the user sets one
-    (footprint.budget_standard_tokens > 0, standard profile only): then OVER is a WARN.
+    """Estimated always-on tokens of the installed plugins. There is no cap unless the user sets one
+    (footprint.budget_standard_tokens > 0; the key keeps its name): then OVER is a WARN.
 
     Costs nothing extra: it reuses the `claude plugin list --json` data the plugins check already fetched, and reads only the
     plugin files `claude-hr-ctl footprint` would. None (no check) when there is nothing to measure or anything goes wrong."""
@@ -147,7 +147,7 @@ def _footprint_check(cfg: Config, listing: list[dict]) -> Check | None:
     except Exception:  # noqa: BLE001 - an optional estimate must never break doctor
         return None
     shown = f"~{tokens:,} always-on tokens from {len(fps)} plugin(s)"
-    if cap <= 0 or str(cfg.get("plugins.profile", "standard")) != "standard":
+    if cap <= 0:
         return Check("footprint", OK, shown + " (measured; no cap set)")
     over = tokens > cap
     return Check(
@@ -394,8 +394,8 @@ def _managed_settings_check(cfg: Config, hr: Headroom, claude: Path | None) -> C
     """Is the managed baseline applied, and is it the one this release would apply?
 
     What makes an applied baseline stale: setup was last run by another claude-hr version (the unattended self-update
-    replaces the code but applies nothing; the daily update job re-applies the settings and the CLAUDE.md block, never
-    plugins, doctor says so until then), setup applied it to another Claude config directory than this shell uses (a
+    replaces the code but applies nothing; the daily update job re-applies the settings and the CLAUDE.md block and, since
+    0.7.0, adds the plugins that are missing, doctor says so until then), setup applied it to another Claude config directory than this shell uses (a
     scheduled job cannot know CLAUDE_CONFIG_DIR, so it leaves that alone), and a pending change in `setup`'s own dry run:
     a value to set (config edited since, a value added by a release) or a managed key to retire (a config change that
     removes it from the baseline). Keys the user changed (`kept`) are theirs and never counted."""
@@ -823,21 +823,23 @@ def run(cfg: Config, cwd: Path, deep: bool = False) -> list[Check]:
         try:
             # what `plugins sync` would install: a plugin from a marketplace that is switched off (headroom.install_plugins
             # = false) is not wanted, or the warning below could never be cleared
-            wanted = {
-                w.split("@")[0]
-                for w in setup.effective_plugins(plan, str(cfg.get("plugins.profile", "standard")))
-            }
-        except KeyError:
+            wanted = {w.split("@")[0] for w in setup.effective_plugins(plan)}
+        except Exception:  # noqa: BLE001 - a plan that cannot be read must not break doctor
             wanted = set()
         missing = sorted(wanted - installed)
-        out.append(
-            Check(
-                "plugins",
-                OK if not missing else WARN,
-                f"profile '{cfg.get('plugins.profile')}': {len(wanted) - len(missing)}/{len(wanted)} installed",
-                f"claude-hr-ctl plugins sync   (missing: {', '.join(missing)})" if missing else "",
+        detail = f"{len(wanted) - len(missing)}/{len(wanted)} of the plugin list installed"
+        fix = f"claude-hr-ctl plugins sync   (missing: {', '.join(missing)})" if missing else ""
+        if (
+            missing
+            and claude_setup.was_set_up()
+            and claude_setup.applied_version("plugins") is None
+        ):
+            # the daily update job adds missing plugins only for a machine whose `setup` recorded the plugins step
+            detail += (
+                "; the applied-version record has no plugins entry (set up before 0.7.0, or with --skip plugins/--only), "
+                "so the daily update does not add them"
             )
-        )
+        out.append(Check("plugins", OK if not missing else WARN, detail, fix))
         fp_check = _footprint_check(cfg, listing)
         if fp_check:
             out.append(fp_check)

@@ -16,7 +16,7 @@ param(
   [string]$Repo = $(if ($env:CLAUDE_HR_REPO_URL) { $env:CLAUDE_HR_REPO_URL } else { 'https://github.com/timchrist49/claude-hr.git' }),
   [string]$Ref = $(if ($env:CLAUDE_HR_REF) { $env:CLAUDE_HR_REF } else { 'main' }),
   [string]$Local = '',
-  [ValidateSet('', 'minimal', 'standard', 'process', 'audit', 'full', 'lean-output', 'engineering', 'complete')][Alias('Profile')][string]$PluginProfile = '',
+  [Alias('Profile')][string]$PluginProfile = '',  # accepted and ignored: claude-hr has one setup since 0.7.0
   [switch]$NoHeadroomInstall,
   [switch]$SkipSchedule,
   [switch]$Shim,
@@ -520,7 +520,7 @@ if (-not (Get-Command claude-hr-ctl -ErrorAction SilentlyContinue)) { Die 'claud
 $hrCtl = Resolve-HrCtl
 
 $setupArgs = @('setup')
-if ($PluginProfile) { $setupArgs += @('--profile', $PluginProfile) }
+if ($PluginProfile) { Log 'note: --profile is ignored; claude-hr has one setup since 0.7.0' }
 if ($NoHeadroomInstall) { $setupArgs += '--no-headroom-install' }
 if ($SkipSchedule) { $setupArgs += @('--skip', 'schedule') }
 if ($DryRun) { $setupArgs += '--dry-run' }

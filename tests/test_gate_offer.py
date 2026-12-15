@@ -597,12 +597,19 @@ def test_the_config_key_switches_the_offer_off(repo, person, keys, offered, monk
         ("CLAUDE_HR_GATES__ENABLED", "false"),
         ("CLAUDE_HR_VERIFY__GATE", "false"),
         ("CLAUDE_HR_GATES", "off"),
-        ("CLAUDE_HR_PLUGINS__PROFILE", '"minimal"'),
     ],
 )
 def test_no_gate_no_offer(repo, person, keys, offered, monkeypatch, var, value):
     monkeypatch.setenv(var, value)
     nothing_asked(config.load(), repo, keys=keys)
+
+
+def test_an_old_minimal_plugin_profile_no_longer_silences_the_offer(
+    repo, person, keys, offered, monkeypatch
+):
+    """0.2 to 0.6: the minimal profile had no gate, so nothing was offered. There is one setup now: nothing reads the key."""
+    monkeypatch.setenv("CLAUDE_HR_PLUGINS__PROFILE", '"minimal"')
+    assert gate_offer._wanted(config.load()) is True
 
 
 @pytest.mark.parametrize(
@@ -1746,16 +1753,43 @@ def test_a_skipped_exclude_does_not_claim_the_file_is_hidden(
 def test_an_answer_from_git_that_is_not_a_plain_exclude_file_is_not_used(
     repo, linked, monkeypatch, answer
 ):
-    from claude_hr import procutil
+    from claude_hr import gitexclude
 
-    def fake_run(cmd, timeout=60, **kw):
+    # a `.git` file that is not a verifiable linked worktree sends gitexclude.locate to git; git's answer is faked
+    (linked / ".git").unlink()  # (Windows hides it: it is replaced, not rewritten)
+    (linked / ".git").write_text("gitdir: ../nowhere\n", encoding="utf-8")
+
+    def fake_git(top, *args, **kw):
         if answer is None:
-            return subprocess.CompletedProcess(cmd, 128, "", "fatal: not a git repository")
-        return subprocess.CompletedProcess(cmd, 0, answer, "")
+            return 128, b"", b"fatal: not a git repository"
+        lines = f"{repo / '.git'}\n{repo / '.git'}\n{answer}" if answer.count("\n") == 1 else answer
+        return 0, lines.encode(), b""
 
-    monkeypatch.setattr(procutil, "run", fake_run)
+    monkeypatch.setattr(gitexclude, "_git", fake_git)
     assert gate_offer.exclude_locally(linked) == "skipped"
     assert not (linked / "somewhere").exists()
+
+
+def test_a_git_file_that_names_another_repository_never_gets_that_repositorys_exclude_edited(
+    repo, tmp_path
+):
+    """`verify init --write` runs exclude_locally in every repository: a `.git` file in an archive-delivered tree that names a
+    real sibling repository (or one with a planted commondir) must not make it write there."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    _git(victim, "init", "-q")
+    before = (victim / ".git" / "info" / "exclude").read_bytes()
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    (evil / ".git").write_text(f"gitdir: {(victim / '.git').as_posix()}\n", encoding="utf-8")
+    assert gate_offer.exclude_locally(evil) == "skipped"
+    # the folder variant with a commondir naming the victim
+    evil2 = tmp_path / "evil2"
+    (evil2 / ".git" / "objects").mkdir(parents=True)
+    (evil2 / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (evil2 / ".git" / "commondir").write_text(f"{(victim / '.git').as_posix()}\n", encoding="utf-8")
+    assert gate_offer.exclude_locally(evil2) == "skipped"
+    assert (victim / ".git" / "info" / "exclude").read_bytes() == before
 
 
 def test_a_submodule_gets_its_recipe_kept_out_of_git_too(repo, tmp_path):

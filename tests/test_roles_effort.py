@@ -135,7 +135,7 @@ def test_the_docs_say_what_the_agent_files_do_and_that_routing_is_roles_plus_a_r
         assert "not an automatic router" in text or "no automatic router" in text
     assert "ultracode" in ops and "multiplies" in ops and "**Effort per role.**" in ops
     assert "haiku, `low`" in ops or "`haiku`, `low`" in ops
-    assert (
-        "--profile minimal|standard|process|audit|full|lean-output|engineering|complete" in readme
-    )
+    # one setup since 0.7.0: the old --profile flag is accepted and ignored, and no profile list is offered
+    assert "`--profile NAME` / `-Profile NAME`: accepted and ignored since 0.7.0" in readme
+    assert "--profile minimal|standard|process|audit|full" not in readme
     assert "**Effort.**" in design and "`scout` (Haiku) sets none" in design

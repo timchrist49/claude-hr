@@ -1323,3 +1323,34 @@ def test_the_session_path_keeps_its_order_and_gets_no_duplicates(tmp_path):
     r = run_block(tmp_path, scenario)
     assert f"FIRST={r['bin']}" in r["out"] and "DUPES=0" in r["out"], r["out"]
     assert "LOST=\n" in r["out"] + "\n", r["out"]  # nothing of the original PATH is gone
+
+
+# ---- one setup: -Profile is still accepted and ignored ----------------------------------------------------------------
+def test_an_old_profile_option_is_ignored_with_a_note_and_never_forwarded_to_setup():
+    text = INSTALLER.read_text(encoding="utf-8")
+    assert "ValidateSet" not in text, "an old command line must bind any string"
+    assert "[Alias('Profile')][string]$PluginProfile" in text
+    assert "note: --profile is ignored; claude-hr has one setup since 0.7.0" in text
+    assert "'--profile'" not in text, "nothing is forwarded to claude-hr-ctl setup"
+
+
+@windows_only
+@pytest.mark.parametrize("value", ["minimal", "complete", "no-such-profile"])
+def test_an_old_command_line_with_profile_still_binds(tmp_path, value):
+    shell = _shell()
+    if shell is None:
+        pytest.skip("needs PowerShell")
+    # the real parameter block of install.ps1, bound the way an old command line binds it
+    check = (
+        "$e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile("
+        f"{q(INSTALLER)}, [ref]$t, [ref]$e); $pb = $ast.ParamBlock.Extent.Text; "
+        '$sb = [scriptblock]::Create($pb + \'; "BOUND=" + $PluginProfile + ";" + $Ref\'); '
+        f"& $sb -Profile {q(value)} -Ref v1"
+    )
+    out = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-Command", check],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert f"BOUND={value};v1" in out.stdout, out.stdout + out.stderr

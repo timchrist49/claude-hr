@@ -1263,18 +1263,22 @@ class Updater:
     # ---- baseline (what the new claude-hr release wants in settings.json and the CLAUDE.md block) ------------------------
     def reapply_baseline(self) -> Result | None:
         """After claude-hr itself was upgraded, make the machine match the new release: re-run the idempotent `setup` steps
-        `settings` and `claude-md` (the ownership-tracked, reversible merges; no Headroom install, no scheduler change). The
-        unattended self-update only replaces the code, so without this a new release's permission rules and env defaults
-        would wait for a person to run `setup`.
+        `settings` and `claude-md` (the ownership-tracked, reversible merges; no Headroom install, no scheduler change) and,
+        since 0.7.0, add the plugins of the one list in plugins.toml that are missing (`sync_plugins(unattended=True)`). The
+        unattended self-update only replaces the code, so without this a new release's permission rules, env defaults and
+        plugins would wait for a person to run `setup`.
 
-        NEVER plugins or marketplaces: nothing in an unattended run installs code or passes `-y` (SECURITY.md). A plugin the
-        new release adds (hr-gates after an upgrade from 0.1.x) is reported by doctor with the fix `plugins sync`.
+        The plugins step is the careful one (SECURITY.md): it only ADDS, never adds a marketplace (one that is not registered
+        is reported as pending: `setup` registers it), never passes `-y`, never prunes, closes stdin and gives each plugin
+        120 s. A plugin that cannot be installed without a person is PENDING (named in the report and by doctor), never a
+        success, and the step is then not recorded, so the next update tries again.
 
         Keyed on the per-step record `setup` writes (state/applied-version.json): only a step `setup` applied, for an older
-        release, is re-applied (a skipped step stays skipped; after `uninstall` there is no record), and only when this run
-        resolves the same Claude config directory the record names (a scheduled job lacks the shell's CLAUDE_CONFIG_DIR).
-        A step's version is recorded when that step succeeded, so a failure (unparsable settings.json) is retried by the next
-        run. A dry run only says what it would re-apply. Never raises."""
+        release, is re-applied (a skipped step stays skipped, `setup --skip plugins` included; after `uninstall` there is no
+        record), and only when this run resolves the same Claude config directory the record names (a scheduled job lacks the
+        shell's CLAUDE_CONFIG_DIR). Because it is keyed on the version, a plugin the owner uninstalls by hand stays uninstalled
+        until the next release. A step's version is recorded when that step succeeded with nothing pending, so a failure
+        (unparsable settings.json) is retried by the next run. A dry run only says what it would re-apply. Never raises."""
         from . import __version__
 
         res = Result("baseline")
@@ -1289,26 +1293,40 @@ class Updater:
                 res.action, res.detail = "available", "would re-apply " + " and ".join(steps)
                 return res
             setup = ClaudeSetup(self.cfg, self.hr, self.claude)
-            appliers = {"settings": setup.apply_settings, "claude-md": setup.sync_claude_md}
-            parts, done = [], []
+            appliers = {
+                "settings": setup.apply_settings,
+                "claude-md": setup.sync_claude_md,
+                "plugins": lambda: setup.sync_plugins(unattended=True),
+            }
+            parts, done, pending, changed, failed = [], [], [], False, False
             for name in steps:
                 try:
                     st = appliers[name]()
                 except Exception as exc:  # noqa: BLE001 - one broken step must not cost the other its record
                     st = Step(name, ok=False, lines=[f"{type(exc).__name__}: {exc}"])
-                part = f"{name} {'ok' if st.ok else 'FAILED'}{' (changed)' if st.changed else ''}"
+                changed = changed or (st.ok and st.changed)
+                failed = failed or not st.ok
+                word = "ok" if st.ok else "FAILED"
+                if st.ok and st.needs:
+                    word = "PENDING"
+                    pending.extend(st.needs)
+                part = f"{name} {word}{' (changed)' if st.changed else ''}"
                 if not st.ok and st.lines:
                     part += f": {st.lines[0][:120]}"
                 parts.append(part)
-                if st.ok:
+                if st.ok and not st.needs:
                     done.append(name)
             if done:
                 record_applied_version(*done)
+            res.pending = "; ".join(pending)
             if len(done) == len(steps):
                 res.action = "updated"
-            else:
+            elif failed:
                 res.action = "failed"
                 parts.append("will retry at the next update")
+            else:  # only pending steps are open: they wait for a person or for claude, nothing failed
+                res.action = "updated" if changed or done else "none"
+                parts.append("will try again at the next update")
             res.detail = "re-applied the managed baseline after the upgrade: " + ", ".join(parts)
         except Exception as exc:  # noqa: BLE001 - fail open: the update job must go on
             res.action, res.detail = "failed", f"{type(exc).__name__}: {exc}"

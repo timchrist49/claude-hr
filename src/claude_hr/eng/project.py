@@ -10,9 +10,15 @@ and no third-party TOML library is needed. `tomllib` is imported only when a fil
 `[github] repo` stays empty unless the person passes one: with it empty nothing in the workflow talks to GitHub, and
 enrollment never copies `origin` into it (`detected_origin_repo` is only a hint for the enrollment notes).
 
-Public entry points: `CONFIG_REL`, `ProjectConfig`, `Layout`, `find_enrollment` (hook-safe), `load_project`,
-`render_project`, `default_project`, `detected_origin_repo`, `ProjectConfig.policy_dict`, `rel_path_ok`,
-`write_path_problem` (call it before any write under a layout folder: a committed link on the way is refused).
+A project is "tracked" (`[project] mode` absent or "tracked": its plans, handoff and entry block are committed with the
+repository) or "private" (`mode = "private"`: everything but this file lives in the one untracked folder `.claude/hr/`,
+and both are listed in the clone's git `info/exclude`; nothing about it is ever committed or pushed). `PRIVATE_LAYOUT` is
+the layout of a private project, `PRIVATE_DIR` its folder.
+
+Public entry points: `CONFIG_REL`, `PRIVATE_DIR`, `PRIVATE_LAYOUT`, `ProjectConfig`, `Layout`, `find_enrollment`
+(hook-safe), `load_project`, `render_project`, `default_project`, `detected_origin_repo`, `ProjectConfig.policy_dict`,
+`rel_path_ok`, `write_path_problem` (call it before any write under a layout folder: a committed link on the way is
+refused).
 """
 
 from __future__ import annotations
@@ -28,6 +34,8 @@ from typing import Any
 from .errors import EngError
 
 CONFIG_REL = ".claude/hr-eng.toml"
+PRIVATE_DIR = ".claude/hr"  # the one untracked folder of a private project (plans, decisions, handoff, lessons)
+MODES = ("tracked", "private")
 SCHEMA = 1
 MAX_CONFIG_BYTES = 64 * 1024
 FABLE_MODES = ("auto", "authorized", "unavailable")
@@ -46,7 +54,7 @@ _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}\Z")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 _TABLES: dict[str, tuple[str, ...]] = {
-    "project": ("client", "objective"),
+    "project": ("client", "objective", "mode"),
     "layout": ("plans", "decisions", "handoff", "lessons", "entry"),
     "github": ("repo",),
     "evidence": ("ignore",),
@@ -79,6 +87,15 @@ class Layout:
     def as_dict(self) -> dict[str, str]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
+
+# The layout of a private project: every folder below the one untracked folder `.claude/hr/`. `entry` keeps its name but is
+# never written in private mode (no line is added to CLAUDE.md or AGENTS.md).
+PRIVATE_LAYOUT = Layout(
+    plans=f"{PRIVATE_DIR}/plans",
+    decisions=f"{PRIVATE_DIR}/decisions",
+    handoff=f"{PRIVATE_DIR}/handoff",
+    lessons=f"{PRIVATE_DIR}/lessons",
+)
 
 # the layout folders whose workflow records (Markdown files and state.json) stay out of the fingerprint by default
 _IGNORE_FOLDERS = ("handoff", "plans", "lessons", "decisions")
@@ -130,6 +147,11 @@ class ProjectConfig:
     max_escalations: int = DEFAULT_BUDGET["max_escalations"]
     max_parallel: int = DEFAULT_BUDGET["max_parallel"]
     schema: int = SCHEMA
+    mode: str = "tracked"  # "tracked" (committed with the repository) or "private" (untracked, see the module docstring)
+
+    @property
+    def private(self) -> bool:
+        return self.mode == "private"
 
     def policy_dict(self) -> dict[str, Any]:
         """The tables the governance module's `Policy.from_dict` reads (plain values, fresh copies)."""
@@ -350,7 +372,11 @@ def _layout_path(value: Any, where: str) -> str:
     if any(p.lower() == ".git" for p in parts):
         raise _bad(f"{where} must not name a .git folder, got {value!r}")
     if where != "layout.entry" and parts[0].lower() == ".claude":
-        raise _bad(f"{where} must not be inside .claude (the reviewed policy files), got {value!r}")
+        # the one exception: the private project's own folder `.claude/hr` and anything below it
+        if [p.lower() for p in parts[:2]] != [".claude", "hr"]:
+            raise _bad(
+                f"{where} must not be inside .claude (the reviewed policy files), got {value!r}"
+            )
     return "/".join(parts)
 
 
@@ -437,8 +463,11 @@ def project_from_dict(raw: Mapping[str, Any], *, default_client: str = "project"
             f"project.client {client!r} must be letters, digits, '.', '_' or '-' (at most 64)"
         )
     objective = _str(project.get("objective", ""), "project.objective", limit=1000)
+    mode = _str(project.get("mode", "tracked"), "project.mode", limit=16)
+    if mode not in MODES:
+        raise _bad(f"project.mode must be one of {', '.join(MODES)}, got {mode!r}")
 
-    base = Layout()
+    base = PRIVATE_LAYOUT if mode == "private" else Layout()
     layout = Layout(
         **{
             key: _layout_path(tables["layout"].get(key, getattr(base, key)), f"layout.{key}")
@@ -447,6 +476,17 @@ def project_from_dict(raw: Mapping[str, Any], *, default_client: str = "project"
     )
     if not layout.entry.lower().endswith(".md"):
         raise _bad("layout.entry must be a markdown file (CLAUDE.md or AGENTS.md)")
+    if mode == "private":
+        # the exclude file covers `.claude/hr/` only: a private project whose plans, decisions, handoff or lessons sit in a
+        # tracked folder (docs/handoff) would write into the client's repository while every message says "private"
+        # (`entry` stays as it is: a private project never writes it)
+        for key in ("plans", "decisions", "handoff", "lessons"):
+            folder = getattr(layout, key)
+            if folder != PRIVATE_DIR and not folder.startswith(PRIVATE_DIR + "/"):
+                raise _bad(
+                    f"layout.{key} = {folder!r} is not allowed in a private project: it must be {PRIVATE_DIR} or lie below it "
+                    "(only that folder is kept out of git)"
+                )
 
     repo = _str(tables["github"].get("repo", ""), "github.repo", limit=140).strip()
     if repo:
@@ -500,6 +540,7 @@ def project_from_dict(raw: Mapping[str, Any], *, default_client: str = "project"
         max_parallel=_int(
             budget.get("max_parallel", DEFAULT_BUDGET["max_parallel"]), "budget.max_parallel", 1
         ),
+        mode=mode,
     )
 
 
@@ -534,17 +575,30 @@ def _toml_list(items: tuple[str, ...] | list[str]) -> str:
 
 def render_project(cfg: ProjectConfig) -> str:
     """`.claude/hr-eng.toml` for `cfg`: LF, every table written, `load_project` of it returns an equal config."""
+    if cfg.private:
+        head = [
+            "# claude-hr engineering workflow: PRIVATE project configuration (docs/ENGINEERING.md).",
+            "# This file and the .claude/hr/ folder are listed in the clone's git info/exclude: nothing here is committed or pushed.",
+            "# No secrets, tokens or model settings for Claude Code here.",
+        ]
+    else:
+        head = [
+            "# claude-hr engineering workflow: project configuration (docs/ENGINEERING.md).",
+            "# Reviewed like code: keep it covered by CODEOWNERS. No secrets, tokens or model settings for Claude Code here.",
+        ]
     lines = [
-        "# claude-hr engineering workflow: project configuration (docs/ENGINEERING.md).",
-        "# Reviewed like code: keep it covered by CODEOWNERS. No secrets, tokens or model settings for Claude Code here.",
+        *head,
         f"schema = {cfg.schema}",
         "",
         "[project]",
         f"client = {_toml_str(cfg.client)}",
         f"objective = {_toml_str(cfg.objective)}",
-        "",
-        "[layout]",
     ]
+    if cfg.private:
+        lines.append(
+            f"mode = {_toml_str(cfg.mode)}"
+        )  # absent means tracked: older files stay as they are
+    lines += ["", "[layout]"]
     lines += [f"{key} = {_toml_str(value)}" for key, value in cfg.layout.as_dict().items()]
     lines += [
         "",
@@ -594,14 +648,26 @@ def default_project(
     client: str | None = None,
     github_repo: str | None = None,
     layout: Layout | Mapping[str, str] | None = None,
+    private: bool = False,
 ) -> ProjectConfig:
     """The configuration enrollment proposes: client from the folder name, GitHub destination empty unless given.
+    `private` gives a private project (mode "private", the layout below `.claude/hr/`; a `layout` argument is ignored).
 
     Values go through the same validation as a loaded file (EngError "bad-config" for an invalid client or repo).
     """
-    lay = layout.as_dict() if isinstance(layout, Layout) else dict(layout or {})
+    lay = (
+        PRIVATE_LAYOUT.as_dict()
+        if private
+        else layout.as_dict()
+        if isinstance(layout, Layout)
+        else dict(layout or {})
+    )
     raw: dict[str, Any] = {
-        "project": {"client": client or _folder_client(Path(top)), "objective": ""},
+        "project": {
+            "client": client or _folder_client(Path(top)),
+            "objective": "",
+            **({"mode": "private"} if private else {}),
+        },
         "layout": {k: v for k, v in lay.items() if k in _TABLES["layout"]},
         "github": {"repo": github_repo or ""},
     }

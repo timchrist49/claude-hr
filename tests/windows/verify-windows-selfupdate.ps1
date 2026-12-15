@@ -76,13 +76,12 @@ Check "origin has both release tags" ((git -C "$sb\origin.git" tag --list 'v9.*'
 "== 2. install v9.0.1 from the origin (real install.ps1) =="
 Set-Location $repo
 $t0 = Get-Date
-$log = & "$repo\install.ps1" -Repo "$sb\origin.git" -Ref v9.0.1 -Profile minimal -NoHeadroomInstall -SkipSchedule *>&1 | Out-String
+$log = & "$repo\install.ps1" -Repo "$sb\origin.git" -Ref v9.0.1 -NoHeadroomInstall -SkipSchedule *>&1 | Out-String
 "install took {0:N0}s" -f ((Get-Date) - $t0).TotalSeconds
 Check "install.ps1 completed" ($log -match 'claude-hr is installed') (($log -split "`n" | Select-Object -Last 8) -join ' | ')
 $env:PATH = "$sb\toolbin;$env:PATH"
 $st = Run "claude-hr-ctl status"
 Check "installed version is 9.0.1" ($st -match 'claude-hr 9\.0\.1') $st
-Check "profile minimal was saved" ((Run "claude-hr-ctl config get plugins.profile") -match 'minimal')
 
 function Wait-ForVersion($v, $seconds) {
   $deadline = (Get-Date).AddSeconds($seconds)
