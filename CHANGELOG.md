@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.1
+**A patch release: the nightly Headroom upgrade can pass again, the Bash guard asks before more outward actions, and the docs say who chooses the model and the effort.**
+No new feature to switch on.
+- **Fix: the Headroom upgrade test no longer fails for a proxy that runs with `--lossless`.** The smoke test (`update`, and `claude-hr-ctl headroom bench`) required the compression test to save tokens.
+  A proxy started with `--lossless` (`headroom.extra_proxy_args = ["--lossless"]`, or `HEADROOM_LOSSLESS`) compresses without retrieval markers and saves nothing on the test payload, so every upgrade was rolled back, and the check of the restored,
+  known-good release failed the same way (`rollback could not be verified`). The test now looks at how the proxy was started: a lossless proxy passes with HTTP 200, a well-formed answer that still holds every message sent, and the right version;
+  any other proxy still has to save tokens, and the version check stays in both cases.
+- **The real reason is recorded.** The report row and `logs/update.jsonl` now say which stage failed (`install`, `version`, `start`, `health` or `compress`) and why, in one short line without paths outside `~/.claude-hr`
+  (before, only the last 160 characters of uv's output were kept, so the cause was never logged). `claude-hr-ctl headroom bench` prints the stage, the reason and which rule applied (lossless or not).
+- **The Bash guard hook asks before more outward actions.** Pushing a tag (by name, `--tags` or `--follow-tags`), a force-push to any branch, deleting a remote branch or tag, `git branch -D`, `git tag -d`,
+  `gh release create|delete`, `gh repo delete`, `migrate export|import` however it is spelled (`python -m claude_hr.ctl`, `uv run`, a program with a path) and the worker pilot's `apply` / `rollback` get the same answer as the
+  git confirmations that were already there: an ask, and a refusal under `security.profile = "strict"`. It looks only where a command starts, so a commit message or an `echo` that merely contains the words does not trigger it;
+  `git branch -d`, `git tag -l` and a plain `git push origin main` are not asked. It is a check of the command text, not a security boundary.
+- **`claude.default_flags` is documented and tested.** The list of flags put in front of every interactive and headless `claude-hr` launch has existed since 0.1.0 and was documented only by a comment in `defaults.toml`. README and OPERATIONS now show
+  `claude-hr-ctl config set claude.default_flags "['--effort','ultracode']"`, where the flags apply (a session and a `-p` run; not `update`, `ctl`, passthrough subcommands, `agents`, `--bg` or a `claude` started inside a session)
+  and the traps: headless runs pay for them too, `config set` rewrites `config.toml` without its comments, there is no `config unset`, and Windows PowerShell 5.1 strips the double quotes of a JSON-style list, so the
+  documented spelling uses TOML single quotes. **Fix:** a value that is not a list (what PowerShell 5.1 stored) was split into single characters and handed to `claude` as about twenty junk flags; the launcher now
+  ignores it, says so in one line and starts `claude` without it. New tests in `tests/test_launcher.py` pin the order (defaults first, typed flags after), the kinds that get them, nothing added when the key is unset and the bad value.
+- **Docs: pooled-subscription proxies.** OPERATIONS ("Using your own gateway or router") now says why CLIProxyAPI, 9Router and similar projects are not an option for a Claude login (Anthropic's terms, imitation of the Claude Code client,
+  reported account suspensions, open defaults), and that a base URL without a gateway credential leaves the saved claude.ai login in use.
+- **Docs: who chooses the model and the effort.** A new section in OPERATIONS and a corrected README row: the main conversation is yours (flags, `/model`, `/effort`, your own `settings.json`, `claude.default_flags`; claude-hr writes none of them),
+  a sub-agent runs on the `model:` of its own definition (`hr-core`: Haiku, Haiku, Opus; `hr-engineering`, only in the `engineering` profile and an enrolled project: see the table), the shipped Workflows name no model or effort, and no agent or skill sets an effort.
+  `eng route` is a lookup, not an automatic router. `--effort ultracode` is `xhigh` plus the separate `ultracode` switch, and `ultracode` is not a valid `effortLevel` or `CLAUDE_CODE_EFFORT_LEVEL`.
+- **Not fixed: the Headroom start-up stall.** On some nights a new Headroom release does not become ready within the 150 s start-up wait (it may still be loading its models) and the upgrade is rolled back for that reason.
+  That is a separate problem with no proven cause: the wait was not changed. The report now says `start` and the last lines of the proxy log, so the next occurrence can be diagnosed. Until it is understood, the stop-gap is to pin the installed
+  version (`headroom.version`, see Troubleshooting in OPERATIONS).
+
 ## 0.5.0
 **`claude-hr-ctl migrate` and the `claude-migrate` skill move the Claude text state of one machine to a new one through a temporary private GitHub
 repository that you name.** It is opt-in and adds nothing to a machine that does not run it: no hook, timer, network call or always-on token
