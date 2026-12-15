@@ -504,9 +504,15 @@ def cmd_headroom(a, cfg) -> int:
         )
         return 0
     if a.action == "bench":
-        ok = updater.Updater(cfg).smoke_headroom(wait_s=a.wait)
-        out("compression smoke test: " + ("PASS" if ok else "FAIL"))
-        return 0 if ok else 1
+        try:
+            smoke = updater.Updater(cfg).smoke_headroom(wait_s=a.wait)
+        except Exception as exc:  # noqa: BLE001 - a diagnostic says what went wrong, it does not print a traceback
+            smoke = updater.Smoke(False, "start", f"{type(exc).__name__}: {exc}", hr.is_lossless())
+        out("compression smoke test: " + ("PASS" if smoke else "FAIL"))
+        out(f"  stage: {smoke.stage}")
+        out(f"  result: {smoke.why(300) or '-'}")
+        out(f"  rule: {smoke.rule()}")
+        return 0 if smoke else 1
     return 2
 
 

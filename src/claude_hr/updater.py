@@ -38,7 +38,7 @@ from .claude_setup import (
 )
 from .config import Config
 from .filelock import LockTimeout, locked
-from .headroom import Headroom
+from .headroom import Headroom, one_line
 from .jsonio import read_json, write_json
 from .schedule import ps_quote
 
@@ -108,6 +108,55 @@ class Result:
             else self.current
         )
         return f"{self.component:<9} {self.action:<11} {arrow}  {self.detail}".rstrip()
+
+
+# What the report says about a failed Headroom smoke test: one short line. The failure of the upgrade and the failure of the
+# rollback both go into the same row (about 300 characters in all).
+SMOKE_MESSAGES = 3  # the messages the smoke test sends (a user turn, a tool call, its result)
+SMOKE_REASON_MAX = 130
+SMOKE_RESTORE_MAX = 80
+SMOKE_RULES = {
+    True: (
+        "lossless: the proxy runs with --lossless (or HEADROOM_LOSSLESS), which compresses without retrieval markers and saved "
+        "nothing on the test payload: it must answer 200 with a well-formed body and report the expected version; no tokens need to be saved"
+    ),
+    False: (
+        "not lossless: the proxy must answer 200 and save tokens (tokens_saved > 0), and report the expected version"
+    ),
+}
+
+
+@dataclass
+class Smoke:
+    """The outcome of one smoke test of Headroom, and WHY it failed: `stage` is install (uv failed), version (the installed
+    release is not the wanted one), start (the proxy was not ready), health (it runs another version) or compress (the
+    answer of /v1/compress). Truthy when it passed, so a caller that only asks "did it pass" is unchanged."""
+
+    ok: bool
+    stage: str = "compress"
+    reason: str = ""
+    lossless: bool = False  # which rule applied: see SMOKE_RULES
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    def text(self, limit: int = SMOKE_REASON_MAX) -> str:
+        """Stage and reason in one short line, `stage: reason` (the row of the report, the entry of update.jsonl)."""
+        return one_line(f"{self.stage}: {self.reason}" if self.reason else self.stage, limit)
+
+    def why(self, limit: int = SMOKE_REASON_MAX) -> str:
+        """The reason alone, in one short line (what `headroom bench` prints under the stage)."""
+        return one_line(self.reason, limit)
+
+    def rule(self) -> str:
+        return SMOKE_RULES[self.lossless]
+
+
+def _smoke_of(outcome) -> Smoke:
+    """A Smoke from what smoke_headroom returned (a plain truth value from a stand-in is accepted)."""
+    if isinstance(outcome, Smoke):
+        return outcome
+    return Smoke(bool(outcome), reason="" if outcome else "smoke test failed")
 
 
 @dataclass
@@ -923,7 +972,8 @@ class Updater:
         try:
             self._upgrade_headroom(res, cur, tgt, cutoff)
         except Exception as exc:  # noqa: BLE001 - the proxy is stopped and a release is half-installed: put things back
-            res.action, res.detail = "failed", f"{type(exc).__name__}: {exc}"
+            res.action = "failed"
+            res.detail = one_line(f"{type(exc).__name__}: {exc}", SMOKE_REASON_MAX)
             if cur:
                 res.detail += self._restore_headroom(cur, cutoff)
         finally:
@@ -937,32 +987,46 @@ class Updater:
     def _upgrade_headroom(self, res: Result, cur: str, tgt: str, cutoff: str | None) -> None:
         """Install `tgt`, smoke-test it, and put `cur` back when that fails. Sets res.action and res.detail."""
         inst = self.hr.install(tgt, exclude_newer=cutoff)
-        ok = (
-            inst.returncode == 0
-            and self.hr.version() is not None
-            and vtuple(self.hr.version()) == vtuple(tgt)
-        )
-        if ok:
-            ok = self.smoke_headroom()
-        if ok:
+        smoke = self._installed(inst, tgt)
+        if smoke:
+            smoke = _smoke_of(self.smoke_headroom(expect=tgt))
+        if smoke:
             res.action = "updated"
             return
         res.action = "rolled-back" if cur else "failed"
-        res.detail = (inst.stderr or "smoke test failed").strip()[-160:]
+        res.detail = smoke.text()  # the real reason: what failed, at which stage
         if cur:
             res.detail += self._restore_headroom(cur, cutoff)
 
+    def _installed(self, inst, want: str) -> Smoke:
+        """The install step of an upgrade or a restore: did uv finish, and is the release installed the one wanted?"""
+        if inst.returncode != 0:
+            tail = one_line(inst.stderr or inst.stdout or "", 90, "tail")
+            return Smoke(
+                False, "install", f"uv exited {inst.returncode}" + (f": {tail}" if tail else "")
+            )
+        got = self.hr.version()
+        if got is None or vtuple(got) != vtuple(want):
+            shown = one_line(got, 30) if got else "nothing readable"
+            return Smoke(False, "version", f"installed {shown}, wanted {one_line(want, 30)}")
+        return Smoke(True, "version")
+
     def _restore_headroom(self, cur: str, cutoff: str | None) -> str:
         """Reinstall `cur` with the SAME dependency cutoff (an unconstrained reinstall would pull today's newest transitive
-        packages - possibly the very breakage being rolled back) and prove it works again. "" or a WARNING to append.
-        Never raises."""
-        warning = " | WARNING: rollback could not be verified, run `claude-hr-ctl headroom bench`"
+        packages - possibly the very breakage being rolled back) and prove it works again with the same smoke test, which
+        must see `cur` run. "" when it does, else a WARNING with the reason to append. Never raises."""
         try:
             self.hr.stop()
-            back = self.hr.install(cur, exclude_newer=cutoff)
-            return "" if back.returncode == 0 and self.smoke_headroom() else warning
+            smoke = self._installed(self.hr.install(cur, exclude_newer=cutoff), cur)
+            if smoke:
+                smoke = _smoke_of(self.smoke_headroom(expect=cur))
+            if smoke:
+                return ""
+            why = smoke.text(SMOKE_RESTORE_MAX)
+            return f" | WARNING: rollback could not be verified ({why}), run `claude-hr-ctl headroom bench`"
         except Exception as exc:  # noqa: BLE001
-            return f" | WARNING: rollback failed ({type(exc).__name__}: {exc}), run `claude-hr-ctl headroom bench`"
+            why = one_line(f"{type(exc).__name__}: {exc}", SMOKE_RESTORE_MAX)
+            return f" | WARNING: rollback failed ({why}), run `claude-hr-ctl headroom bench`"
 
     def _restart_after_upgrade(self) -> str:
         """Stop the smoke-test proxy and start one that uses the normal (possibly offline) settings. "" or a note to
@@ -1015,11 +1079,28 @@ class Updater:
         except Exception:  # noqa: BLE001 - an explanation, never a reason to fail
             return ""
 
-    def smoke_headroom(self, wait_s: float = 150.0) -> bool:
-        """Start the proxy, require healthy, then push a repetitive tool result through /v1/compress."""
+    def smoke_headroom(self, wait_s: float = 150.0, expect: str = "") -> Smoke:
+        """Start the proxy, require healthy, then push a repetitive tool result through /v1/compress. Passes when the
+        proxy answers 200 with a well-formed body (`tokens_saved` an integer >= 0), reports the version `expect` (the
+        installed release when not given) and, unless it runs in lossless mode, saved tokens: a lossless proxy compresses
+        without retrieval markers and saved nothing on this payload, so for it "saved tokens" is not a sign of life. The result says why it failed."""
+        lossless = self.hr.is_lossless()
+        expect = expect or self.hr.version() or ""
+        mark = self.hr.log_size()
         health = self.hr.ensure(wait_s=wait_s)
         if not health.ok:
-            return False
+            return self._smoke_start_failed(health, wait_s, mark, lossless)
+        if expect and vtuple(health.version) != vtuple(expect):
+            return Smoke(
+                False,
+                "health",
+                f"the proxy reports {one_line(health.version, 30) or 'no version'}, expected {expect}",
+                lossless,
+            )
+        if lossless and not expect:
+            # a lossless proxy saves nothing here: without a version to hold it to, an answer would prove nothing
+            return Smoke(False, "version", "the installed version could not be read", lossless)
+        import urllib.error
         import urllib.request
 
         rows = [
@@ -1061,10 +1142,64 @@ class Updater:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(req, timeout=60) as resp:  # noqa: S310
-                data = json.loads(resp.read().decode())
-            return resp.status == 200 and int(data.get("tokens_saved", 0)) > 0
-        except Exception:
-            return False
+                status, raw = resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return Smoke(False, "compress", f"the compress call answered HTTP {exc.code}", lossless)
+        except Exception as exc:  # noqa: BLE001 - a refused connection, a timeout ...
+            why = one_line(f"{type(exc).__name__}: {exc}", 90)
+            return Smoke(False, "compress", f"the compress call failed ({why})", lossless)
+        if status != 200:
+            return Smoke(False, "compress", f"the compress call answered HTTP {status}", lossless)
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return Smoke(False, "compress", "HTTP 200, but the body is not JSON", lossless)
+        saved = data.get("tokens_saved") if isinstance(data, dict) else None
+        if saved is None or isinstance(saved, bool):
+            return Smoke(False, "compress", "HTTP 200, but the body has no tokens_saved", lossless)
+        try:
+            saved = int(saved)
+        except (TypeError, ValueError, OverflowError):
+            return Smoke(False, "compress", "HTTP 200, but tokens_saved is not a number", lossless)
+        if saved < 0:
+            return Smoke(False, "compress", f"HTTP 200, but tokens_saved is {saved}", lossless)
+        returned = data.get("messages")
+        if (
+            lossless
+            and returned is not None
+            and not (isinstance(returned, list) and len(returned) == SMOKE_MESSAGES)
+        ):
+            # a lossless proxy hands the conversation back with every message (it may shrink their text, not drop one)
+            return Smoke(
+                False,
+                "compress",
+                "HTTP 200, but the answer does not hold the messages sent",
+                lossless,
+            )
+        if not lossless and saved == 0:
+            return Smoke(
+                False,
+                "compress",
+                "HTTP 200, but tokens_saved is 0 and lossless mode is not assumed",
+                lossless,
+            )
+        proxy = one_line(health.version, 30)
+        return Smoke(
+            True,
+            "compress",
+            f"HTTP 200, tokens_saved {saved}" + (f", proxy {proxy}" if proxy else ""),
+            lossless,
+        )
+
+    def _smoke_start_failed(self, health, wait_s: float, mark: int, lossless: bool) -> Smoke:
+        """The `start` stage failed: say why, with the last lines the proxy logged since the test began."""
+        if health.status in {"crashed", "refused", "port-busy", "not-installed"}:
+            why = one_line(health.detail or health.status, 70)
+        else:
+            why = f"proxy not ready within {wait_s:g} s ({one_line(health.status, 20)})"
+        room = SMOKE_REASON_MAX - len("start: ") - len(why) - len(" | log: ")
+        tail = self.hr.log_tail(since=mark, max_chars=room) if room >= 24 else ""
+        return Smoke(False, "start", why + (f" | log: {tail}" if tail else ""), lossless)
 
     # ---- plugins --------------------------------------------------------------------------
     def update_plugins(self) -> Result:

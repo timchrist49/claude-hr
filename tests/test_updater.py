@@ -222,7 +222,9 @@ def test_headroom_update_uses_cooldown_and_exclude_newer(sandbox, monkeypatch):
 
     monkeypatch.setattr(Headroom, "latest_version", latest)
     monkeypatch.setattr(Headroom, "install", fake_install)
-    monkeypatch.setattr(updater.Updater, "smoke_headroom", lambda self, wait_s=150.0: True)
+    monkeypatch.setattr(
+        updater.Updater, "smoke_headroom", lambda self, wait_s=150.0, expect="": True
+    )
     res = updater.Updater(config.load()).update_headroom()
     assert res.action == "updated"
     assert seen["cooldown"] == 5.0
@@ -246,7 +248,9 @@ def test_headroom_smoke_failure_reinstalls_previous(sandbox, monkeypatch):
         Headroom, "latest_version", lambda self, timeout=15.0, cooldown_days=0.0: "0.40.1"
     )
     monkeypatch.setattr(Headroom, "install", fake_install)
-    monkeypatch.setattr(updater.Updater, "smoke_headroom", lambda self, wait_s=150.0: False)
+    monkeypatch.setattr(
+        updater.Updater, "smoke_headroom", lambda self, wait_s=150.0, expect="": False
+    )
     res = updater.Updater(config.load()).update_headroom()
     assert res.action == "rolled-back"
     assert installs == ["0.40.1", "0.40.0"]
@@ -1800,7 +1804,9 @@ def test_update_headroom_remembers_that_it_upgraded_and_restarted_the_proxy(sand
         return subprocess.CompletedProcess([], 0, "", "")
 
     monkeypatch.setattr(Headroom, "install", fake_install)
-    monkeypatch.setattr(updater.Updater, "smoke_headroom", lambda self, wait_s=150.0: True)
+    monkeypatch.setattr(
+        updater.Updater, "smoke_headroom", lambda self, wait_s=150.0, expect="": True
+    )
     u = updater.Updater(config.load())
     assert u.update_headroom().action == "updated"
     assert u.headroom_upgraded and u.proxy_restarted
@@ -2223,7 +2229,7 @@ def _upgrade_world(monkeypatch, healthy=True, installed="0.40.0", newest="0.40.1
     monkeypatch.setattr(
         updater.Updater,
         "smoke_headroom",
-        lambda self, wait_s=150.0: events.append("smoke") or True,
+        lambda self, wait_s=150.0, expect="": events.append("smoke") or True,
     )
     return events, state
 
@@ -2268,7 +2274,7 @@ def test_an_exception_in_the_headroom_upgrade_puts_the_old_release_and_the_proxy
     events, state = _upgrade_world(monkeypatch)
     online = []
 
-    def smoke(self, wait_s=150.0):
+    def smoke(self, wait_s=150.0, expect=""):
         online.append(self.hr.h.get("offline_models"))
         events.append("smoke")
         if (
@@ -2310,7 +2316,7 @@ def test_an_exception_while_putting_the_old_release_back_is_a_warning_not_a_seco
 
     events, state = _upgrade_world(monkeypatch)
 
-    def smoke(self, wait_s=150.0):
+    def smoke(self, wait_s=150.0, expect=""):
         raise RuntimeError("smoke exploded")
 
     def install(self, version=None, upgrade=True, exclude_newer=None):

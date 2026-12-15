@@ -50,6 +50,69 @@ SETTINGS_ENV = (
 )
 
 
+def one_line(text: object, limit: int = 160, keep: str = "head") -> str:
+    """`text` as one short printable line that is safe to log and print: escape sequences and control characters gone,
+    every path outside the claude-hr home, URL credential and key-like value replaced, at most `limit` characters
+    (`keep` = "head" or "tail" says which end survives). The reason an upgrade failed comes from uv's output and the
+    proxy's log, which hold paths and, in a bad case, a secret. Never raises."""
+    import re  # lazy: the launcher imports this module on every start
+
+    try:
+        s = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", " ", str(text))
+        s = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", s)
+        home = str(paths.hr_home()).replace("\\", "/").lower()
+        # A name that says "secret" (token, password, api key, authorization, ...) followed by = or : hides its value, whether it
+        # sits in the same word (`OPENAI_API_KEY=x`, `?access_token=x`) or in the next one (`Authorization: Bearer x`,
+        # `"api_key": "x"`). Judged word by word, so the time grows in step with the text. `tokens_saved` is not a secret.
+        secret_name = re.compile(
+            r"(?i)(?:token|secret|passw(?:or)?d|api[_-]?key|authorization|credential)(?![a-z])"
+        )
+        words = []
+        pending = False  # the next word is a secret value
+        for w in s.split():
+            if pending:
+                pending = w.strip("'\",").lower() in (
+                    "bearer",
+                    "basic",
+                )  # then the value follows the scheme
+                words.append("<redacted>")
+                continue
+            if w.lower() == "bearer":
+                pending = True
+            else:
+                found = secret_name.search(w)
+                after = re.search(r"[=:]", w[found.end() :]) if found else None
+                if found and after:
+                    cut = found.end() + after.end()
+                    if cut < len(w):
+                        pending = w[cut:].strip("'\",").lower() in ("bearer", "basic")
+                        w = w[:cut] + "<redacted>"
+                    else:
+                        pending = True
+            if "://" in w:
+                w = re.sub(r"(?<=://)[^/@\s]*@", "", w)
+            else:
+                bare = w.strip("'\"()[]<>,;")
+                if (
+                    "\\" in bare
+                    or bare.count("/") >= 2
+                    or (bare.startswith("/") and len(bare) > 1)
+                    or re.match(r"[A-Za-z]:[\\/]", bare)
+                ) and not bare.replace("\\", "/").lower().startswith(home):
+                    w = "<path>"
+            words.append(w)
+        s = " ".join(words)
+        s = re.sub(
+            r"\b(?:sk|ghp|gho|ghs|ghu|github_pat|hf|xox[abp])[-_][A-Za-z0-9_-]{8,}", "<redacted>", s
+        )
+    except Exception:  # noqa: BLE001 - a note for a log line is never worth an exception
+        s = "(unreadable)"
+    limit = max(limit, 8)
+    if len(s) > limit:
+        s = "..." + s[-(limit - 3) :] if keep == "tail" else s[: limit - 3] + "..."
+    return s
+
+
 def pick_release(
     releases: dict, cooldown_days: float, fallback: str | None = None, now: float | None = None
 ) -> str | None:
@@ -230,6 +293,63 @@ class Headroom:
             args.append("--no-subscription-tracking")
         args += [str(a) for a in h.get("extra_proxy_args", [])]
         return args
+
+    def is_lossless(self) -> bool:
+        """Does the proxy that start() launches run in Headroom's lossless mode (`--lossless`, or HEADROOM_LOSSLESS in
+        the environment it gets)? Decided from the very arguments and environment start() uses. Such a proxy compresses
+        without retrieval markers and saved nothing on the smoke payload, so "it saved tokens" is not a sign that it works."""
+        if "--lossless" in self.proxy_args():
+            return True
+        return str(self.server_env().get("HEADROOM_LOSSLESS", "")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+            "y",
+            "t",
+        }
+
+    def log_path(self) -> Path:
+        return paths.logs_dir() / "headroom-proxy.log"
+
+    def log_size(self) -> int:
+        """Bytes in the proxy log now (0 when there is none): the point from which log_tail() reads what a start wrote."""
+        try:
+            return self.log_path().stat().st_size
+        except OSError:
+            return 0
+
+    def log_tail(self, since: int = 0, max_lines: int = 3, max_chars: int = 120) -> str:
+        """The last `max_lines` non-empty lines the proxy logged after byte `since`, as one scrubbed line of at most
+        `max_chars` characters ("" when it wrote nothing). Never raises."""
+        try:
+            import stat
+
+            path = self.log_path()
+            # Only a plain file is read, as the writer (_open_log) only writes one: a link planted in its place could point at a
+            # key file, and a pipe would block the update.
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return ""
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(path, flags), "rb") as fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return ""
+                size = info.st_size
+                base = since if 0 <= since <= size else 0
+                start = max(base, size - 8192)
+                fh.seek(start)
+                raw = fh.read(size - start)
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            if start > base and lines:
+                lines = lines[1:]  # cut in the middle of a line
+            lines = [ln for ln in lines if ln.strip()][-max(max_lines, 1) :]
+            return one_line(
+                " / ".join(one_line(ln, 400, "tail") for ln in lines), max_chars, "tail"
+            )
+        except Exception:  # noqa: BLE001 - a hint for a failure report, never a new failure
+            return ""
 
     def server_env(self, base: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(base if base is not None else os.environ)
