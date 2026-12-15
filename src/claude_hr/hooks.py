@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator
 
 from . import paths, procutil
 
@@ -79,30 +80,6 @@ _NO_VERIFY_RE = re.compile(rf"(?ism){_GIT}\s--no-verify\b")
 _NO_VERIFY_WHY = "skips the repository's git hooks (--no-verify)"
 _COMMIT_N_WHY = "skips the repository's git hooks (git commit -n)"
 _HOOKS_PATH_WHY = "redirects the repository's git hooks (core.hooksPath)"
-GIT_RISKS: list[tuple[re.Pattern, str]] = [
-    (
-        re.compile(
-            rf"(?ism){_GIT}\bpush\b[^\n;&|]*(?:\s--force\b|\s-f\b|\s\+[\w./-]+)[^\n;&|]*\b{_PROTECTED}\b|"
-            rf"{_GIT}\bpush\b[^\n;&|]*\b{_PROTECTED}\b[^\n;&|]*(?:\s--force\b|\s-f\b)|"
-            rf"{_GIT}\bpush\b[^\n;&|]*\s\+(?:[\w./-]+:)?{_PROTECTED}\b"
-        ),
-        "force-pushes a protected branch",
-    ),
-    (
-        re.compile(rf"(?ism){_GIT}\breset\b[^\n;&|]*\s--hard\b"),
-        "discards uncommitted work (git reset --hard)",
-    ),
-    (
-        re.compile(rf"(?ism){_GIT}\bclean\b[^\n;&|]*\s-[a-z]*f"),
-        "deletes untracked files (git clean -f)",
-    ),
-    (
-        re.compile(rf"(?ism){_GIT}\b(?:checkout\s+(?:--\s+)?\.|restore\s+(?:--\S+\s+)*\.)(?:\s|$)"),
-        "discards all uncommitted changes in the working tree",
-    ),
-]
-
-
 # Trusting a verify recipe is what lets a repository's own commands run unattended at the end of every turn, so only the
 # user does it (in their own terminal). The CLI refuses a Claude Code shell; this refuses the agent that tries anyway,
 # in every permission mode, as long as hooks run. Like every pattern here it is not a boundary (`sh -c "$(echo ...)"`).
@@ -209,32 +186,49 @@ _MESSAGE_VALUE = re.compile(
 
 def _mask_quoted(text: str) -> str:
     """`text` with the separator characters that sit inside quotes (or are escaped) replaced by private-use characters, so
-    that shlex does not take `-m ";"` or `\\;` for a command separator."""
+    that shlex does not take `-m ";"` or `\\;` for a command separator. What stands between two backticks outside quotes is a
+    command of its own: it is read after the line, and the line keeps one plain word in its place, so that the words that
+    follow the substitution (`git commit -m `cat msg` -n`) stay with the command they belong to."""
     out: list[str] = []
+    spans: list[str] = []  # the text of each backtick substitution, in order
+    span: list[str] | None = None  # the substitution being read
+    buf = out
     quote = ""
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
         if ch == "\\" and quote != "'" and i + 1 < n:
-            out.append(ch + text[i + 1].translate(_MASK))
+            buf.append(ch + text[i + 1].translate(_MASK))
             i += 2
             continue
         if quote:
             if ch == quote:
                 quote = ""
-                out.append(ch)
+                buf.append(ch)
             else:
-                out.append(ch.translate(_MASK))
+                buf.append(ch.translate(_MASK))
+        elif ch == "`":
+            if span is None:
+                span = []
+                buf = span
+                out.append(" _bt_ ")
+            else:
+                spans.append("".join(span))
+                span = None
+                buf = out
         else:
             if ch in "'\"":
                 quote = ch
-            out.append(ch)
+            buf.append(ch)
         i += 1
-    return "".join(out)
+    if span is not None:  # a backtick that is never closed
+        spans.append("".join(span))
+    return "".join(out) + "".join(" ; " + part for part in spans)
 
 
-def _hook_bypass(command: str, depth: int = 0) -> str | None:
-    """Why `command` skips or redirects the repository's git hooks, judged on words; raises ValueError for an unbalanced quote."""
+def _segments(command: str) -> Iterator[list[str]]:
+    """The words of each command segment of `command`, split the way a shell does it (quotes and line continuations
+    respected), one segment at a time; raises ValueError for an unbalanced quote."""
     import shlex
 
     text = _mask_quoted(_CONTINUATION.sub(r"\1 ", command)).replace("\n", " ; ")
@@ -245,13 +239,20 @@ def _hook_bypass(command: str, depth: int = 0) -> str | None:
     for token in lexer:
         # '' is a quoted empty word, not a separator
         if token and _SEGMENT_END.issuperset(token):
-            why = _segment_bypass(segment, depth)
-            if why:
-                return why
+            yield segment
             segment = []
         else:
             segment.append(token)
-    return _segment_bypass(segment, depth)
+    yield segment
+
+
+def _hook_bypass(command: str, depth: int = 0) -> str | None:
+    """Why `command` skips or redirects the repository's git hooks, judged on words; raises ValueError for an unbalanced quote."""
+    for words in _segments(command):
+        why = _segment_bypass(words, depth)
+        if why:
+            return why
+    return None
 
 
 def _nested_commands(words: list[str], start: int) -> list[str]:
@@ -262,6 +263,22 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
         text = word.translate(_UNMASK)
         if "$(" in text or "`" in text:
             found += text.split("$(")[1:] + text.split("`")[1::2]
+    for j in range(
+        min(start, len(words))
+    ):  # `env -S 'git push --tags'`: the value of -S is a command line
+        if _program(words[j]) == "env":
+            for k in range(j + 1, min(start, len(words))):
+                option = words[k]
+                name = option.partition("=")[0]
+                if option == "-S" or (
+                    name.startswith("--") and _long_option(name, "--split-string", 4)
+                ):
+                    if "=" in option:
+                        found.append(option.partition("=")[2].translate(_UNMASK))
+                    elif k + 1 < len(words):
+                        found.append(words[k + 1].translate(_UNMASK))
+                elif option.startswith("-S") and not option.startswith("--") and len(option) > 2:
+                    found.append(option[2:].translate(_UNMASK))
     if start < len(words):
         name = words[start].lower().rsplit("/", 1)[-1].removesuffix(".exe")
         if name == "eval":
@@ -276,10 +293,86 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
     return found
 
 
-def _segment_bypass(words: list[str], depth: int = 0) -> str | None:
-    i = 0
-    while i < len(words) and (_ENV_ASSIGN.match(words[i]) or words[i].lower() in _COMMAND_PREFIX):
+# the programs that run another program, and the options of theirs that take a value in the next word (`sudo -u root git ...`,
+# `env -u NAME git ...`, `nice -n 5 git ...`); a number of positional words come first for some (`timeout 60 git ...`)
+_PREFIX_OPTIONS: dict[str, frozenset[str]] = {
+    "sudo": frozenset(
+        {"-u", "-g", "-h", "-p", "-C", "-T", "-U", "-r", "-t", "-D", "-R", "-a", "-c"}
+        | {"--user", "--group", "--host", "--prompt", "--chdir", "--close-from", "--role", "--type"}
+        | {"--other-user", "--command-timeout", "--login-class", "--auth-type"}
+    ),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
+    "time": frozenset({"-f", "-o", "--format", "--output"}),
+    "exec": frozenset({"-a"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "command": frozenset(),
+    "nohup": frozenset(),
+}
+_PREFIX_POSITIONALS = {"timeout": 1}
+# the long options that take NO value but start the same way as one that does (`--login` and `--login-class` of sudo): they are
+# whole words, whatever getopt would make of a shorter prefix
+_PREFIX_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset(
+        {"--login", "--shell", "--stdin", "--set-home", "--preserve-env", "--background", "--edit"}
+    ),
+    "env": frozenset({"--ignore-environment", "--null", "--debug"}),
+    "timeout": frozenset({"--foreground", "--preserve-status", "--verbose"}),
+}
+
+
+def _skip_prefix(words: list[str], i: int = 0) -> int:
+    """The index of the program a command really runs: after `VAR=x`, the shell's own words (`then`, `{`, `!`) and the programs
+    of _PREFIX_OPTIONS together with their options and their values."""
+    n = len(words)
+    while i < n:
+        word = words[i]
+        if _ENV_ASSIGN.match(word):
+            i += 1
+            continue
+        name = _program(word)
+        if word.lower() not in _COMMAND_PREFIX and name not in _PREFIX_OPTIONS:
+            break
         i += 1
+        takes_value = _PREFIX_OPTIONS.get(name)
+        if takes_value is None:  # then, do, {, !: nothing follows them but the command
+            continue
+        positionals = _PREFIX_POSITIONALS.get(name, 0)
+        while i < n:
+            option = words[i]
+            if option == "--":
+                i += 1
+                break
+            if option.startswith("--") and len(option) > 2:
+                # `--user root` takes the next word, `--user=root` carries it; getopt_long also takes `--us root`
+                spelled = option.partition("=")[0]
+                longs = [o for o in takes_value if o.startswith("--")]
+                takes = (
+                    "=" not in option
+                    and spelled
+                    not in _PREFIX_FLAGS.get(name, ())  # `--login` is whole: not `--login-class`
+                    and (
+                        spelled in takes_value
+                        or (len(spelled) > 3 and any(o.startswith(spelled) for o in longs))
+                    )
+                )
+                i += 2 if takes else 1
+            elif option.startswith("-") and len(option) > 1:
+                # a cluster of short options ends at the first letter that takes a value: `-u root` and `-Eu root` take the next
+                # word, `-uroot` carries it, `-i` takes none
+                at = next((n for n, ch in enumerate(option[1:], 1) if f"-{ch}" in takes_value), 0)
+                i += 2 if at == len(option) - 1 else 1
+            elif positionals and not _ENV_ASSIGN.match(option):
+                positionals -= 1
+                i += 1
+            else:
+                break
+    return i
+
+
+def _segment_bypass(words: list[str], depth: int = 0) -> str | None:
+    i = _skip_prefix(words)
     if depth < _DEPTH:
         for inner in _nested_commands(words, i):
             try:
@@ -341,15 +434,30 @@ def _segment_bypass(words: list[str], depth: int = 0) -> str | None:
 
 
 def git_risk(command: str, tool: str = "") -> str | None:
-    """Why `command` deserves a confirmation (see GIT_RISKS and _hook_bypass), or None. `tool` is Claude Code's tool name
-    ("Bash", "PowerShell"): PowerShell quotes differently, so the word-based check is not used for it."""
+    """Why `command` deserves a confirmation (hook bypasses, outward and hard-to-undo actions), or None. `tool` is
+    Claude Code's tool name ("Bash", "PowerShell"): PowerShell quotes differently, so the word-based checks are not used for
+    it. Never raises: whatever goes wrong inside is no decision."""
     why = _no_verify_risk(command, tool)
     if why:
         return why
-    for pattern, why in GIT_RISKS:
-        if pattern.search(command):
-            return why
+    why = _outward_risk(command, tool)
+    if why:
+        return why
     return None
+
+
+# The one regular expression that is left (the --no-verify backstop, used for the PowerShell tool and for a command the word
+# reader cannot parse) looks at a bounded amount of text: a command up to twice this is read whole, a longer one from its first
+# and its last _PATTERN_VIEW characters. The worst shape found (a line of `git push` followed by an open parenthesis repeated)
+# takes 0.5 s at this size and 7.8 s with a window of 16 KiB (the time grows with the square of the length), against a hook
+# timeout of 10 s: do not widen it without measuring that shape again.
+_PATTERN_VIEW = 4_096
+
+
+def _views(command: str) -> tuple[str, ...]:
+    if len(command) <= 2 * _PATTERN_VIEW:
+        return (command,)
+    return command[:_PATTERN_VIEW], command[-_PATTERN_VIEW:]
 
 
 def _no_verify_risk(command: str, tool: str) -> str | None:
@@ -363,7 +471,418 @@ def _no_verify_risk(command: str, tool: str) -> str | None:
             why = None
         if why:
             return why
-    return _NO_VERIFY_WHY if _NO_VERIFY_RE.search(_MESSAGE_VALUE.sub(" -m X", command)) else None
+    for text in _views(command):
+        if _NO_VERIFY_RE.search(_MESSAGE_VALUE.sub(" -m X", text)):
+            return _NO_VERIFY_WHY
+    return None
+
+
+# Outward and hard-to-undo actions: pushing a tag (by name, --tags, --follow-tags), a force-push of any branch, deleting a
+# branch or tag (on the remote with --delete, -d or :ref; locally with git branch -D and git tag -d), gh release create and
+# delete, gh repo delete, claude-hr's own migrate export and import, and pilot apply and rollback. The baseline promises to
+# ask before force-pushing, deleting branches or tags and anything outward: this is the part that keeps the promise. The
+# answer is the same as for the git asks above (an ask, a refusal under CLAUDE_HR_GIT_GUARD=deny), and so are the limits: it
+# reads the text of one command, it is not a security boundary (an alias, a variable, `xargs`, a script that runs git itself
+# or a command built at run time are not seen), and server-side protection of branches and tags is the control.
+#
+# It is judged on WORDS, in command position only (after the start, a separator, `$(`, a backtick, `VAR=x`, `sudo`, `env`,
+# `command`, `time`, `nohup`, ...), so a quoted message or an `echo` that merely contains the words asks for nothing. The
+# words come from the same reader as the hook bypasses (_segments: quotes, line continuations, `$(...)`, `sh -c '...'` and
+# eval followed three levels deep). Everything here is a single pass over the words (no regular expression with a gap), so the
+# time grows in step with the command, and an error of any kind is no decision.
+#   - The PowerShell tool, and a command the word reader cannot parse (an unbalanced quote, an apostrophe in a heredoc), are
+#     split crudely instead (_crude_risk: at ; & | ( ) ` and line breaks, then at white space): a quote that holds such a
+#     character can then ask where it did not need to, and `sh -c '...'` is not followed.
+#   - A command longer than _TOKEN_MAX is looked at from its first and its last _SCAN characters only (the crude way).
+_OUTWARD_WORDS = (
+    "git",
+    "gh",
+    "migrate",
+    "pilot",
+)  # a command without any of these is not looked at
+_PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".ps1")
+_PROTECTED_BRANCH = re.compile(_PROTECTED, re.IGNORECASE)
+# a release tag by its look: v1, v0.5.1, v1.0.0-rc.1 (v2-fix is a branch)
+_TAG_NAME = re.compile(r"v\d+(?:\.\d+)*|v\d+(?:\.\d+)+-[0-9A-Za-z.]+")
+_PUSH_VALUE_OPTIONS = frozenset({"--repo", "--push-option", "--receive-pack", "--exec"})
+_BRANCH_VALUE_OPTIONS = frozenset(
+    {
+        "--set-upstream-to",
+        "--sort",
+        "--format",
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+    }
+)
+_TAG_VALUE_OPTIONS = frozenset(
+    {
+        "--message",
+        "--file",
+        "--local-user",
+        "--cleanup",
+        "--format",
+        "--sort",
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+    }
+)
+# the programs that run another program (`python -m claude_hr.ctl ...`, `uv run claude-hr-ctl ...`) and how far into their
+# words claude-hr's own program is looked for
+_RUNNERS = re.compile(r"python[\d.]*|pythonw[\d.]*|py|uv|uvx|pipx")
+_RUNNER_SPAN = 16
+_LAUNCHER_NAMES = (
+    "claude-hr",
+    "claude_hr.launcher",
+)  # `claude-hr ctl ...` is `python -m claude_hr.launcher ctl ...`
+_CRUDE_SPLIT = re.compile(r"[;&|()`\n]+")
+
+
+def _program(word: str) -> str:
+    """The lower-case name of the program a word starts, without its folder and its .exe / .cmd / .bat / .ps1."""
+    name = word.lower().replace("\\", "/").rsplit("/", 1)[-1]
+    for suffix in _PROGRAM_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _long_option(name: str, full: str, shortest: int) -> bool:
+    """`name` is the long option `full` or an abbreviation of it that git and gh read the same way (`--del` for --delete)."""
+    return name == full or (len(name) >= shortest and full.startswith(name))
+
+
+def _outward_risk(command: str, tool: str) -> str | None:
+    """Why `command` pushes, publishes, deletes or installs something outside the working tree (see above), or None."""
+    lowered = command.lower()
+    if not any(word in lowered for word in _OUTWARD_WORDS):
+        return None
+    try:
+        if len(command) > _TOKEN_MAX:
+            return _crude_risk(command[:_SCAN]) or _crude_risk(command[-_SCAN:])
+        if tool != "PowerShell":
+            try:
+                return _outward_words(command)
+            except Exception:  # noqa: BLE001 - an unbalanced quote or anything unforeseen: the crude reader still judges
+                pass
+        return _crude_risk(command)
+    except Exception:  # noqa: BLE001 - a guard must never break the session
+        return None
+
+
+def _outward_words(command: str, depth: int = 0) -> str | None:
+    """Why `command` is an outward action, judged on words; raises ValueError for an unbalanced quote."""
+    for words in _segments(command):
+        why = _segment_outward(words, depth)
+        if why:
+            return why
+    return None
+
+
+def _crude_risk(text: str) -> str | None:
+    for part in _CRUDE_SPLIT.split(text):
+        words = [word.strip("'\"") for word in part.split()]
+        if words:
+            why = _segment_outward(words, _DEPTH)  # nothing nested is followed here
+            if why:
+                return why
+    return None
+
+
+def _segment_outward(words: list[str], depth: int = 0) -> str | None:
+    i = _skip_prefix(words)
+    if depth < _DEPTH:
+        for inner in _nested_commands(words, i):
+            try:
+                why = _outward_words(inner, depth + 1)
+            except Exception:  # noqa: BLE001 - a fragment that does not parse is not evidence of anything
+                why = None
+            if why:
+                return why
+    if i >= len(words):
+        return None
+    name = _program(words[i])
+    if name == "git":
+        return _git_outward(words, i + 1)
+    if name == "gh":
+        return _gh_outward(words, i + 1)
+    return _claude_hr_outward(words, i)
+
+
+def _git_outward(words: list[str], j: int) -> str | None:
+    # git's own options come before the subcommand (as in _segment_bypass)
+    while j < len(words):
+        option = words[j]
+        if option in ("-c", "--config-env") or option in _GIT_VALUE_OPTIONS:
+            j += 2
+        elif option.startswith("-"):
+            j += 1
+        else:
+            break
+    if j >= len(words):
+        return None
+    sub, args = words[j].lower(), words[j + 1 :]
+    if sub == "push":
+        return _push_risk(args)
+    if sub == "branch":
+        return _branch_risk(args)
+    if sub == "tag":
+        return _tag_risk(args)
+    return _discard_risk(sub, args)
+
+
+# the pathspecs that stand for the whole working tree
+_WHOLE_TREE = frozenset({".", "./", ":/", ":/.", ":(top)", ":(top).", ":/:", ":(top)/"})
+
+
+def _discard_risk(sub: str, args: list[str]) -> str | None:
+    """`git reset --hard`, `git clean -f`, `git checkout .`, `git restore .`: the work in the tree that no commit holds."""
+    if sub == "reset":
+        # git takes an unambiguous abbreviation of a long option (`--ha`); `--h` would be --help
+        for arg in args:
+            if arg == "--":
+                break
+            if arg.startswith("--") and _long_option(arg.partition("=")[0], "--hard", 4):
+                return "discards uncommitted work (git reset --hard)"
+        return None
+    if sub == "clean":
+        for arg in args:
+            if arg == "--":
+                break
+            if arg.startswith("--"):
+                if _long_option(arg.partition("=")[0], "--force", 3):
+                    return "deletes untracked files (git clean -f)"
+            elif arg.startswith("-") and "f" in arg.lower():
+                return "deletes untracked files (git clean -f)"
+        return None
+    if sub in ("checkout", "restore"):
+        # a "." word is the whole tree, wherever the options (`-s HEAD`, `--source HEAD`, `HEAD`, `--`) put it
+        return (
+            "discards all uncommitted changes in the working tree"
+            if _WHOLE_TREE.intersection(a.translate(_UNMASK) for a in args)
+            else None
+        )
+    return None
+
+
+def _push_risk(args: list[str]) -> str | None:
+    force = delete = tags = follow = mirror = prune = False
+    repo_option = False
+    refs: list[str] = []
+    positionals = 0
+    options_done = False
+    k = 0
+    while k < len(args):
+        arg = args[k]
+        k += 1
+        if options_done or arg == "-" or not arg.startswith("-"):
+            positionals += 1
+            if (
+                positionals > 1 or repo_option
+            ):  # the first word is the remote, unless --repo names it
+                refs.append(arg)
+        elif arg == "--":
+            options_done = True
+        elif arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in _PUSH_VALUE_OPTIONS:
+                repo_option = repo_option or name == "--repo"
+                k += 0 if equals else 1  # the value is the next word
+            elif name.startswith("--force"):  # --force, --force-with-lease, --force-if-includes
+                force = True
+            elif _long_option(name, "--delete", 4):
+                delete = True
+            elif _long_option(name, "--mirror", 3):
+                mirror = True
+            elif _long_option(name, "--prune", 5):
+                prune = True
+            elif _long_option(name, "--tags", 4):
+                tags = True
+            elif _long_option(name, "--follow-tags", 5):
+                follow = True
+        else:
+            for pos, letter in enumerate(arg[1:], 1):
+                if letter == "o":  # -o VALUE or -oVALUE: the rest is a value
+                    k += 1 if pos == len(arg) - 1 else 0
+                    break
+                force = force or letter == "f"
+                delete = delete or letter == "d"
+    for ref in refs:
+        if ref.startswith(":") and len(ref) > 1:  # `:branch` deletes it on the remote
+            delete = True
+        elif ref.startswith("+"):  # `+branch` is a force-push of that branch
+            force = True
+    if delete:
+        return "deletes a branch or tag on the remote"
+    if mirror:
+        return "makes the remote an exact copy of this repository, deleting what it does not have (--mirror)"
+    if prune:
+        return "deletes the branches of the remote that this repository does not have (--prune)"
+    if force:
+        targets = (_ref_target(ref) for ref in refs)
+        if any(
+            _PROTECTED_BRANCH.fullmatch(target.removeprefix("refs/heads/")) for target in targets
+        ):
+            return "force-pushes a protected branch"
+        return "force-pushes a branch (git push --force)"
+    if tags:
+        return "pushes all local tags to the remote (--tags)"
+    if follow:
+        return "pushes tags to the remote (--follow-tags)"
+    for idx, ref in enumerate(refs):
+        # `v0.5.1`, `refs/tags/x`, `HEAD:refs/tags/x`, or the words `tag x`
+        target = _ref_target(ref)
+        if (
+            target.startswith("refs/tags/")
+            or _TAG_NAME.fullmatch(target)
+            or (ref == "tag" and idx + 1 < len(refs))
+        ):
+            return "pushes a tag to the remote"
+    return None
+
+
+def _ref_target(ref: str) -> str:
+    """The name a refspec writes to: `+src:dst` and `src:dst` are dst, `+name` and `name` are name."""
+    ref = ref.removeprefix("+")
+    return ref.partition(":")[2] if ":" in ref else ref
+
+
+def _short_flags(arg: str, value_letters: str) -> tuple[str, bool]:
+    """The flag letters of a cluster like `-fd`, up to the first one that takes a value (and whether that value is the NEXT
+    word: a value that is attached to the cluster, as in -mfix, ends it)."""
+    letters = []
+    for pos, letter in enumerate(arg[1:], 1):
+        if letter in value_letters:
+            return "".join(letters), pos == len(arg) - 1
+        letters.append(letter)
+    return "".join(letters), False
+
+
+def _branch_risk(args: list[str]) -> str | None:
+    delete = force = False
+    k = 0
+    while k < len(args):
+        arg = args[k]
+        k += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in _BRANCH_VALUE_OPTIONS:
+                k += 0 if equals else 1
+            delete = delete or _long_option(name, "--delete", 4)
+            force = force or _long_option(name, "--force", 6)
+        elif len(arg) > 1 and arg[0] == "-":
+            letters, takes_next = _short_flags(arg, "u")
+            k += 1 if takes_next else 0
+            if "D" in letters:
+                return "deletes a branch even when it is not merged (git branch -D)"
+            delete = delete or "d" in letters
+            force = force or "f" in letters
+    if delete and force:  # `-d -f` and `--delete --force` are `-D`
+        return "deletes a branch even when it is not merged (git branch -D)"
+    return None
+
+
+def _tag_risk(args: list[str]) -> str | None:
+    k = 0
+    while k < len(args):
+        arg = args[k]
+        k += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in _TAG_VALUE_OPTIONS:
+                k += 0 if equals else 1
+            elif _long_option(name, "--delete", 4):
+                return "deletes a tag (git tag -d)"
+        elif len(arg) > 1 and arg[0] == "-":
+            letters, takes_next = _short_flags(arg, "mFu")
+            k += 1 if takes_next else 0
+            if "d" in letters:
+                return "deletes a tag (git tag -d)"
+    return None
+
+
+def _gh_outward(words: list[str], j: int) -> str | None:
+    found: list[str] = []
+    while j < len(words) and len(found) < 2:
+        word = words[j]
+        if word in ("-R", "--repo", "--hostname"):
+            j += 1  # its value is the next word
+        elif not word.startswith("-"):
+            found.append(word.lower())
+        j += 1
+    if found[:1] == ["release"] and found[1:2] == ["create"]:
+        return "creates a GitHub release (gh release create)"
+    if found[:1] == ["release"] and found[1:2] == ["delete"]:
+        return "deletes a GitHub release (gh release delete)"
+    if found[:1] == ["repo"] and found[1:2] == ["delete"]:
+        return "deletes a GitHub repository (gh repo delete)"
+    return None
+
+
+def _is_ctl(word: str) -> bool:
+    """claude-hr's control program, however it is called: `claude-hr-ctl`, `.../claude-hr-ctl.exe`, the module
+    `claude_hr.ctl`, or the file claude_hr/ctl.py."""
+    name = _program(word)
+    # (a name that only ends in it too: the shell reader drops the backslashes of an unquoted C:\Users\x\claude-hr-ctl.exe)
+    return (
+        name.endswith("claude-hr-ctl")
+        or name == "claude_hr.ctl"
+        or word.lower().replace("\\", "/").endswith("claude_hr/ctl.py")
+    )
+
+
+def _is_pilot(word: str) -> bool:
+    """The pilot package's script `pilot.py` (any folder) or its module."""
+    return _program(word) in ("pilot.py", "claude_hr.eng.pilot") or word.lower().replace(
+        "\\", "/"
+    ).endswith("eng/pilot.py")
+
+
+def _claude_hr_outward(words: list[str], i: int) -> str | None:
+    """`migrate export|import` and `pilot apply|rollback` of claude-hr itself, however the program is started: by name or by
+    path, as `claude-hr ctl ...`, or after a program that runs another one (`python -m claude_hr.ctl`, `uv run ...`)."""
+    name = _program(words[i])
+    if _RUNNERS.fullmatch(name):
+        span = range(i + 1, min(len(words), i + 1 + _RUNNER_SPAN))
+    elif _is_ctl(words[i]) or _is_pilot(words[i]) or name in _LAUNCHER_NAMES:
+        span = range(i, i + 1)
+    else:
+        return None
+    for m in span:
+        word = words[m]
+        if _is_pilot(word):
+            return _pilot_why(words[m + 1 :])
+        if _is_ctl(word):
+            rest = words[m + 1 :]
+        elif _program(word) in _LAUNCHER_NAMES and words[m + 1 : m + 2] == ["ctl"]:
+            rest = words[m + 2 :]
+        else:
+            continue
+        if rest[:1] == ["migrate"] and rest[1:2] == ["export"]:
+            return "copies the Claude text state to a GitHub repository (migrate export)"
+        if rest[:1] == ["migrate"] and rest[1:2] == ["import"]:
+            return "writes the Claude text state of another machine into this one (migrate import)"
+        if rest[:2] == ["eng", "pilot"]:
+            return _pilot_why(rest[2:])
+        return None
+    return None
+
+
+def _pilot_why(args: list[str]) -> str | None:
+    if args[:1] == ["apply"]:
+        return "installs a claude-hr package (pilot apply)"
+    if args[:1] == ["rollback"]:
+        return "rolls claude-hr back to an earlier snapshot (pilot rollback)"
+    return None
 
 
 # Where Windows refuses claude-hr-ctl.exe (and its siblings), `claude-hr-ctl` in PowerShell is the .cmd stand-in that

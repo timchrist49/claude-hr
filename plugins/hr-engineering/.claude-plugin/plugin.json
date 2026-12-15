@@ -1,7 +1,7 @@
 {
   "name": "hr-engineering",
   "displayName": "claude-hr Engineering",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Opt-in engineering workflow for claude-hr: eight role agents, nine manual-only skills and nine hooks that keep plan, evidence and handoff in the project's own Git history. Silent until a project is enrolled with claude-hr-ctl eng enroll.",
   "author": {
     "name": "timchrist49"

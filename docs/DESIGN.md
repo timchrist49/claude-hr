@@ -113,8 +113,8 @@ difference is the reason they exist), one skill per genuinely repeated workflow 
 ### 12. Updates
 `DISABLE_AUTOUPDATER=1` (not `DISABLE_UPDATES`, which also blocks `claude install` that the staged updater needs) plus a
 daily job. Rules: never downgrade; Claude Code, Headroom and claude-hr itself defer while sessions run (plugin updates do
-not); 5-day cooldown on Headroom releases (it ships ~weekly with breaking changes); smoke-test (`/v1/compress` must save
-tokens on a synthetic payload; Claude must report the new version and list plugins) and roll back on failure, for Claude
+not); 5-day cooldown on Headroom releases (it ships ~weekly with breaking changes); smoke-test (`/v1/compress` must answer
+on a synthetic payload and, unless the proxy runs `--lossless`, save tokens; the proxy must report the version under test; Claude must report the new version and list plugins) and roll back on failure, for Claude
 Code and Headroom only. claude-hr itself follows the newest `vX.Y.Z` tag with no cooldown, smoke test or rollback (manual
 rollback: docs/OPERATIONS.md). Its reinstall replaces the tool environment the updater runs from, so `update` only queues
 it and starts it as the very last act: on Windows from a one-shot Task Scheduler task (uv's `claude-hr-ctl.exe` trampoline

@@ -1130,3 +1130,160 @@ def test_loopback_url_on_headroom_own_port_is_ours_and_not_probed(sandbox, monke
 def test_is_local_gateway(monkeypatch, url, own, listening, expected):
     monkeypatch.setattr(launcher.procutil, "port_listening", lambda *_a, **_k: listening)
     assert launcher._is_local_gateway(url, own) is expected
+
+
+# ---- claude.default_flags: put in front of an interactive or a headless launch, and of nothing else ----------------------
+
+DEFAULT_FLAGS = (
+    '["--effort","ultracode"]'  # exactly what the README and OPERATIONS tell a person to type
+)
+
+
+@pytest.fixture
+def claude_bin(sandbox, monkeypatch, tmp_path):
+    """A fake Claude Code that is never run; no Headroom; and not inside a claude-hr session (a launch from inside one is a
+    pass-through, which is tested on its own below)."""
+    monkeypatch.delenv("CLAUDE_HR_SESSION", raising=False)
+    monkeypatch.delenv("CLAUDE_HR_NEST", raising=False)
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__ENABLED", "false")
+    return _fake_claude(monkeypatch, tmp_path)
+
+
+def _set_default_flags(raw=DEFAULT_FLAGS):
+    """The same code `claude-hr-ctl config set claude.default_flags <raw>` runs, writing the sandbox's config.toml."""
+    from claude_hr import ctl
+
+    ok, message = ctl._persist_config("claude.default_flags", raw)
+    assert ok, message
+
+
+def _dry_run(capsys, argv):
+    """(kind, command line) of `claude-hr --hr-dry-run <argv>`: what the launcher would start, and as which kind of launch."""
+    assert launcher.main(["--hr-dry-run", *argv]) == 0
+    lines = capsys.readouterr().err.splitlines()
+    kind = next(ln.split("kind=", 1)[1].split(";")[0] for ln in lines if "plan: " in ln)
+    command = next(ln.split("command: ", 1)[1] for ln in lines if "command: " in ln)
+    return kind, command
+
+
+@pytest.mark.parametrize(
+    "argv,kind,typed",
+    [
+        ([], "session", ""),
+        (["hello"], "session", " hello"),
+        (["--resume", "abc"], "session", " --resume abc"),
+        (["-p", "hello"], "headless", " -p hello"),
+        (
+            ["--print", "hi", "--output-format", "json"],
+            "headless",
+            " --print hi --output-format json",
+        ),
+    ],
+)
+def test_default_flags_go_in_front_of_a_session_and_of_a_headless_run(
+    claude_bin, capsys, argv, kind, typed
+):
+    _set_default_flags()
+    assert _dry_run(capsys, argv) == (kind, f"{claude_bin} --effort ultracode{typed}")
+
+
+def test_flags_you_type_come_after_the_defaults(claude_bin, capsys):
+    _set_default_flags()
+    assert _dry_run(capsys, ["--effort", "high", "hello"]) == (
+        "session",
+        f"{claude_bin} --effort ultracode --effort high hello",
+    )
+    assert _dry_run(capsys, ["--model", "sonnet", "-p", "hello"]) == (
+        "headless",
+        f"{claude_bin} --effort ultracode --model sonnet -p hello",
+    )
+
+
+@pytest.mark.parametrize(
+    "argv,kind,shown",
+    [
+        (["mcp", "list"], "passthrough", "mcp list"),
+        (["plugin", "list"], "passthrough", "plugin list"),
+        (["--version"], "passthrough", "--version"),
+        (["doctor"], "passthrough", "doctor"),
+        (["update", "--claude-only"], "passthrough", "update"),  # Claude Code's own updater
+        (["agents"], "agents", "agents"),
+        (
+            ["agents", "--dangerously-skip-permissions"],
+            "agents",
+            "agents --dangerously-skip-permissions",
+        ),
+        (["--bg", "do it"], "daemon", "--bg do it"),
+    ],
+)
+def test_default_flags_are_not_added_to_passthrough_agents_or_background_launches(
+    claude_bin, capsys, argv, kind, shown
+):
+    _set_default_flags()
+    assert _dry_run(capsys, argv) == (kind, f"{claude_bin} {shown}")
+
+
+def test_update_and_ctl_do_not_start_claude_so_the_default_flags_never_apply(update_world, capsys):
+    _set_default_flags()
+    assert _main(["update", "--check"]) == 5
+    assert update_world.updates == [(["--check"], "claude-hr update")]
+    assert update_world.started == []
+    assert _main(["ctl", "config", "get", "claude.default_flags"]) == 0
+    assert (
+        '"--effort"' in capsys.readouterr().out
+    )  # the flags were set, and still nothing was started
+    assert update_world.started == []
+
+
+def test_a_claude_started_from_inside_a_session_is_passed_through_without_the_flags(
+    launch_recorder, monkeypatch
+):
+    """Hooks and plugin commands run `claude` inside a claude-hr session: the outer launch already added the flags."""
+    _set_default_flags()
+    monkeypatch.setenv("CLAUDE_HR_SESSION", "1")
+    assert _main(["-p", "hello"]) == 7
+    assert launch_recorder.started == [[str(launch_recorder.claude), "-p", "hello"]]
+
+
+def test_without_the_key_nothing_is_added(claude_bin, capsys):
+    from claude_hr import config
+
+    assert config.load(with_user=False).get("claude.default_flags") == []  # the packaged default
+    assert _dry_run(capsys, ["hello"]) == ("session", f"{claude_bin} hello")
+    assert _dry_run(capsys, ["-p", "hello"]) == ("headless", f"{claude_bin} -p hello")
+    _set_default_flags("[]")  # set to the empty list: the same
+    assert _dry_run(capsys, ["hello"]) == ("session", f"{claude_bin} hello")
+
+
+def test_a_default_flags_value_that_is_not_a_list_is_ignored_with_a_warning(claude_bin, capsys):
+    """Windows PowerShell 5.1 turns '["--effort","ultracode"]' into the text [--effort,ultracode]: claude must still start,
+    and not with one flag per character."""
+    from claude_hr import config
+
+    _set_default_flags("[--effort,ultracode]")
+    assert isinstance(
+        config.load().get("claude.default_flags"), str
+    )  # the premise: a text, not a list
+    assert launcher.main(["--hr-dry-run", "hello"]) == 0
+    err = capsys.readouterr().err
+    assert "ignoring claude.default_flags" in err
+    assert [ln.split("command: ", 1)[1] for ln in err.splitlines() if "command: " in ln] == [
+        f"{claude_bin} hello"
+    ]
+
+
+@pytest.mark.parametrize("argv", [["hello"], ["-p", "hello"]])
+def test_default_flags_reach_the_program_that_is_really_started(claude_bin, monkeypatch, argv):
+    _set_default_flags()
+    rc, spawned = _launch_and_record(monkeypatch, argv)
+    assert rc == 126  # the recorder refuses the spawn
+    assert spawned == [[str(claude_bin), "--effort", "ultracode", *argv]]
+
+
+@pytest.mark.parametrize("raw", ["['--effort','ultracode']", '["--effort","ultracode"]'])
+def test_the_spellings_in_the_docs_store_a_list_of_two_flags(sandbox, raw):
+    """The TOML spelling is the one that survives every shell (Windows PowerShell 5.1 strips the double quotes of the JSON one)."""
+    from claude_hr import config
+
+    _set_default_flags(raw)
+    assert config.load().get("claude.default_flags") == ["--effort", "ultracode"]
