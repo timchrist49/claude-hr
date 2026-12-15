@@ -376,6 +376,7 @@ ASK = [
     "git push origin main --force",
     "git push origin +main",
     "git push --force origin release/1.2",
+    "git push --force-with-lease origin feature",  # a force-push of any branch asks (0.5.1)
     "git reset --hard HEAD~3",
     "cd repo && git reset --hard",
     "git clean -fd",
@@ -443,7 +444,6 @@ NO_ASK = [
     "git commit -m 'fix: x'",
     "git push origin feature",
     "git push origin main",
-    "git push --force-with-lease origin feature",
     "git push -u origin feature",
     "git reset --soft HEAD~1",
     "git reset HEAD file.txt",
