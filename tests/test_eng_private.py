@@ -107,6 +107,21 @@ def symlink_or_skip(link: Path, target: Path) -> None:
         pytest.skip("this account cannot create symbolic links")
 
 
+def link_or_junction_or_skip(link: Path, target: Path) -> None:
+    """A symbolic link, or on Windows without the privilege a directory junction (both are links to claude-hr)."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        if os.name != "nt":
+            pytest.skip("this account cannot create symbolic links")
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True
+    )
+    if made.returncode != 0:
+        pytest.skip("this account can create neither symbolic links nor junctions")
+
+
 # ---- the project mode ---------------------------------------------------------------------------------------------------
 def test_mode_round_trips_through_render_and_load_and_a_tracked_file_has_no_mode_line(tmp_path):
     private = PR.default_project(tmp_path / "x", client="acme", private=True)
@@ -1032,6 +1047,25 @@ def test_purge_never_changes_the_mode_of_a_file_a_link_points_at(tmp_path):
         assert outside.read_text(encoding="utf-8") == "key\n"
     finally:
         sub.chmod(0o755)
+
+
+def test_unenroll_never_deletes_through_a_claude_folder_that_is_a_link(tmp_path):
+    """A committed `.claude` link must not turn `eng unenroll` into a delete of a file outside the repository."""
+    repo = client_repo(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    private = PR.default_project(tmp_path / "x", client="acme", private=True)
+    (elsewhere / "hr-eng.toml").write_text(PR.render_project(private), encoding="utf-8")
+    bystander = elsewhere / "settings.json"
+    bystander.write_text("{}\n", encoding="utf-8")
+    link_or_junction_or_skip(repo / ".claude", elsewhere)
+    for extra in ((), ("--purge", "--yes")):
+        run = ctl_eng(repo, "unenroll", "--apply", *extra, rc=2)
+        assert "link" in (run.stdout + run.stderr).lower()
+        assert (elsewhere / "hr-eng.toml").is_file() and bystander.is_file()
+        assert (repo / ".claude").exists()
+    dry = ctl_eng(repo, "unenroll", rc=2)
+    assert "link" in (dry.stdout + dry.stderr).lower()
 
 
 def test_the_second_work_tree_keeps_the_exclude_block_when_the_first_unenrols(tmp_path):

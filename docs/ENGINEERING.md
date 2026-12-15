@@ -110,7 +110,8 @@ invisible to `git add -A`. `--purge` also deletes `.claude/hr/` (and an emptied 
 A plain `unenroll` lets the next session enroll again (the output says so); `--no-auto` places the marker, and on a repository that was
 never enrolled it only places the marker. `unenroll` refuses a tracked project (use `git rm`) and a folder with no enrollment. It also
 refuses, dry run included, to delete `.claude/hr-eng.toml` or (with `--purge`) `.claude/hr/` when `git ls-files` shows tracked files there
-or git cannot answer: those files belong to the repository. The exclude block is shared by every linked work tree of the clone, so
+or git cannot answer: those files belong to the repository. It refuses the same way when `.claude` or a folder below it is a
+symbolic link or junction (a committed link could point the delete at a file outside the repository). The exclude block is shared by every linked work tree of the clone, so
 `unenroll` leaves it exactly as it is (neither shortened nor removed) while another work tree still has `.claude/hr-eng.toml` or
 `.claude/hr`, or when `git worktree list` cannot answer, and says so in its plan and result; the last work tree out removes it. On POSIX
 the recursive delete never changes the mode of anything a link points at. `eng enroll` on a private project

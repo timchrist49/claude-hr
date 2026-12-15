@@ -698,6 +698,14 @@ def cmd_unenroll(args) -> int:
                 else f"{tracked_why}; git has to confirm that nothing there is tracked, so nothing was removed"
             )
 
+        # a committed `.claude` that is a link (or junction) would point the delete at a file outside the repository
+        link_problem = (
+            write_path_problem(top, project.CONFIG_REL)
+            if cfg is not None
+            else write_path_problem(top, PRIVATE_DIR)
+        )
+        if link_problem:
+            return common.refuse(f"{link_problem}, so nothing was removed")
     keep_folder = cfg is not None and os.path.lexists(folder) and not args.purge
     touch_exclude = cfg is not None or args.purge
     # the exclude block is shared by every linked work tree of the clone: it is left as it is while another one still holds a
@@ -791,7 +799,7 @@ def cmd_unenroll(args) -> int:
                 _rmtree(folder)
                 done.append(f"deleted {PRIVATE_DIR}/")
                 claude = top / ".claude"
-                if claude.is_dir() and not any(claude.iterdir()):
+                if claude.is_dir() and not claude.is_symlink() and not any(claude.iterdir()):
                     claude.rmdir()
             except OSError as exc:
                 problems.append(
