@@ -238,7 +238,7 @@ class FakeRunner:
             pflag = "-Profile" if os.name == "nt" else "--profile"
             if pflag in a:  # what `claude-hr-ctl setup --profile X` does
                 self.s.set_profile(a[a.index(pflag) + 1])
-                self.s.enable_eng(a[a.index(pflag) + 1] == "engineering")
+                self.s.enable_eng(a[a.index(pflag) + 1] in pilot.ENG_PROFILES)
             return 0
         if a[1:4] == ["tool", "install", "--force"]:
             text = (Path(a[-1]) / "src" / "claude_hr" / "__init__.py").read_text(encoding="utf-8")
@@ -748,6 +748,38 @@ def test_a_live_lock_refuses_and_a_dead_owner_is_taken_over(sb, pkg):
     lock.write_text(json.dumps({**owner, "pid": gone.pid}), encoding="utf-8")
     assert pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner).ok
     assert not lock.exists()
+
+
+def test_the_complete_profile_is_judged_like_engineering_because_it_includes_hr_engineering(
+    sb, pkg
+):
+    """`complete` extends `engineering`: a machine on it must have hr-engineering enabled (health), and a rollback to it must
+    not remove the plugin (before 0.6.0 both treated it as a profile without the plugin)."""
+    sb.set_profile("complete")
+    sb.enable_eng(False)
+    item = {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"]
+    assert not item.ok and "does not enable it" in item.reason, item
+    sb.enable_eng(True)
+    item = {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"]
+    assert item.ok and "is enabled" in item.reason, item
+    sb.set_profile("standard")  # a profile without the plugin never asks for it
+    sb.enable_eng(False)
+    assert {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"].ok
+
+
+@pytest.mark.parametrize(
+    ("previous", "removed"), [("complete", False), ("engineering", False), ("standard", True)]
+)
+def test_a_rollback_removes_hr_engineering_only_when_the_previous_profile_lacks_it(
+    sb, previous, removed
+):
+    sb.enable_eng(True)
+    runner = FakeRunner(sb)
+    P = pilot._Paths(sb.env)
+    ok, lines = pilot._restore_profile(P, pilot._Run(P, runner), {"profile": previous})
+    uninstalls = [c for c in runner.calls if c[1:3] == ["plugin", "uninstall"]]
+    assert bool(uninstalls) is removed, (previous, lines, runner.calls)
+    assert ok, lines
 
 
 def test_health_names_every_failing_item(sb, pkg):

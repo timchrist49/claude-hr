@@ -66,6 +66,10 @@ ROLLBACK_STEPS = ("restoring", "reinstalling", "profile", "done")
 LAUNCHERS = ("claude-hr", "claude-hr-ctl", "claude-hr-hook")
 ENG_PLUGIN = "hr-engineering@claude-hr"
 ENG_PROFILE = "engineering"
+ENG_PROFILES = (
+    ENG_PROFILE,
+    "complete",
+)  # the profiles that include hr-engineering ("complete" extends it)
 DEFAULT_PROFILE = "standard"  # src/claude_hr/data/defaults.toml, [plugins] profile
 OMNI_LAUNCHER = "claudehr-omni"  # only hashed and reported: nothing here runs or changes it
 KEEP_SNAPSHOTS = 3
@@ -1083,7 +1087,7 @@ def _health(P: _Paths, expected: str) -> HealthReport:
     )
 
     profile = _effective_profile(P)
-    if profile != ENG_PROFILE:
+    if profile not in ENG_PROFILES:
         items.append(
             HealthItem("engineering plugin", True, f"profile {profile} does not include it")
         )
@@ -1414,7 +1418,7 @@ def _restore_profile(P: _Paths, run: _Run, meta: dict) -> tuple[bool, list[str]]
     claude-hr-ctl writes the profile (pilot.py never writes config.toml)."""
     ok, lines = True, []
     prev = str(meta.get("profile") or "")
-    if prev != ENG_PROFILE and ENG_PLUGIN in _enabled_plugins(P):
+    if prev not in ENG_PROFILES and ENG_PLUGIN in _enabled_plugins(P):
         claude = P.which("claude")
         if not claude:
             return False, [
