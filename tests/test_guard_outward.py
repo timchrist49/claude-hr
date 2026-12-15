@@ -723,11 +723,13 @@ def test_the_older_asks_read_a_long_command_whole_up_to_the_word_reader_limit(mo
     assert guard_output(monkeypatch, capsys, f"{pad}\ngit status\n{pad}") == (0, None)
 
 
-def test_the_regexes_look_at_a_bounded_amount_of_text():
+def test_the_backstop_reads_a_command_whole_up_to_the_word_reader_limit():
     assert hooks._views("x" * 10) == ("x" * 10,)
-    long = "a" * (2 * hooks._PATTERN_VIEW + 1)
+    whole = "a" * hooks._TOKEN_MAX
+    assert hooks._views(whole) == (whole,)
+    long = "a" * (hooks._TOKEN_MAX + 1)
     head, tail = hooks._views(long)
-    assert len(head) == len(tail) == hooks._PATTERN_VIEW
+    assert len(head) == len(tail) == hooks._SCAN
 
 
 def test_a_command_over_the_word_reader_limit_is_looked_at_from_its_ends(monkeypatch, capsys):
@@ -783,3 +785,66 @@ def test_the_new_check_does_not_load_shlex_for_a_command_without_its_words():
         "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
     }
     assert subprocess.run([sys.executable, "-c", code], env=env, timeout=60).returncode == 0
+
+
+@pytest.mark.parametrize("tool", ["PowerShell", "Bash"])
+def test_a_no_verify_in_the_middle_of_a_long_command_is_found(monkeypatch, capsys, tool):
+    """Until 0.5.2 the backstop saw only the first and last 4 KiB of a command over 8 KiB. The Bash case ends in a lone quote so
+    that the word reader cannot parse it and the backstop is the only judge."""
+    pad = "a " * 3000
+    cmd = f"git commit -m x {pad}--no-verify {pad}"
+    if tool == "Bash":
+        cmd += " '"
+    assert len(cmd) > 8_192
+    assert spec_of(guard_output(monkeypatch, capsys, cmd, tool)[1])
+    clean = f"git commit -m x {pad}{pad}" + (" '" if tool == "Bash" else "")
+    assert guard_output(monkeypatch, capsys, clean, tool) == (0, None)
+
+
+def test_a_long_run_of_env_words_in_front_of_git_is_judged_in_time_and_still_asks(
+    monkeypatch, capsys
+):
+    """`env env env ... git push --tags`: a pass per `env` word was quadratic (24 KB took 9.5 s, 32 KB ran past the hook's 10 s
+    limit, so nothing was asked); it is one pass now."""
+    for unit in ("env ", "env -S a ", "env A=1 ", "env -u A "):
+        cmd = unit * (60_000 // len(unit)) + "git push --tags"
+        assert len(cmd) <= hooks._TOKEN_MAX
+        started = time.perf_counter()
+        rc, out = guard_output(monkeypatch, capsys, cmd)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 4, (unit, elapsed)
+        assert rc == 0
+        assert spec_of(out), unit
+
+
+@pytest.mark.parametrize("fillers", [0, 15, 16, 17, 40, 1000])
+def test_an_env_s_command_line_is_read_however_many_options_stand_before_it(
+    monkeypatch, capsys, fillers
+):
+    """0.5.2 first capped the `env -S` command lines it read at 16, which let a later `env -S 'git push --tags'` hide behind
+    sixteen fillers; every one is read."""
+    for tail in ("git push --tags", "git commit --no-verify -m x", "git branch -D old"):
+        cmd = "env" + " -S -uX" * fillers + f" -S '{tail}'"
+        assert spec_of(guard_output(monkeypatch, capsys, cmd)[1]), (fillers, tail)
+    clean = "env" + " -S -uX" * fillers + " -S 'git status'"
+    assert guard_output(monkeypatch, capsys, clean) == (0, None), fillers
+
+
+def test_three_layers_of_nesting_that_each_carry_every_kind_of_piece_stay_in_time(
+    monkeypatch, capsys
+):
+    """eval, a command substitution and env -S at every one of the three levels that are followed, each padded: the work stays
+    in step with the text (measured 0.4 s at 53 KB)."""
+    import shlex
+
+    def layer(inner, pad):
+        return f"eval {shlex.quote(inner)} ; echo $({inner}) ; env -S {shlex.quote(inner)} {pad}"
+
+    cmd = "git push --tags"
+    for _ in range(3):
+        cmd = layer(cmd, "a " * 2_000)
+    assert 40_000 < len(cmd) <= hooks._TOKEN_MAX
+    started = time.perf_counter()
+    rc, out = guard_output(monkeypatch, capsys, cmd)
+    assert time.perf_counter() - started < 4
+    assert rc == 0 and spec_of(out)
