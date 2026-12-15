@@ -10,7 +10,7 @@
       "name": "hr-core",
       "source": "./plugins/hr-core",
       "description": "Three read-only subagents (explorer, log-triage, security-reviewer), eight skills (seven manual-only), and a Bash secret-leak and git-safety guard.",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "category": "productivity",
       "keywords": [
         "claude-hr",
@@ -22,7 +22,7 @@
       "name": "hr-gates",
       "source": "./plugins/hr-gates",
       "description": "One end-of-turn hook: format changed files with the repo's own formatter, run the repo's trusted fast checks, metadata-only audit trail. Zero context cost.",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "category": "productivity",
       "keywords": [
         "claude-hr",
@@ -35,7 +35,7 @@
       "name": "hr-engineering",
       "source": "./plugins/hr-engineering",
       "description": "OPTIONAL (profile engineering). Opt-in engineering workflow: eight role agents, nine manual-only skills and nine hooks that stay silent until a project is enrolled with claude-hr-ctl eng enroll.",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "category": "productivity",
       "keywords": [
         "claude-hr",

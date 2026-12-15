@@ -14,13 +14,34 @@ from . import paths, procutil
 
 _B = r"(?<![\w.-])"  # path boundary: `.env` must start a path component, so `process.env` / `import.meta.env` don't match
 _SECRET_NAME = r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL)"
-_SECRET_FILE = (
-    rf"(?:{_B}\.env(?!\.(?:example|sample|template|dist)\b)(?:\.[\w-]+)?\b|"
-    r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|[\w.-]*(?:key|priv|secret)[\w.-]*\.pem\b|\.p12\b|\.pfx\b|"
+# The credential files: every alternative here is a fixed shape of its own, so one pass over the text finds them. The one that
+# has a gap (`<anything>key<anything>.pem`) is _pem_key_file().
+_SECRET_FILE = re.compile(
+    rf"(?i)(?:{_B}\.env(?!\.(?:example|sample|template|dist)\b)(?:\.[\w-]+)?\b|"
+    r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.p12\b|\.pfx\b|"
     r"\.aws[/\\]credentials|\.netrc|\.git-credentials|\.docker[/\\]config\.json|\.kube[/\\]config|"
     r"\.claude[/\\]\.credentials\.json|\.npmrc|\.config[/\\]gh[/\\]hosts\.yml|"
     r"\.ssh[/\\](?!config\b|known_hosts|authorized_keys|[\w.-]*\.pub\b)[\w.-]+)"
 )
+# `[\w.-]*(?:key|priv|secret)[\w.-]*\.pem\b` as one pattern costs the square of a long file name (every `key` of
+# `keykeykey...` runs to the end of the name and back). A run of `[\w.-]` that starts at a `key` and runs to the end of the name
+# is found once by _KEY_RUN, and the `.pem` is looked for inside that run only: each character is read a few times at most.
+# (Only the first `key` of a name counts: a later one has a part of the same name left to look in, never more.)
+_KEY_RUN = re.compile(r"(?:key|priv|secret)[\w.-]*", re.IGNORECASE)
+_PEM = re.compile(r"\.pem\b", re.IGNORECASE)
+
+
+def _pem_key_file(text: str, start: int, end: int) -> bool:
+    return any(
+        _PEM.search(text, run.start(), run.end()) for run in _KEY_RUN.finditer(text, start, end)
+    )
+
+
+def _secret_file(text: str, start: int, end: int) -> bool:
+    """Does a credential file name begin in text[start:end]?"""
+    return bool(_SECRET_FILE.search(text, start, end)) or _pem_key_file(text, start, end)
+
+
 # Programs that PRINT or EXFILTRATE a file. cp / mv / tar are deliberately absent: they put nothing in the transcript
 # and `cp .env.example .env` is a normal setup step.
 _READERS = (
@@ -28,40 +49,125 @@ _READERS = (
     r"column|paste|diff|vi|vim|nano|view|curl|wget|scp|rsync|nc|ncat|Invoke-WebRequest|Invoke-RestMethod|"
     r"git\s+(?:log|show|diff|cat-file))"
 )
-RULES: list[tuple[re.Pattern, str]] = [
-    (
-        re.compile(rf"(?ism)(?:^|[;&|(\s]){_READERS}\b[^\n;&|]*{_SECRET_FILE}"),
-        "reads a credential file",
-    ),
+# a reader is a word at the start of the text or after white space, `(` or one of ; & | (the old pattern consumed that character)
+_READER = re.compile(rf"(?i)(?<![^\s(;&|]){_READERS}\b")
+
+
+# The rules whose two parts have a gap between them (a program, then anything up to a credential: `head ... tail`) used to be
+# one regular expression with an open-ended gap: with a head repeated n times (`cat cat cat ...`) every head ran to the end of
+# the command looking for the tail, so the time grew with n squared (a command of 16 KB took 15 s, the hook's timeout is 10 s,
+# and a hook that is killed lets the command run). A gap is looked through ONCE, whichever head it started from: the heads
+# come in order of their ends, the first head of a stretch (the text up to the next separator) has the longest stretch left
+# of it, so a later head of the same stretch can find nothing the first did not. Reading the stretch costs its length; the
+# stretches are disjoint, so the whole costs the length of the command. What is asked about is the same as before.
+_STRETCH_END = re.compile(r"[\n;&|]")  # the gap of the old patterns was [^\n;&|]*
+_LINE_END = re.compile(r"\n")  # ... and [^\n]* for the keychain rule
+_REACH = 16  # a tail that starts with white space (`\s-t`) may use the line break that ends a stretch: it is read from here
+
+
+class _Gap:
+    """`head`, then without a separator in between (`end`: the pattern of the characters that end a stretch), a `tail`.
+
+    `heads(text)` yields the end of each head in ascending order, `tail(text, start, stop)` says whether a tail begins in
+    text[start:stop] (or at `stop`, the separator itself, when a tail may start with a line break)."""
+
+    __slots__ = ("end", "heads", "tail")
+
+    def __init__(self, heads, tail, end=_STRETCH_END):
+        self.heads, self.tail, self.end = heads, tail, end
+
+    def search(self, text: str) -> bool:
+        searched = -1  # the end of the stretch whose text a tail was looked for in last
+        for end_of_head in self.heads(text):
+            if end_of_head <= searched:
+                continue
+            found = self.end.search(text, end_of_head)
+            searched = found.start() if found else len(text)
+            if self.tail(text, end_of_head, searched):
+                return True
+        return False
+
+
+class _Test:
+    """A rule that is a function of the whole text, called like a pattern (`rule.search(text)`)."""
+
+    __slots__ = ("search",)
+
+    def __init__(self, search):
+        self.search = search
+
+
+def _ends(pattern: re.Pattern):
+    """The heads of a _Gap that are the matches of `pattern`."""
+
+    def heads(text: str):
+        for match in pattern.finditer(text):
+            yield match.end()
+
+    return heads
+
+
+def _tail(pattern: re.Pattern, reach: int = 0):
+    """A tail that is a match of `pattern` that begins in the stretch (and, with `reach`, at the separator that ends it)."""
+
+    def tail(text: str, start: int, stop: int) -> bool:
+        found = pattern.search(text, start, stop + reach)
+        return found is not None and found.start() <= stop
+
+    return tail
+
+
+_ECHO = re.compile(r"(?i)\b(?:echo|printf|Write-Output|Write-Host)\b")
+_SECRET_VAR = re.compile(rf"(?i)\$\{{?(?:env:)?\w*{_SECRET_NAME}")
+_GH_STATUS = re.compile(r"(?i)\bgh\s+auth\s+status\b")
+_SHOW_TOKEN = re.compile(r"(?i)\s-t\b|--show-token\b")
+_OP_READ = re.compile(r"(?i)\bop\s+(?:read|item\s+get)\b")
+_FIND_PASSWORD = re.compile(r"(?i)\bsecurity\s+find-(?:generic|internet)-password\b")
+_SHOW_PASSWORD = re.compile(r"(?i)\s-w\b")
+
+
+def _op_read(text: str) -> bool:
+    """`op read` / `op item get` with no pipe after it on its line (`| jq` / `| wc` is how it is used without showing the value).
+    Judged on the LAST such command of each line: a pipe after the last one is after all of them."""
+    line_end, last = -1, 0
+    for match in _OP_READ.finditer(text):
+        if match.end() > line_end:  # a new line: the one before is judged by its last command
+            if line_end >= 0 and text.find("|", last, line_end) < 0:
+                return True
+            line_end = text.find("\n", match.end())
+            if line_end < 0:
+                line_end = len(text)
+        last = match.end()
+    return line_end >= 0 and text.find("|", last, line_end) < 0
+
+
+# Every rule runs in time that grows with the length of the command, whatever its shape (tests/test_guard_timing.py pads
+# every one of them to 200 KB): a regular expression whose pieces are bounded (no `\s*` that can span lines from every
+# line start, no `\w*` run searched again from each of its letters), or a _Gap, or a test of its own. The hook has 10 s.
+RULES = [
+    (_Gap(_ends(_READER), _secret_file), "reads a credential file"),
     (
         re.compile(
-            r"(?ism)(?:^|[;&|(])\s*(?:env|printenv|set|export\s+-p|compgen\s+-e|Get-ChildItem\s+Env:|gci\s+Env:|dir\s+Env:)\s*(?:$|[;&|>])"
+            r"(?ism)(?:^|[;&|(])[^\S\n]*(?:env|printenv|set|export\s+-p|compgen\s+-e|Get-ChildItem\s+Env:|gci\s+Env:|dir\s+Env:)[^\S\n]*(?:$|[;&|>])"
         ),
         "dumps the whole environment",
     ),
     (
-        re.compile(rf"(?ism)(?:^|[;&|(])\s*printenv\s+\w*{_SECRET_NAME}"),
+        re.compile(rf"(?ism)(?:^|[;&|(])[^\S\n]*printenv\s+\w*{_SECRET_NAME}"),
         "prints a secret-looking variable",
     ),
     (re.compile(r"(?is)/proc/(?:self|\d+)/environ"), "reads process environment"),
+    (_Gap(_ends(_ECHO), _tail(_SECRET_VAR)), "prints a secret-looking variable"),
     (
-        re.compile(
-            rf"(?is)\b(?:echo|printf|Write-Output|Write-Host)\b[^\n;&|]*\$\{{?(?:env:)?\w*{_SECRET_NAME}\w*\}}?"
-        ),
-        "prints a secret-looking variable",
-    ),
-    (
-        re.compile(rf"(?ism)(?:^|[;&|(])\s*\$env:\w*{_SECRET_NAME}\w*\s*(?:$|[;&|])"),
+        # (the name is looked for in the word first, so that the word is read once, not once per place the name could end)
+        re.compile(rf"(?im)(?:^|[;&|(])[^\S\n]*\$env:(?=\w*{_SECRET_NAME})\w*[^\S\n]*(?:$|[;&|])"),
         "prints a secret-looking variable",
     ),
     (re.compile(r"(?is)\bgh\s+auth\s+token\b"), "prints the GitHub token"),
+    (_Gap(_ends(_GH_STATUS), _tail(_SHOW_TOKEN, _REACH)), "prints the GitHub token"),
+    (_Test(_op_read), "prints a 1Password secret"),
     (
-        re.compile(r"(?is)\bgh\s+auth\s+status\b[^\n;&|]*(?:\s-t\b|--show-token\b)"),
-        "prints the GitHub token",
-    ),
-    (re.compile(r"(?is)\bop\s+(?:read|item\s+get)\b(?![^\n]*\|)"), "prints a 1Password secret"),
-    (
-        re.compile(r"(?is)\bsecurity\s+find-(?:generic|internet)-password\b[^\n]*\s-w\b"),
+        _Gap(_ends(_FIND_PASSWORD), _tail(_SHOW_PASSWORD, _REACH), _LINE_END),
         "prints a keychain secret",
     ),
 ]
@@ -74,9 +180,56 @@ RULES: list[tuple[re.Pattern, str]] = [
 # `git` must be in command position (start of a command segment, optionally after VAR=x / sudo / time), so that
 # `echo git reset --hard` or a commit message that mentions it is not mistaken for the command itself.
 # Hook bypasses (--no-verify and its relatives) are judged by _hook_bypass() and by the pattern below, together.
-_GIT = r"(?:^|[;&|(])\s*(?:\w+=\S+\s+)*(?:(?:sudo|command|time|nohup)\s+)*git\b[^\n;&|]*?"
+#
+# The pattern that did this read `(?:^|[;&|(])\s*(?:\w+=\S+\s+)*(?:(?:sudo|command|time|nohup)\s+)*git\b[^\n;&|]*?\s--no-verify\b`,
+# and its time grew with the square of the length: `\s*` and `\s+` span line breaks from every line start, an assignment's
+# `\S+` runs to the next blank so every `;` inside a line of `x=;x=;x=;...` started a try that read it to the end, and the open
+# gap was searched again from every `git` that came after a `(`. It is now one pass over the words (_git_heads: where `git`
+# may stand) and one search of each stretch after it (_Gap, as for the credential rules), and it asks about the same commands.
+_WORD = re.compile(r"\n|\S+")  # a line break, or a run of characters that are not white space
+_STARTS_COMMAND = re.compile(r"[;&|(]")
+# `VAR=x`: a name, `=`, and a value of at least one character (whatever characters: `FOO=$(pwd)`, `A=b;c`)
+_ASSIGNMENT = re.compile(r"\w+=\S")
+_GIT_WORD = re.compile(r"git\b", re.IGNORECASE)
+_GIT_PREFIX = re.compile(r"(?:sudo|command|time|nohup)\Z", re.IGNORECASE)
 _PROTECTED = r"(?:main|master|trunk|release[\w./-]*|production|prod)"
-_NO_VERIFY_RE = re.compile(rf"(?ism){_GIT}\s--no-verify\b")
+
+
+def _prefix_state(word: str, at: int, before: int) -> int:
+    """What the rest of `word` from `at` leaves open after the state `before`: 2 = a command may begin (a `;`, or `VAR=x`
+    words, came last), 1 = only more sudo / command / time / nohup words and then git may follow, 0 = nothing."""
+    if at == len(word):
+        return 2
+    if before == 2 and _ASSIGNMENT.match(word, at):
+        return 2
+    return 1 if _GIT_PREFIX.match(word, at) else 0
+
+
+def _git_heads(text: str):
+    """The end of each `git` that stands where a command may begin, in ascending order: at the start of a line or after one of
+    `;&|(`, with only blanks, `VAR=x` words and then sudo / command / time / nohup words in front of it on its line. One pass:
+    a word is read once for the state the words before it left, and once more from after each `;&|(` inside it."""
+    state = 2  # the start of the text is the start of a line
+    for match in _WORD.finditer(text):
+        word = match.group()
+        if word == "\n":
+            state = 2
+            continue
+        base = match.start()
+        left = 0
+        if state:
+            if _GIT_WORD.match(word):
+                yield base + 3
+            left = _prefix_state(word, 0, state)
+        for mark in _STARTS_COMMAND.finditer(word):
+            at = mark.end()
+            if _GIT_WORD.match(word, at):
+                yield base + at + 3
+            left = max(left, _prefix_state(word, at, 2))
+        state = left
+
+
+_NO_VERIFY_RE = _Gap(_git_heads, _tail(re.compile(r"(?i)\s--no-verify\b"), _REACH))
 _NO_VERIFY_WHY = "skips the repository's git hooks (--no-verify)"
 _COMMIT_N_WHY = "skips the repository's git hooks (git commit -n)"
 _HOOKS_PATH_WHY = "redirects the repository's git hooks (core.hooksPath)"
@@ -263,22 +416,26 @@ def _nested_commands(words: list[str], start: int) -> list[str]:
         text = word.translate(_UNMASK)
         if "$(" in text or "`" in text:
             found += text.split("$(")[1:] + text.split("`")[1::2]
-    for j in range(
-        min(start, len(words))
-    ):  # `env -S 'git push --tags'`: the value of -S is a command line
-        if _program(words[j]) == "env":
-            for k in range(j + 1, min(start, len(words))):
-                option = words[k]
-                name = option.partition("=")[0]
-                if option == "-S" or (
-                    name.startswith("--") and _long_option(name, "--split-string", 4)
-                ):
-                    if "=" in option:
-                        found.append(option.partition("=")[2].translate(_UNMASK))
-                    elif k + 1 < len(words):
-                        found.append(words[k + 1].translate(_UNMASK))
-                elif option.startswith("-S") and not option.startswith("--") and len(option) > 2:
-                    found.append(option[2:].translate(_UNMASK))
+    # `env -S 'git push --tags'`: the value of -S is a command line. One pass over the words in front of the program: a word
+    # after an `env` is one of its options until the next word that is not an option (a pass per `env` was quadratic on a long
+    # run of `env env env ...`). Every word is read at most twice (as a value and as an attached `-Sx`), so there is no cap: a
+    # cap hides a later `env -S 'git push --tags'` behind sixteen fillers.
+    in_env = False
+    for k in range(min(start, len(words))):
+        option = words[k]
+        if _program(option) == "env":
+            in_env = True
+            continue
+        if not in_env:
+            continue
+        name = option.partition("=")[0]
+        if option == "-S" or (name.startswith("--") and _long_option(name, "--split-string", 4)):
+            if "=" in option:
+                found.append(option.partition("=")[2].translate(_UNMASK))
+            elif k + 1 < len(words):
+                found.append(words[k + 1].translate(_UNMASK))
+        elif option.startswith("-S") and not option.startswith("--") and len(option) > 2:
+            found.append(option[2:].translate(_UNMASK))
     if start < len(words):
         name = words[start].lower().rsplit("/", 1)[-1].removesuffix(".exe")
         if name == "eval":
@@ -446,18 +603,16 @@ def git_risk(command: str, tool: str = "") -> str | None:
     return None
 
 
-# The one regular expression that is left (the --no-verify backstop, used for the PowerShell tool and for a command the word
-# reader cannot parse) looks at a bounded amount of text: a command up to twice this is read whole, a longer one from its first
-# and its last _PATTERN_VIEW characters. The worst shape found (a line of `git push` followed by an open parenthesis repeated)
-# takes 0.5 s at this size and 7.8 s with a window of 16 KiB (the time grows with the square of the length), against a hook
-# timeout of 10 s: do not widen it without measuring that shape again.
-_PATTERN_VIEW = 4_096
-
-
+# The --no-verify backstop (_NO_VERIFY_RE, used for the PowerShell tool and for a command the word reader cannot parse) reads
+# a command whole up to _TOKEN_MAX, and a longer one from its first and its last _SCAN characters: the same rule as the word
+# reader. Until 0.5.2 it was one regular expression whose time grew with the square of the length (a line of `git push`
+# followed by an open parenthesis repeated took 0.5 s at 8 KiB and 7.8 s at 32 KiB, against a hook timeout of 10 s), so it
+# was held to the first and last 4 KiB of a command over 8 KiB and a `--no-verify` in the middle was not seen. It is linear
+# now (the worst shape found takes about 0.15 s on 64 KiB).
 def _views(command: str) -> tuple[str, ...]:
-    if len(command) <= 2 * _PATTERN_VIEW:
+    if len(command) <= _TOKEN_MAX:
         return (command,)
-    return command[:_PATTERN_VIEW], command[-_PATTERN_VIEW:]
+    return command[:_SCAN], command[-_SCAN:]
 
 
 def _no_verify_risk(command: str, tool: str) -> str | None:

@@ -68,6 +68,90 @@
     {
       "branch": "",
       "checkpoint": {
+        "at": 1797316425,
+        "files": {},
+        "fingerprint": "0ab8b7ba1d4ef5b947c9b6e0ca169637d39f01a47162f75928da0d0bf98928ed",
+        "head": "06f117039dc6a659fab17d4ed1d5dc0a03d53650",
+        "note": "start of the work item"
+      },
+      "checks": [],
+      "created": 1797316425,
+      "criteria": [
+        {
+          "key": "C1",
+          "kind": "test",
+          "req": "",
+          "text": "The repository suite passes on Windows and on Linux"
+        },
+        {
+          "key": "C2",
+          "kind": "acceptance",
+          "req": "",
+          "text": "Every CI job of the release pull request passes, each named"
+        },
+        {
+          "key": "C3",
+          "kind": "acceptance",
+          "req": "",
+          "text": "The annotated tag v0.5.2 points at the merge commit and was pushed alone"
+        }
+      ],
+      "delivery": {},
+      "events": [
+        {
+          "at": 1797316425,
+          "kind": "opened",
+          "note": "Release claude-hr 0.5.2: linear-time secret-guard rules, a backstop for --no-verify and a refreshed handoff",
+          "seq": 4
+        },
+        {
+          "at": 1797316454,
+          "kind": "next",
+          "note": "If tag v0.5.2 is absent: open the PR from release/0.5.2, wait for every CI job, merge, push the annotated tag alone; if it exists, cancel this item (released).",
+          "seq": 5
+        }
+      ],
+      "id": "R052",
+      "issue": "",
+      "next_step": "If tag v0.5.2 is absent: open the PR from release/0.5.2, wait for every CI job, merge, push the annotated tag alone; if it exists, cancel this item (released).",
+      "objective": "Release claude-hr 0.5.2: linear-time secret-guard rules, a backstop for --no-verify and a refreshed handoff",
+      "plan": "",
+      "pr": "",
+      "revision": 1,
+      "revisions": [
+        {
+          "at": 1797316425,
+          "criteria": [
+            {
+              "key": "C1",
+              "kind": "test",
+              "req": "",
+              "text": "The repository suite passes on Windows and on Linux"
+            },
+            {
+              "key": "C2",
+              "kind": "acceptance",
+              "req": "",
+              "text": "Every CI job of the release pull request passes, each named"
+            },
+            {
+              "key": "C3",
+              "kind": "acceptance",
+              "req": "",
+              "text": "The annotated tag v0.5.2 points at the merge commit and was pushed alone"
+            }
+          ],
+          "reason": "created",
+          "revision": 1
+        }
+      ],
+      "state": "active",
+      "tree_label": ".",
+      "updated": 1797316454
+    },
+    {
+      "branch": "",
+      "checkpoint": {
         "at": 1797148544,
         "files": {
           ".claude-plugin/marketplace.json": "e822331ec21be1b451fdc531c8463b777cea2ff1",
@@ -230,6 +314,12 @@
           "kind": "revised",
           "note": "the owner authorized publication on 2026-12-14: the pull request and its merge; the tag and any VM rollout remain a separate decision (plan K4 supersedes K3)",
           "seq": 2
+        },
+        {
+          "at": 1797316423,
+          "kind": "cancelled",
+          "note": "completed, not abandoned: pull request 14 was merged as 0078d35 and the tag v0.4.0 pushed; the ledger has no done state; the open live items L1 to L7 stay in the plan",
+          "seq": 3
         }
       ],
       "id": "V9",
@@ -303,9 +393,9 @@
           "revision": 2
         }
       ],
-      "state": "active",
+      "state": "cancelled",
       "tree_label": ".",
-      "updated": 1797218022
+      "updated": 1797316423
     }
   ]
 }
