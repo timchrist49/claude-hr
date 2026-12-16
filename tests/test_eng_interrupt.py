@@ -358,6 +358,17 @@ def test_the_pick_of_eng_resume_attaches_the_next_session_that_speaks(tmp_path):
     assert current_item(top, "z") == "A1"
 
 
+def test_the_newest_attachment_wins_even_inside_the_same_second(tmp_path):
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        led.attach_session("s1", "B2", "auto")
+        led.attach_session("s1", "A1", "picked")  # same second, and A1 is listed before B2
+    assert current_item(top, "s1") == "A1"
+    with Ledger.open(top) as led:
+        led.attach_session("s1", "B2", "picked")
+    assert current_item(top, "s1") == "B2"
+
+
 def test_a_stale_or_forged_pick_attaches_nothing(tmp_path):
     top = two_items(tmp_path)
     with Ledger.open(top) as led:
