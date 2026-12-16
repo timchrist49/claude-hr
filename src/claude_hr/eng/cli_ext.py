@@ -468,12 +468,65 @@ def _sync_open(args: Any, *, ledger_required: bool = True) -> _Sync:
     if remote is None:
         from .remote import GhRemote
 
-        remote = GhRemote(repo)
+        remote = GhRemote(repo, required=cfg.github_required_checks)
     origin = gitx.github_repo(ctx.top)
     sync.check_binding(remote, repo, origin)
     led = _C.open_ledger(ctx) if ledger_required else _ledger_if_any(ctx)
     store = LedgerSyncStore(led) if led is not None else None
     return _Sync(ctx, cfg, led, store, remote, repo, origin)
+
+
+_MILESTONE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ :/-]{0,59}\Z")
+
+
+def _milestone(args: Any) -> str:
+    """The `--milestone NAME` of a GitHub-writing command ("" when not given): a short name, recorded on the write event and
+    shown in the record body."""
+    text = str(getattr(args, "milestone", None) or "").strip()
+    if text and not _MILESTONE.match(text):
+        raise EngError(
+            f"not a milestone name: {_short(text, 40)!r}",
+            code="bad-milestone",
+            hint="up to 60 letters, digits, spaces and . _ : / - (for example pr-ready)",
+        )
+    return text
+
+
+def _need_write(s: _Sync) -> None:
+    """Refuse a write to GitHub when the project says `[github] write = false` (a read, `ci`, `sync status` and `pull`, is
+    always allowed)."""
+    if not s.cfg.github_write:
+        raise EngError(
+            "writing to GitHub is switched off for this project: [github] write = false",
+            code="sync-write-off",
+            hint="`sync status`, `sync pull` and `ci` still read; set write = true under [github] in "
+            ".claude/hr-eng.toml (an edit reviewed like code) to let `sync push`, `replay`, `resolve` and `discover` write",
+        )
+
+
+_WROTE = re.compile(r":(?:create|update|overwrite) #")
+
+
+def _write_event(s: _Sync, work_id: str, what: str, milestone: str, actions: list[str]) -> None:
+    """One ledger event for a command that wrote to GitHub: what it did and the milestone it was authorized for."""
+    if s.led is None or not any(_WROTE.search(a) for a in actions):
+        return
+    s.led.event(
+        work_id,
+        "github-write",
+        _short(
+            f"{what}" + (f" at {milestone}" if milestone else "") + ": " + "; ".join(actions), 300
+        ),
+        {"milestone": milestone, "actions": list(actions)},
+    )
+
+
+def _delivery_inputs(s: _Sync, base: str, top: Path) -> tuple[tuple[str, ...], str, Any]:
+    """(required check names, where they came from, the tag finder) for the delivery facts of a commit on `base`."""
+    from . import sync
+
+    names, source = sync.required_checks_for(s.remote, s.cfg.github_required_checks, base)
+    return names, source, lambda sha: sync.git_release_tags(top, sha, base)
 
 
 def _sync_items(s: _Sync, work_id: str | None) -> list[dict]:
@@ -487,11 +540,12 @@ def _item_top(s: _Sync, item: dict) -> Path:
 
 
 def _store_delivery(led: Any, work_id: str, facts: dict, *, source: str = "github") -> list[str]:
-    """Write the delivery facts that changed (candidate, ci, merge) as ledger rows. Release and deployment come from a person.
-    An unknown fact (GitHub unreachable) never replaces one that is known. Returns the stages written."""
+    """Write the delivery facts that changed (candidate, ci, merge, and release and deploy when a tag or a GitHub deployment
+    says so) as ledger rows. A stage nothing says stays as it is. An unknown fact (GitHub unreachable) never replaces one
+    that is known. Returns the stages written."""
     have = led.delivery(work_id)
     written: list[str] = []
-    for stage in ("candidate", "ci", "merge"):
+    for stage in ("candidate", "ci", "merge", "release", "deploy"):
         fact = facts.get(stage)
         if not isinstance(fact, dict):
             continue
@@ -692,7 +746,9 @@ def sync_status(args: Any) -> int:
         return 1 if conflicts else 0
 
 
-def _push_item(s: _Sync, item: dict, *, create_pr: bool, base: str) -> tuple[Any, str]:
+def _push_item(
+    s: _Sync, item: dict, *, create_pr: bool, base: str, milestone: str = ""
+) -> tuple[Any, str]:
     from . import gitx, sync
 
     top = _item_top(s, item)
@@ -709,6 +765,7 @@ def _push_item(s: _Sync, item: dict, *, create_pr: bool, base: str) -> tuple[Any
             code="no-branch",
             hint="work on a feature branch, push it, and run `sync push --create-pr` there",
         )
+    required, _source, tags_for = _delivery_inputs(s, base, top)
     result = sync.sync_work(
         s.remote,
         s.store,
@@ -723,7 +780,11 @@ def _push_item(s: _Sync, item: dict, *, create_pr: bool, base: str) -> tuple[Any
         head=head,
         base=base,
         now=_now(),
+        required_checks=required,
+        tags_for=tags_for,
+        milestone=milestone,
     )
+    _write_event(s, item["id"], "sync push", milestone, result.actions)
     if not result.queued:
         # a write that was already done (same revision, same text) never looks at the remote: look for a person's edit
         for c in _record_drift(s, item):
@@ -762,7 +823,9 @@ def _finish_sync(s: _Sync, outcomes: list[tuple[dict, Any, str]]) -> None:
 
 
 def sync_push(args: Any) -> int:
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
         items = _sync_items(s, args.work)
         if not items:
             _C.emit(s.ctx, {"work": []}, "no open work item here: nothing to synchronize")
@@ -771,7 +834,9 @@ def sync_push(args: Any) -> int:
         lines: list[str] = []
         bad = False
         for item in items:
-            res, head = _push_item(s, item, create_pr=args.create_pr, base=args.base)
+            res, head = _push_item(
+                s, item, create_pr=args.create_pr, base=args.base, milestone=milestone
+            )
             _finish_sync(
                 s, [(item, res, head)]
             )  # one item at a time: a refusal on the next keeps what this one learned
@@ -789,12 +854,17 @@ def sync_push(args: Any) -> int:
 def sync_replay(args: Any) -> int:
     from . import sync
 
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
+        queued_for = sorted({e["work"] for e in s.led.sync_rows(("pending", "failed"))})
         res = sync.replay(
             s.remote, s.store, binding_repo=s.binding, origin_repo=s.origin, now=_now()
         )
         ids = sorted({entry["work"] for entry in s.led.sync_rows()})
         _mirror_links(s, ids)
+        for work_id in queued_for:
+            _write_event(s, work_id, "sync replay", milestone, res.actions)
         lines = ["; ".join(res.actions) if res.actions else "nothing was queued"]
         lines += [_conflict_line(c.get("work", ""), c) for c in res.conflicts]
         lines += [f"ERROR {e}" for e in res.errors]
@@ -842,7 +912,12 @@ def sync_pull(args: Any) -> int:
                 lines.append(f"{item['id']}: {note}: nothing was read")
                 continue
             drift = _drift(s, item, link, issue, pr)
-            facts = sync.delivery_facts(s.remote, pr, s.led.delivery(item["id"]))
+            required, _source, tags_for = _delivery_inputs(
+                s, pr.base if pr is not None else "", _item_top(s, item)
+            )
+            facts = sync.delivery_facts(
+                s.remote, pr, s.led.delivery(item["id"]), required, tags_for
+            )
             written = _store_delivery(s.led, item["id"], facts)
             state = ", ".join(
                 f"{name} #{rec.number} {rec.state}"
@@ -897,7 +972,9 @@ def _close_conflict_rows(s: _Sync, work_id: str) -> None:
 def sync_resolve(args: Any) -> int:
     from . import sync
 
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
         item = s.led.get(args.id)
         top = _item_top(s, item)
         _record_drift(s, item)
@@ -933,6 +1010,7 @@ def sync_resolve(args: Any) -> int:
             ) from None
         _mirror_links(s, [args.id])
         _close_conflict_rows(s, args.id)
+        _write_event(s, args.id, "sync resolve", milestone, res.actions)
         lines = ["; ".join(res.actions) if res.actions else "nothing changed"]
         lines += [_conflict_line(args.id, c) for c in res.conflicts]
         _C.emit(s.ctx, res.to_dict(), lines)
@@ -942,7 +1020,9 @@ def sync_resolve(args: Any) -> int:
 def sync_discover(args: Any) -> int:
     from . import sync
 
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
         issue = sync.discover(
             s.remote,
             s.store,
@@ -960,7 +1040,10 @@ def sync_discover(args: Any) -> int:
             _C.emit(s.ctx, {"issue": None, "queued": True}, lines)
             return 0
         s.led.event(
-            args.id, "discovery", _short(f"out-of-scope issue #{issue.number}: {args.title}", 300)
+            args.id,
+            "discovery",
+            _short(f"out-of-scope issue #{issue.number}: {args.title}", 300),
+            {"milestone": milestone} if milestone else None,
         )
         lines = [
             f"out-of-scope issue #{issue.number} {issue.url}".rstrip(),
@@ -1005,8 +1088,13 @@ def ci_command(args: Any) -> int:
                 pr = s.remote.find_pr(branch)
             except (Offline, RemoteError):
                 pr = None
+        required, source, tags_for = _delivery_inputs(s, pr.base if pr is not None else "", top)
         facts = sync.delivery_facts(
-            s.remote, pr, {"candidate": {"ref": sha, "state": "recorded", "detail": branch}}
+            s.remote,
+            pr,
+            {"candidate": {"ref": sha, "state": "recorded", "detail": branch}},
+            required,
+            tags_for,
         )
         stored: dict[str, list[str]] = {}
         for item in items:
@@ -1016,14 +1104,63 @@ def ci_command(args: Any) -> int:
             f"commit {sha[:12]}" + (f" on {branch}" if branch else ""),
             f"ci: {ci.get('state', 'unknown')}"
             + (f" ({ci['detail']})" if ci.get("detail") else ""),
+            "required checks: "
+            + (f"{', '.join(required)} ({source})" if required else "none known"),
             _delivery_line(facts),
         ]
         if items:
             lines.append("stored in the ledger for " + ", ".join(i["id"] for i in items))
         else:
             lines.append("no open work item here: nothing was stored")
-        _C.emit(s.ctx, {"commit": sha, "delivery": facts, "stored": stored}, lines)
+        report = {
+            "commit": sha,
+            "delivery": facts,
+            "stored": stored,
+            "required_checks": list(required),
+            "required_source": source,
+        }
+        _C.emit(s.ctx, report, lines)
         return 1 if ci.get("state") == "failure" else 0
+
+
+def delivery_show(args: Any) -> int:
+    """The five delivery stages of each open work item as the ledger holds them (read-only, no GitHub call): a stage
+    nothing has recorded is absent, never guessed."""
+    from .model import DELIVERY_STAGES
+
+    ctx = _ctx(args)
+    _C.require_enrolled(ctx)
+    led = _ledger_if_any(ctx)
+    if led is None:
+        raise EngError("no engineering ledger in this clone", code="no-ledger")
+    with contextlib.closing(led):
+        ids = (
+            [led.get(args.work)["id"]]
+            if args.work
+            else [i["id"] for i in led.list_work(states=WORK_STATES, here_only=True)]
+        )
+        rows: list[dict] = []
+        lines: list[str] = []
+        for work_id in ids:
+            have = led.delivery(work_id)
+            rows.append(
+                {"id": work_id, "delivery": {k: have[k] for k in DELIVERY_STAGES if k in have}}
+            )
+            lines.append(work_id)
+            for stage in DELIVERY_STAGES:
+                fact = have.get(stage)
+                if fact is None:
+                    lines.append(f"  {stage}: -")
+                    continue
+                extra = " ".join(x for x in (fact.get("ref"), f"[{fact.get('source', '')}]") if x)
+                lines.append(
+                    f"  {stage}: {fact.get('state', '?')} {extra}".rstrip()
+                    + (f" ({fact['detail']})" if fact.get("detail") else "")
+                )
+        if not ids:
+            lines.append("no open work item here")
+        _C.emit(ctx, {"work": rows}, lines)
+        return 0
 
 
 def _register_sync(sub: Any) -> None:
@@ -1050,6 +1187,7 @@ def _register_sync(sub: Any) -> None:
     p.add_argument(
         "--base", default="main", metavar="BRANCH", help="the pull request's base (default main)"
     )
+    _milestone_arg(p)
     p = _leaf(
         inner,
         "pull",
@@ -1057,23 +1195,45 @@ def _register_sync(sub: Any) -> None:
         "read the linked records and CI into the ledger; writes nothing to GitHub",
     )
     p.add_argument("--work", metavar="ID")
-    _leaf(
+    p = _leaf(
         inner,
         "replay",
         sync_replay,
         "retry the writes that were queued while GitHub was unreachable",
     )
+    _milestone_arg(p)
     p = _leaf(
         inner, "resolve", sync_resolve, "settle a conflict: keep the person's edit or overwrite it"
     )
     p.add_argument("id", metavar="ID", help="the work item")
     p.add_argument("--take", required=True, choices=("local", "remote"))
+    _milestone_arg(p)
     p = _leaf(inner, "discover", sync_discover, "file an out-of-scope finding as its own issue")
+    _milestone_arg(p)
     p.add_argument("id", metavar="ID", help="the work item it was found during")
     p.add_argument("--title", required=True)
     p.add_argument("--body", default="", help="what was found")
     p = _leaf(sub, "ci", ci_command, "read the CI state of HEAD and store it as delivery facts")
     p.add_argument("--work", metavar="ID")
+    delivery = _group(
+        sub,
+        "delivery",
+        "the candidate, CI, merge, release and deployment states of a work item, kept apart",
+    )
+    p = _leaf(
+        delivery, "show", delivery_show, "what the ledger holds for each stage (no GitHub call)"
+    )
+    p.add_argument(
+        "--work", metavar="ID", help="only this work item (default: every open one here)"
+    )
+
+
+def _milestone_arg(parser: Any) -> None:
+    parser.add_argument(
+        "--milestone",
+        metavar="NAME",
+        help="the milestone this GitHub write is authorized for: recorded on the write event and shown in the record",
+    )
 
 
 # ---- review ---------------------------------------------------------------------------------------------------------------
