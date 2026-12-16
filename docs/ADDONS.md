@@ -55,6 +55,12 @@ quality*, not popularity.
 | **Model-judged Stop hooks** (prompt / agent hooks) | Add a model call or up to 50 subagent turns per turn; `/goal` already covers per-task model-judged completion |
 | **Unattended LLM routines** (scheduled `claude -p` maintenance) | Deferred, not rejected: needs a stored credential, shares the subscription window with interactive work, and no public per-run cost exists. Deterministic maintenance (Dependabot through `init-repo`, the existing weekly `maintain` job) ships; revisit after a measured pilot |
 
+## Projects the engineering workflow drew on
+The idea behind `eng tidy` (a short entry file, a reviewed move map) comes from ICM Architect (MIT); two agents (`requirements-analyst`, `plan-reviewer`)
+take the roles of two agents of Oh-My-OpenAgent in original wording, with no upstream text or code. ast-grep, Understand Anything, Claude Octopus,
+Playwright, actionlint and Semgrep are not shipped. The decision, the licence position and what was not compared are in
+[0004](decisions/0004-integrations-and-attribution.md).
+
 ## Workflows (opt-in)
 `claude-hr-ctl workflows install` copies `hr-review-changes` and `hr-plan-execute` into the project's `.claude/workflows/`. `hr-review-changes` reviews the diff on up to five dimensions, then has skeptics try to refute every finding (majority-refute drops it) and reports what survives; anything it could not check is logged, never silently dropped. Cost is typically 10-40 agents per run and up to about 85 with the defaults (`hr-plan-execute` is capped at about 25), so neither is part of any default flow. Plugins cannot ship workflows, hence the separate installer.
 
