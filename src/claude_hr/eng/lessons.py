@@ -24,17 +24,23 @@ This module never edits a recipe, hook, permission, agent or skill file: a lesso
 own change, or share itself. Similarity, contradiction and owner detection are word-level heuristics that flag for a person:
 they never decide.
 
+Approval is proved by the lesson's own file: `promote` writes a `promotion` record (who, when, trials, a digest of the
+procedure) and a Log line, and a file that says `status: approved` without a consistent record, or whose text changed
+after promotion, is read as a candidate (see `approval_problem`; `curate` lists it and seals lessons promoted by 0.7.0).
+A saved specialist draft is qualified by a stored record and placed only by `activate_specialist`.
+
 Hook-safe: `search` and `find_lessons` never raise. Everything else raises `EngError` with a code (`unsafe-store`,
 `self-approval`, `unauthorized`, `exists`, `not-found`, `bad-status`, ...) when it refuses.
 
 Public entry points: `LessonStore` (capture, get, list, record_trial, promote, reject, search, record_use, correct,
-archive, restore, revert, share, curate, save_specialist), `find_lessons`, `choose_form`, `proposal_text`,
-`draft_specialist`, `render_agent_md`, `qualify_specialist`, `owner_needs`, `render_matches`, `parse_lesson`,
-`render_lesson`.
+archive, restore, revert, share, curate, save_specialist, record_qualification, specialists, activate_specialist),
+`find_lessons`, `milestone_flags`, `choose_form`, `proposal_text`, `existing_skills`, `match_skill`, `draft_specialist`,
+`render_agent_md`, `qualify_specialist`, `owner_needs`, `render_matches`, `parse_lesson`, `render_lesson`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -56,7 +62,11 @@ KINDS = ("regression", "decision", "procedure", "verification")
 FORMS = ("regression-test", "decision-record", "lesson", "skill-proposal")
 TRIAL_CASES = ("second-task", "counterexample")
 USE_OUTCOMES = ("helped", "no-effect", "harmful")
-FINDING_KINDS = ("duplicate", "contradiction", "stale")
+UNPROMOTED = (
+    "unpromoted approval"  # the file says approved but carries no promotion record of its own
+)
+CHANGED = "changed after promotion"  # it has one, but the procedure was edited after it was written
+FINDING_KINDS = ("duplicate", "contradiction", "stale", UNPROMOTED, CHANGED)
 SECTIONS = (
     "Symptom",
     "Failed approach",
@@ -493,6 +503,9 @@ class Lesson:
     archived: dict[str, Any] | None = (
         None  # set while archived: what restore() needs to undo the archive exactly
     )
+    promotion: dict[str, Any] | None = (
+        None  # who approved it, when, after which trials, and the digest of the content that was approved
+    )
     extra: dict[str, str] = field(
         default_factory=dict
     )  # front matter keys we do not know: kept, never dropped
@@ -500,6 +513,12 @@ class Lesson:
     preamble: str = ""
     path: Path | None = field(default=None, compare=False)
     where: str = field(default="project", compare=False)  # which store it was read from
+    unsealed: str = field(
+        default="", compare=False
+    )  # UNPROMOTED | CHANGED: read as approved, demoted to candidate
+    legacy: bool = field(
+        default=False, compare=False
+    )  # approved by 0.7.0: a Log line only, no record yet
 
     # ---- the sections, by name
     @property
@@ -578,6 +597,7 @@ class Lesson:
             "supersedes": list(self.supersedes),
             "sections": dict(self.sections),
             "path": str(self.path) if self.path else "",
+            **({"unsealed": self.unsealed} if self.unsealed else {}),
         }
 
 
@@ -665,7 +685,7 @@ class Finding:
 _FM_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
 _SECTION_LINE = re.compile(r"^## (.+?)\s*$")
 _CANON = {name.casefold(): name for name in SECTIONS}
-_KNOWN_KEYS = "id title status scope client kind triggers created updated uses helped supersedes archived".split()
+_KNOWN_KEYS = "id title status scope client kind triggers created updated uses helped supersedes archived promotion".split()
 
 
 def _json(value: Any) -> str:
@@ -739,6 +759,12 @@ def parse_lesson(text: str, *, name: str = "") -> Lesson:
         raise EngError("supersedes must be a list of lesson ids", code="bad-lesson")
     if archived is not None and not isinstance(archived, dict):
         raise EngError("archived must be an object", code="bad-lesson")
+    try:
+        promotion = parsed("promotion", None)
+    except EngError:
+        promotion = {}  # unreadable: an approval without a usable record, which approval_problem() reports
+    if promotion is not None and not isinstance(promotion, dict):
+        promotion = {}
     lesson = Lesson(
         id=lesson_id,
         title=title,
@@ -753,6 +779,7 @@ def parse_lesson(text: str, *, name: str = "") -> Lesson:
         helped=number("helped"),
         supersedes=[s for s in supersedes if _ID.match(s)],
         archived=archived,
+        promotion=promotion,
         extra={k: v for k, v in raw.items() if k not in _KNOWN_KEYS},
     )
     chunks: dict[str, list[str]] = {name: [] for name in SECTIONS}
@@ -801,6 +828,10 @@ def render_lesson(lesson: Lesson) -> str:
     ]
     if lesson.archived is not None:
         front.append(("archived", json.dumps(lesson.archived, ensure_ascii=False, sort_keys=True)))
+    if lesson.promotion is not None:
+        front.append(
+            ("promotion", json.dumps(lesson.promotion, ensure_ascii=False, sort_keys=True))
+        )
     front.extend(lesson.extra.items())
     out = [
         "---",
@@ -824,6 +855,82 @@ def render_lesson(lesson: Lesson) -> str:
             out.append(body.strip("\n"))
         out.append("")
     return "\n".join(out)
+
+
+# ---- the promotion record -------------------------------------------------------------------------------------------
+# `status: approved` in a Markdown file proves nothing: anyone who can edit the file can type it. A lesson counts as
+# approved (retrieved, named at SessionStart) only when its own file also carries the record `promote` writes: who, when,
+# the trials that passed, and a digest of what was approved (title, kind, triggers, symptom, failed approach, procedure,
+# applies, does not apply; not the trials, evidence, corrections or Log). The record is in the front matter and not only
+# in the Log because the Log is trimmed to its newest lines. Limit: the digest is not a signature. An editor who can also
+# recompute it can forge a record; what stops that is the permission prompt on `promote` and on edits to the lessons folder.
+_SEALED_SECTIONS = ("Symptom", "Failed approach", "Procedure", "Applies", "Does not apply")
+_PROMOTER = re.compile(
+    r"^- (\S+) (?:promoted by|shared \((?:client|shared)\) authorized by) "
+    r"(.+?)(?= \(trials passed|\Z| as guidance only)"
+)
+
+
+_DEMOTED = re.compile(
+    r"^- \S+ (?:back to candidate|reverted to candidate|rejected:|restored from archive/)"
+)
+
+
+def content_digest(lesson: Lesson) -> str:
+    """SHA-256 (hex) of what a promotion approves: the procedure and where it fires, not its history."""
+    body = [
+        lesson.title,
+        lesson.kind,
+        lesson.triggers["paths"],
+        lesson.triggers["keywords"],
+        [lesson.sections.get(name, "").strip() for name in _SEALED_SECTIONS],
+    ]
+    return hashlib.sha256(json.dumps(body, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def promotion_record(lesson: Lesson, who: str, stamp: str) -> dict[str, Any]:
+    passed = sorted({t.case for t in lesson.trials if t.passed}, key=TRIAL_CASES.index)
+    return {"by": who, "at": stamp, "trials": passed, "digest": content_digest(lesson)}
+
+
+def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
+    """(person, stamp) of the newest Log line a 0.7.0 promote (or a share) wrote, when the person is a person."""
+    for line in reversed(lesson.sections["Log"].split("\n")):
+        if _DEMOTED.match(line):
+            return None  # demoted after it was promoted: the promotion no longer stands
+        m = _PROMOTER.match(line)
+        if m:
+            try:
+                return _person(m.group(2), "approver", "self-approval"), m.group(1)
+            except EngError:
+                return None
+    return None
+
+
+def approval_problem(lesson: Lesson) -> str:
+    """ "" when the lesson may be treated as approved; else UNPROMOTED or CHANGED (it is then a candidate).
+
+    A lesson promoted by 0.7.0 has only the Log line: it is accepted (`lesson.legacy`) until `curate` seals it.
+    """
+    if lesson.status != "approved":
+        return ""
+    rec = lesson.promotion
+    if rec is None:
+        lesson.legacy = _log_promoter(lesson) is not None
+        return "" if lesson.legacy else UNPROMOTED
+    try:
+        who = _person(rec.get("by"), "approver", "self-approval")
+    except EngError:
+        return UNPROMOTED
+    if not (isinstance(rec.get("at"), str) and rec["at"] and isinstance(rec.get("trials"), list)):
+        return UNPROMOTED
+    log = lesson.sections["Log"].split("\n")
+    named = re.compile(
+        r"^- \S+ (?:promoted by|shared \(\w+\) authorized by) " + re.escape(who) + r"(?: |\Z)"
+    )
+    if len(log) < MAX_LOG_LINES and not any(named.match(line) for line in log):
+        return UNPROMOTED  # the record and the Log must agree (a trimmed Log, at its cap, is not held against it)
+    return "" if rec.get("digest") == content_digest(lesson) else CHANGED
 
 
 # ---- who has to decide ----------------------------------------------------------------------------------------------
@@ -1140,8 +1247,146 @@ def _or_none(text: str) -> str:
     return text.strip() if text.strip() else "(none recorded)"
 
 
-def proposal_text(lesson: Lesson, form: str) -> str:
-    """The proposal for a form as Markdown, for the caller to write wherever its owner reviews it (this module writes none)."""
+@dataclass(frozen=True)
+class SkillRef:
+    """An existing skill or agent: its name and description only (what a person reads to decide whether it is the same)."""
+
+    kind: str  # skill | agent
+    name: str
+    description: str
+    where: str  # "project", or the id of the plugin that ships it
+
+
+MAX_SKILLS = 400
+_FRONT_KEY = re.compile(r"^(name|description):[ \t]*(.*)$")
+
+
+def _front_fields(path: Path) -> dict[str, str]:
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(8192).decode("utf-8", "replace").replace("\r\n", "\n")
+    except OSError:
+        return {}
+    lines = head.split("\n")
+    if lines[0].rstrip() != "---":
+        return {}
+    found: dict[str, str] = {}
+    for line in lines[1:]:
+        if line.rstrip() == "---":
+            break
+        m = _FRONT_KEY.match(line)
+        if m:
+            found[m.group(1)] = " ".join(m.group(2).strip().strip("\"'").split())
+    return found
+
+
+def _skill_files(base: Path, source: str) -> list[SkillRef]:
+    """(kind, fallback name, file) of every skill folder and agent file under `base`, read for name and description."""
+    files: list[tuple[str, str, Path]] = []
+    for kind, folder in (("skill", "skills"), ("agent", "agents")):
+        try:
+            with os.scandir(base / folder) as entries:
+                for e in entries:
+                    if kind == "skill" and e.is_dir(follow_symlinks=False):
+                        files.append((kind, e.name, Path(e.path) / "SKILL.md"))
+                    elif kind == "agent" and e.name.endswith(".md"):
+                        files.append((kind, e.name[:-3], Path(e.path)))
+        except OSError:
+            pass
+    out = []
+    for kind, fallback, file in sorted(files):
+        if file.is_file() and not file.is_symlink():
+            fields = _front_fields(file)
+            out.append(
+                SkillRef(
+                    kind,
+                    fields.get("name") or fallback,
+                    short(fields.get("description", ""), 300),
+                    source,
+                )
+            )
+    return out
+
+
+def existing_skills(
+    project_dir: str | os.PathLike[str], config_dir: str | os.PathLike[str] | None = None
+) -> list[SkillRef]:
+    """The skills and agents that already exist: the project's `.claude/skills` and `.claude/agents`, and those of the
+    plugins the user's `settings.json` under `config_dir` enables. Read-only, names and descriptions only, bounded, and
+    never raises (a problem gives what was found so far)."""
+    found = _skill_files(Path(project_dir) / ".claude", "project")
+    try:
+        if config_dir is not None:
+            root = Path(os.path.realpath(config_dir))
+            settings = json.loads((root / "settings.json").read_bytes().decode("utf-8"))
+            installed = {}
+            try:
+                data = json.loads(
+                    (root / "plugins" / "installed_plugins.json").read_bytes().decode("utf-8")
+                )
+                installed = data.get("plugins", data) if isinstance(data, dict) else {}
+            except (OSError, ValueError):
+                pass
+            for pid, on in sorted((settings.get("enabledPlugins") or {}).items()):
+                if not on or not isinstance(pid, str):
+                    continue
+                name, _, market = pid.partition("@")
+                entries = installed.get(pid)
+                places = [
+                    Path(str(e["installPath"]))
+                    for e in (entries if isinstance(entries, list) else [entries])
+                    if isinstance(e, dict) and e.get("installPath")
+                ]
+                if not places and market and _ID.match(name) and _ID.match(market):
+                    versions = root / "plugins" / "cache" / market / name
+                    places = (
+                        sorted(p for p in versions.iterdir() if p.is_dir())[-1:]
+                        if versions.is_dir()
+                        else []
+                    )
+                for place in places:
+                    real = Path(os.path.realpath(place))
+                    if _within(
+                        real, root
+                    ):  # a path read from a file stays inside the Claude config folder
+                        found += _skill_files(real, pid)
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return found[:MAX_SKILLS]
+
+
+def match_skill(lesson: Lesson, skills: Sequence[SkillRef]) -> SkillRef | None:
+    """The existing skill or agent that already covers this lesson, or None. Close means: the title's words are (nearly)
+    the name's words, or at least three of them and 60% of them appear in the name and description. A heuristic that
+    flags for the owner; it never decides."""
+    title = _content(lesson.title)
+    best: tuple[float, SkillRef] | None = None
+    for ref in skills:
+        name = _content(ref.name)
+        shared = title & (name | _content(ref.description))
+        score = max(
+            _jaccard(title, name), len(shared) / len(title) if title and len(shared) >= 3 else 0.0
+        )
+        if score >= TITLE_SIMILARITY and (best is None or score > best[0]):
+            best = (score, ref)
+    return best[1] if best else None
+
+
+def lesson_form(lesson: Lesson) -> str:
+    """The form `capture` advised for this lesson (a procedure that asks for authority goes to its owner as a skill proposal)."""
+    form = choose_form(lesson.kind)
+    return (
+        "skill-proposal"
+        if form == "lesson" and owner_needs(lesson.kind, lesson.procedure)
+        else form
+    )
+
+
+def proposal_text(lesson: Lesson, form: str, *, skills: Sequence[SkillRef] = ()) -> str:
+    """The proposal for a form as Markdown, for the caller to write wherever its owner reviews it (this module writes none).
+
+    For `skill-proposal`, `skills` (see `existing_skills`) is searched first: when one of them already covers the lesson
+    the text is a patch proposal for that named skill or agent, not a new one."""
     if form not in FORMS:
         raise EngError(f"unknown form {form!r}", code="bad-form", hint=f"one of {', '.join(FORMS)}")
     refs = lesson.evidence
@@ -1184,6 +1429,23 @@ def proposal_text(lesson: Lesson, form: str) -> str:
             f"- Applies: {_or_none(lesson.applies)}\n"
             f"- Does not apply: {_or_none(lesson.does_not_apply)}\n"
             f"- Evidence: {', '.join(refs) if refs else '(none recorded)'}\n"
+        )
+    close = match_skill(lesson, skills)
+    if close is not None:
+        return (
+            f"# Patch proposal for the existing {close.kind} `{close.name}`: {lesson.title}\n\n"
+            f"Source: lesson `{lesson.id}` ({lesson.kind}, {lesson.status}). A close {close.kind} exists ({close.where}), "
+            f"so this updates it instead of adding another. Its owner decides: this module never writes into a skills "
+            f"or agents folder.\n\n"
+            f"## Existing {close.kind} (name and description as its file gives them)\n\n"
+            f"- Name: `{close.name}`\n- Description: {_or_none(close.description)}\n\n"
+            f"## Why\n\n{_or_none(lesson.symptom)}\n\nTried first and failed: {_or_none(lesson.failed_approach)}\n\n"
+            f"## Add to `{close.name}`\n\n```markdown\n{_or_none(lesson.procedure)}\n\n"
+            f"Does not apply: {_or_none(lesson.does_not_apply)}\n```\n\n"
+            f"## Evidence\n\n{_bullets(refs) if refs else '- (none recorded)'}\n\n"
+            f"## For the owner\n\n- [ ] the addition belongs in this {close.kind} and does not repeat what it says\n"
+            f"- [ ] it does not ask for a permission, a hook or a policy change that has not been approved on its own\n"
+            f"- [ ] it is short enough to cost less than the mistake it prevents\n"
         )
     description = short(f"Use when {lesson.applies}" if lesson.applies else lesson.title, 200)
     return (
@@ -1228,6 +1490,7 @@ class LessonStore:
             str
         ] = []  # files the last read could not use, with the reason: a corrupt lesson never hides
         self._prefix = self.project_dir.as_posix().casefold().rstrip("/") + "/"
+        self.resealed: list[str] = []  # lessons the last curate(reseal=True) sealed
 
     # ---- reading ---------------------------------------------------------------------------------------------------
     def _root(self, where: str) -> Path | None:
@@ -1253,6 +1516,9 @@ class LessonStore:
         lesson.scope = where  # the folder decides: a repository file cannot declare itself shared beyond the repository
         if path.parent.name == "archive":
             lesson.status = "archived"  # something put in archive/ by hand is as inactive as something archived here
+        problem = approval_problem(lesson)
+        if problem:  # approved on its own say-so, or edited since: not retrievable until a person promotes it
+            lesson.status, lesson.unsealed = "candidate", problem
         return lesson
 
     def _belongs(self, lesson: Lesson) -> bool:
@@ -1550,7 +1816,7 @@ class LessonStore:
                 MAX_LIST_LINES,
             )
             if lesson.status == "approved":
-                lesson.status = "candidate"
+                lesson.status, lesson.promotion = "candidate", None
                 self._log(
                     lesson,
                     stamp,
@@ -1582,7 +1848,10 @@ class LessonStore:
         )
         lesson.updated = stamp
         if not passed and lesson.status == "approved":
-            lesson.status = "candidate"
+            lesson.status, lesson.promotion = (
+                "candidate",
+                None,
+            )  # a demoted lesson keeps no record to flip back on
             self._log(lesson, stamp, f"back to candidate: a {case} trial failed")
         self._save(lesson)
         return lesson
@@ -1636,11 +1905,13 @@ class LessonStore:
             proposals.append(self._write_owner_proposal(lesson, needs, who, stamp))
         lesson.status = "approved"
         lesson.updated = stamp
+        lesson.unsealed, lesson.legacy = "", False
+        lesson.promotion = promotion_record(lesson, who, stamp)
         owners = ", ".join(sorted({category for category, _, _ in needs}))
         self._log(
             lesson,
             stamp,
-            f"promoted by {who}"
+            f"promoted by {who} (trials passed: {', '.join(lesson.promotion['trials'])})"
             + (
                 f" as guidance only; proposal written for the independent owner ({owners})"
                 if needs
@@ -1684,7 +1955,7 @@ class LessonStore:
         stamp = _stamp(now)
         text = _one_line(reason, MAX_NOTE, "reason", required=True)
         lesson = self._own(id, states=("candidate", "approved"))
-        lesson.status = "rejected"
+        lesson.status, lesson.promotion = "rejected", None
         lesson.updated = stamp
         self._log(lesson, stamp, f"rejected: {text}")
         self._save(lesson)
@@ -1915,7 +2186,7 @@ class LessonStore:
                 lines.reverse()
                 lesson.sections["Log"] = "\n".join(lines).strip("\n")
         else:  # moved there by hand: nothing to undo, and nothing says it was ever reviewed
-            lesson.status = "candidate"
+            lesson.status, lesson.promotion = "candidate", None
             lesson.updated = stamp
             self._log(lesson, stamp, "restored from archive/ as a candidate")
         lesson.archived = None
@@ -1927,7 +2198,7 @@ class LessonStore:
         stamp = _stamp(now)
         text = _one_line(reason, MAX_NOTE, "reason")
         lesson = self._own(id, states=("approved",))
-        lesson.status = "candidate"
+        lesson.status, lesson.promotion = "candidate", None
         lesson.updated = stamp
         _append(lesson, "Trials", f"- {stamp} reset: reverted", MAX_LIST_LINES)
         self._log(lesson, stamp, "reverted to candidate" + (f": {text}" if text else ""))
@@ -1962,6 +2233,9 @@ class LessonStore:
         if to == "shared":
             copy.sections["Trials"] = copy.sections["Corrections"] = copy.sections["Log"] = ""
         self._log(copy, stamp, f"shared ({to}) authorized by {who}")
+        copy.promotion = promotion_record(
+            lesson, who, stamp
+        )  # the copy is approved by the person who shared it
         for folder in (dest_root, dest_root / "archive"):
             if (folder / f"{lesson.id}.md").exists():
                 raise EngError(
@@ -1984,11 +2258,14 @@ class LessonStore:
         return copy
 
     # ---- curation --------------------------------------------------------------------------------------------------
-    def curate(self, *, now: Any = None) -> list[Finding]:
+    def curate(self, *, now: Any = None, reseal: bool = False) -> list[Finding]:
         """Flag, for a person to act on: duplicates (similar titles or the same triggers), contradictions (overlapping
-        triggers with opposite directives: use and avoid, do and do not), and approved lessons unused for 90 days.
-        Nothing is changed. `now` defaults to the clock."""
+        triggers with opposite directives: use and avoid, do and do not), approved lessons unused for 90 days, and
+        approvals that are not backed by their own promotion record (UNPROMOTED) or were edited after it (CHANGED).
+        Nothing is changed, except with `reseal=True`: a lesson promoted by 0.7.0 (a Log line, no record) gets its record
+        from that line, sealing the content as it reads now (`self.resealed` names them). `now` defaults to the clock."""
         when = _to_datetime(now) if now is not None else datetime.now(UTC)
+        self.resealed = self._reseal(when) if reseal else []
         live = [
             le
             for le in self._visible(include_archived=False)
@@ -2029,9 +2306,40 @@ class LessonStore:
                     f"approved, but unused for {(when - last).days} days (last {last:%Y-%m-%d})"
                 )
                 findings.append(Finding("stale", [lesson.id], detail))
+        for lesson in live:
+            if lesson.unsealed:
+                fix = (
+                    f"it is read as a candidate: review it, record both trials if they changed, then "
+                    f"`claude-hr-ctl eng lesson promote {lesson.id} --approver NAME`"
+                )
+                what = (
+                    "its file says approved but carries no promotion record"
+                    if lesson.unsealed == UNPROMOTED
+                    else "its text was edited after it was promoted"
+                )
+                findings.append(Finding(lesson.unsealed, [lesson.id], f"{what}; {fix}"))
         order = {kind: n for n, kind in enumerate(FINDING_KINDS)}
         findings.sort(key=lambda f: (order[f.kind], f.ids))
         return findings
+
+    def _reseal(self, when: datetime) -> list[str]:
+        sealed: list[str] = []
+        for lesson in self._visible(include_archived=False):
+            if lesson.status != "approved" or not lesson.legacy or lesson.path is None:
+                continue
+            found = _log_promoter(lesson)
+            if found is None:
+                continue
+            lesson.promotion = promotion_record(lesson, found[0], found[1])
+            lesson.legacy = False
+            self._log(
+                lesson,
+                _stamp(when),
+                f"sealed from the promotion by {found[0]} logged on {found[1]}",
+            )
+            self._save(lesson)
+            sealed.append(lesson.id)
+        return sealed
 
     # ---- specialists -----------------------------------------------------------------------------------------------
     def save_specialist(self, draft: SpecialistDraft, *, now: Any) -> str:
@@ -2054,6 +2362,197 @@ class LessonStore:
                 hint="nothing was overwritten",
             ) from None
         return _rel(path, self.project_dir)
+
+    # A saved draft is qualified when `specialists/<name>.qualification.json` says pass for the digest of the draft as it
+    # is now; activation copies exactly those bytes. The record is self-reported by whoever ran `qualify`: what it adds is
+    # that the draft cannot change between the qualification and the placement, and that a failed or missing one blocks.
+    def _draft_file(self, name: str) -> tuple[Path, str]:
+        slug = str(name or "").strip()
+        if not _SPECIALIST_NAME.match(slug) or len(slug) > 40:
+            raise EngError(f"not a usable agent name: {short(slug, 40)!r}", code="bad-specialist")
+        path = self.lessons_dir / "specialists" / f"{slug}.md"
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_FILE:
+            raise EngError(
+                f"no saved draft {slug}",
+                code="not-found",
+                hint="save it first: `eng lesson specialist draft ... --save`",
+            )
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise EngError(f"cannot read {path.name}: {exc}", code="io") from None
+        first, _, rest = text.partition("\n")
+        return path, rest if first.startswith("<!-- draft ") else text
+
+    @staticmethod
+    def _record_path(draft_path: Path) -> Path:
+        return draft_path.with_name(f"{draft_path.stem}.qualification.json")
+
+    def _qualification(self, draft_path: Path) -> dict[str, Any] | None:
+        path = self._record_path(draft_path)
+        try:
+            if path.is_symlink() or path.stat().st_size > 16384:
+                return None
+            data = json.loads(path.read_bytes().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def record_qualification(
+        self,
+        draft: SpecialistDraft,
+        *,
+        separate_case: str,
+        counter_case: str,
+        separate_passed: bool,
+        counter_passed: bool,
+        by: str,
+        now: Any,
+    ) -> dict[str, Any]:
+        """Store the qualification of the saved draft: the separate case and the counterexample as the person describes
+        them, the result (pass only when both passed), who, when and the digest of the draft. A fail is stored too."""
+        stamp = _stamp(now)
+        passed = qualify_specialist(
+            draft, separate_case_passed=separate_passed, counter_case_passed=counter_passed
+        )
+        who = _person(by, "qualified_by", "unauthorized")
+        record = {
+            "name": draft.name,
+            "case": _one_line(separate_case, MAX_NOTE, "separate case", required=True),
+            "counterexample": _one_line(counter_case, MAX_NOTE, "counterexample", required=True),
+            "separate_passed": separate_passed,
+            "counter_passed": counter_passed,
+            "result": "pass" if passed else "fail",
+            "by": who,
+            "at": stamp,
+        }
+        path, body = self._draft_file(draft.name)
+        if body != render_agent_md(draft):
+            raise EngError(
+                f"the saved draft {draft.name} is not the draft being qualified",
+                code="draft-changed",
+                hint="qualify the draft as saved, or save the new one under another name",
+            )
+        record["digest"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        target = self._record_path(path)
+        self._check_target(target)
+        _write_bytes(
+            target,
+            json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+            exclusive=False,
+        )
+        return record
+
+    def specialists(self) -> list[dict[str, Any]]:
+        """The saved drafts with their qualification state: not qualified, failed qualification, changed after
+        qualification, qualified, or active (with where it was placed)."""
+        folder = self.lessons_dir / "specialists"
+        out: list[dict[str, Any]] = []
+        try:
+            names = sorted(
+                p.stem
+                for p in folder.iterdir()
+                if p.suffix == ".md" and p.is_file() and not p.is_symlink()
+            )
+        except OSError:
+            return out
+        for name in names:
+            row: dict[str, Any] = {
+                "name": name,
+                "state": "not qualified",
+                "by": "",
+                "at": "",
+                "active": "",
+            }
+            try:
+                path, body = self._draft_file(name)
+            except EngError:
+                continue
+            rec = self._qualification(path)
+            if rec:
+                row["by"], row["at"] = str(rec.get("by", "")), str(rec.get("at", ""))
+                if rec.get("result") != "pass":
+                    row["state"] = "failed qualification"
+                elif rec.get("digest") != hashlib.sha256(body.encode("utf-8")).hexdigest():
+                    row["state"] = "changed after qualification"
+                else:
+                    row["state"] = "qualified"
+                    act = rec.get("activated")
+                    if isinstance(act, dict) and act.get("to"):
+                        row["state"], row["active"] = "active", str(act["to"])
+            out.append(row)
+        return out
+
+    def _agents_folder(self, agents_dir: Any) -> Path:
+        raw = os.fspath(agents_dir)
+        literal = Path(
+            os.path.normpath(raw if os.path.isabs(raw) else os.path.join(self.project_dir, raw))
+        )
+        resolved = Path(os.path.realpath(literal))
+        if (
+            literal.name.casefold() != "agents"
+            or os.path.normcase(str(resolved)) != os.path.normcase(str(literal))
+            or not _within(literal, self.project_dir)
+            or _within(literal, self.lessons_dir)
+        ):
+            raise EngError(
+                f"{short(raw, 80)!r} is not an agents folder inside this project",
+                code="unsafe-store",
+                hint="name the project's own folder, such as .claude/agents (a link or a folder outside the project is refused)",
+            )
+        return literal
+
+    def activate_specialist(
+        self, name: str, *, agents_dir: Any, activated_by: str, now: Any
+    ) -> str:
+        """Copy a qualified, unchanged draft into the agents folder the caller names, as `<name>.md`.
+
+        Refuses unless a passing qualification record exists whose digest matches the draft as it is now, a person
+        (never Claude) is named, the tools are still ones the role may have, and the folder is a real `agents` folder
+        inside the project. Never overwrites a file. Returns the project-relative path written.
+        """
+        stamp = _stamp(now)
+        who = _person(activated_by, "activated_by", "unauthorized")
+        path, body = self._draft_file(name)
+        rec = self._qualification(path)
+        if not rec or rec.get("result") != "pass":
+            raise EngError(
+                f"specialist {path.stem} has no passing qualification",
+                code="not-qualified",
+                hint="`eng lesson specialist qualify ... --by NAME --case-note T --counter-note T` with both cases passed",
+            )
+        if rec.get("digest") != hashlib.sha256(body.encode("utf-8")).hexdigest():
+            raise EngError(
+                f"specialist {path.stem} changed after it was qualified",
+                code="draft-changed",
+                hint="qualify it again as it is now",
+            )
+        fields = dict(re.findall(r"^(name|model|tools): (.*)$", body.split("\n---", 1)[0], re.M))
+        role = re.search(r"^You are the (.+?) specialist\.", body, re.M)
+        if fields.get("name") != path.stem or fields.get("model") not in MODEL_FAMILIES or not role:
+            raise EngError(
+                f"the draft {path.stem} is not a valid agent definition", code="bad-specialist"
+            )
+        _specialist_tools(
+            fields.get("tools", "").split(", "), role.group(1)
+        )  # not split on spaces: Bash(git status)
+        dest = self._agents_folder(agents_dir) / f"{path.stem}.md"
+        try:
+            _write_bytes(dest, body, exclusive=True)
+        except FileExistsError:
+            raise EngError(
+                f"{_rel(dest, self.project_dir)} already exists",
+                code="exists",
+                hint="nothing was overwritten",
+            ) from None
+        rel = _rel(dest, self.project_dir)
+        rec["activated"] = {"to": rel, "by": who, "at": stamp}
+        _write_bytes(
+            self._record_path(path),
+            json.dumps(rec, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+            exclusive=False,
+        )
+        return rel
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -2329,6 +2828,23 @@ def qualify_specialist(
         if not isinstance(value, bool):
             raise EngError(f"{label} must be True or False", code="bad-field")
     return separate_case_passed and counter_case_passed
+
+
+def milestone_flags(
+    project_dir: str | os.PathLike[str],
+    *,
+    client: str,
+    user_dir: str | os.PathLike[str] | None = None,
+    lessons_dir: str | os.PathLike[str] = DEFAULT_LESSONS_DIR,
+    now: Any = None,
+) -> list[Finding]:
+    """What to look at when a milestone is reached: duplicates, contradictions, stale lessons, and approvals that are
+    unpromoted or changed after promotion. Writes nothing and never raises (any problem gives []); the caller prints."""
+    try:
+        store = LessonStore(project_dir, client=client, user_dir=user_dir, lessons_dir=lessons_dir)
+        return store.curate(now=now)
+    except Exception:
+        return []
 
 
 def find_lessons(

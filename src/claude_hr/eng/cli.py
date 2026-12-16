@@ -1190,6 +1190,11 @@ def cmd_work_new(args) -> int:
             next_step=args.next_step,
         )
     lines = [f"opened {_item_line(item)}", f"  next step: {item['next_step']}"]
+    from . import cli_ext
+
+    # lessons that fire on the objective, so the check is picked up when the item is opened
+    if not args.json:
+        lines += cli_ext.lesson_hint_lines(ctx, f"{args.objective} {item['next_step']}")
     common.emit(args.json, item, lines)
     return common.EXIT_OK
 
@@ -1418,6 +1423,11 @@ def cmd_work_finish(args) -> int:
     result.warnings.extend(advice)
     if note:
         result.warnings.append(note)
+    # duplicate, contradicting, stale and unpromoted lessons: flags to look at, never a blocker
+    if milestone:
+        from . import cli_ext
+
+        result.warnings.extend(cli_ext.lesson_flag_lines(ctx))
     if args.json:
         common.emit(True, result.to_dict(), "")
         return common.EXIT_OK if result.ok else common.EXIT_BLOCKED
@@ -2187,6 +2197,9 @@ def cmd_doctor(args) -> int:
     items += _recipe_items(ctx)
     items.append(_private_item(ctx) if ctx.cfg.private else _codeowners_item(ctx))
     items.append(_item("plugin", *_plugin_enabled(ctx)))
+    from . import cli_ext
+
+    items += cli_ext.lesson_doctor_items(ctx)
     items.append(
         _item(
             "footprint",
