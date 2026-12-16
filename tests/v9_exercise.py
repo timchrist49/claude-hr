@@ -277,7 +277,10 @@ class Exercise(F.LaterSteps):
         self.e(f"work note {WORK} 'C1 passes; the CLI capitalizes the name before greeting'")
         self.e(f"work next {WORK} 'check C2 (the --name option), then the archive'")
         prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": URGENT}
-        line = context(d.hook("prompt", prompt, cwd=top)[0])
+        # the explicit-interrupt path: the default (the hook opens the child itself) is tests/test_eng_interrupt.py
+        line = context(
+            d.hook("prompt", prompt, cwd=top, env={"CLAUDE_HR_ENGINEERING__AUTO_CHILD": "0"})[0]
+        )
         rec.show(line, limit=2)
         with self.ledger() as led:
             ck = led.last_checkpoint(WORK)
@@ -408,7 +411,10 @@ class Exercise(F.LaterSteps):
         ok = out.stdout.strip() == "Hello, Ada!"
         self.check("the real archive prints Hello, Ada!", ok, out.stdout + out.stderr)
         self.check("criteria C1..C3 recorded on the fixed tree", self.record_criteria())
-        self.check("the Stop hook now lets the stop through (nothing blocks)", not self.stop())
+        # the build went from failed to passing since the session's last Stop: no block, one line offering /eng-lesson
+        data = self.stop()
+        ok = "decision" not in data and "eng-lesson" in data.get("systemMessage", "")
+        self.check("the Stop hook now lets the stop through (nothing blocks)", ok, data)
         r = self.c(f"work finish {WORK}", quiet=False, limit=1)
         ok = r.code == 0 and "locally_checked" in r.out
         self.check("finish exits 0: locally_checked", ok, r.out)
