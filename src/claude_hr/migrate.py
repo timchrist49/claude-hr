@@ -3928,7 +3928,9 @@ def _read_engineering(snap: _Snapshot) -> tuple[list[_EngProject], list[str]]:
 
 def _plan_engineering(snap: _Snapshot, maps, cap: int) -> tuple[list[_EngProject], list[str]]:
     """Choose the local work tree of every exported one and look at what is there (reads only; writes nothing): the one given
-    with --engineering-map, else the single registered work tree whose origin is the same repository."""
+    with --engineering-map, else the single registered work tree whose origin is the same repository (an export without an
+    origin: the single registered tree of the same folder name). Two exports for one clone, or two clones for one export, are
+    never guessed: the problem line names the slugs."""
     from . import gitexclude
     from .eng import enroll, project
 
@@ -4097,7 +4099,8 @@ def _apply_engineering(
     """Write the new files of every work tree that has a target. For each one, in this order and fail closed (a refusal writes
     nothing for that work tree): git must find a work tree there, no destination may have a link or a path problem, git must
     confirm that the private paths are ignored (the exclude block is written first), and then only files that are absent are
-    written (atomically). Files that exist keep their content; the incoming copy goes to the review folder."""
+    created (O_EXCL: one made since the plan is kept) and unedited enrollment stubs are replaced (atomically). Other files that
+    exist keep their content; the incoming copy goes to the review folder."""
     from . import gitexclude
     from .eng import enroll, project
 
