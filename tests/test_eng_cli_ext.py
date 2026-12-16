@@ -673,7 +673,9 @@ def test_model_observe_and_report_per_role(eng, tmp_path, monkeypatch):
     assert "hr-engineering:builder" in report.out and "claude-sonnet-5-5" in report.out
     assert "tokens in 100 out 20" in report.out
     rows = json.loads(eng(top, "model", "report", "--json").out)["roles"]
-    row = next(r for r in rows if r["role"].endswith("builder"))  # every role is listed: find the one that ran
+    row = next(
+        r for r in rows if r["role"].endswith("builder")
+    )  # every role is listed: find the one that ran
     assert row["runs"] == 1 and row["resolved"] == {"claude-sonnet-5-5": 1}
     assert row["sources"] == ["claude-code"]
 
