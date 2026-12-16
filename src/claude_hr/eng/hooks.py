@@ -623,7 +623,28 @@ def _auto_enroll(payload: dict, env) -> tuple[Path | None, str]:
     top_dir = _enrolled(payload, env)
     if top_dir is None:
         return None, ""
-    return top_dir, _created_line(result.exclude, result.top)
+    from .checks import recipe_notice
+
+    line = _created_line(result.exclude, result.top)
+    notice = recipe_notice(
+        top_dir
+    )  # "" when the tree has a recipe; never raises, starts no process
+    return top_dir, f"{line} Note: {notice}." if notice else line
+
+
+def _register_private(top_dir: Path) -> None:
+    """Put an already private work tree into the registry that `migrate export` reads (a tree enrolled under 0.7.0 is not
+    in it yet). One small file read per session; nothing is written when the tree is there. Never raises."""
+    try:
+        from . import enroll
+
+        if enroll.registry_has(top_dir):
+            return
+        found = _git_dirs_without_git(top_dir)
+        if found is not None:
+            enroll.registry_add(top_dir, found[1])
+    except Exception:  # noqa: BLE001 - the registry is a convenience, never a reason to lose the brief
+        pass
 
 
 _ORIGIN_URL = re.compile(
@@ -694,6 +715,8 @@ def _handle_start(payload: dict, env) -> dict | None:
     except Exception:  # noqa: BLE001 - a broken config still gets the brief with the default layout
         cfg = None
     layout = cfg.layout if cfg is not None else None
+    if cfg is not None and cfg.private:
+        _register_private(top_dir)
     if not notice and cfg is not None and cfg.private:
         notice = _private_line(top_dir, cfg)
     source = _s(payload, "source").lower()

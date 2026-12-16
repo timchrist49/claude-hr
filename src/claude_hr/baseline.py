@@ -72,6 +72,7 @@ TAMPER_ASK = [
             "lesson promote",  # a named person approves a lesson
             "lesson trial",  # a trial result moves a lesson toward approval
             "lesson share",
+            "lesson specialist activate",  # installs a qualified draft as an agent of the project
             "tidy apply",  # the reviewed, hash-approved move map
             "review record",  # an independent review clears a blocker
             "pilot apply",  # installs claude-hr itself (also the bash guard)

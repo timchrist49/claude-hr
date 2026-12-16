@@ -448,6 +448,15 @@ def registry_read() -> list[dict]:
         return []
 
 
+def registry_has(top: str | os.PathLike[str]) -> bool:
+    """True when the work tree `top` is already in the registry. Never raises."""
+    try:
+        key = _registry_key(top)
+        return any(_registry_key(row["path"]) == key for row in registry_read())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _registry_save(rows: list[dict]) -> None:
     from .. import jsonio
 

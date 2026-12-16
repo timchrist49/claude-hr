@@ -47,8 +47,11 @@ GROUPS = {
         "revert",
         "share",
         "curate",
+        "propose",
+        "specialist",
     ],
     "pilot": ["build", "preview", "apply", "health", "rollback"],
+    "delivery": ["show"],
 }
 
 
