@@ -522,12 +522,14 @@ def _write_event(s: _Sync, work_id: str, what: str, milestone: str, actions: lis
     )
 
 
-def _delivery_inputs(s: _Sync, base: str, top: Path) -> tuple[tuple[str, ...], str, Any]:
-    """(required check names, where they came from, the tag finder) for the delivery facts of a commit on `base`."""
+def _delivery_inputs(s: _Sync, base: str, top: Path) -> tuple[tuple[str, ...], str, int, Any]:
+    """(required check names, where they came from, how many names were dropped as not plain text, the tag finder
+    `tags_for(sha, base)`) for the delivery facts of a commit on `base`; the tag finder tests the base it is given (the
+    pull request's), the default branch when that is empty."""
     from . import sync
 
-    names, source = sync.required_checks_for(s.remote, s.cfg.github_required_checks, base)
-    return names, source, lambda sha: sync.git_release_tags(top, sha, base)
+    names, source, dropped = sync.required_checks_for(s.remote, s.cfg.github_required_checks, base)
+    return names, source, dropped, lambda sha, b="": sync.git_release_tags(top, sha, b)
 
 
 def _sync_items(s: _Sync, work_id: str | None) -> list[dict]:
@@ -543,7 +545,8 @@ def _item_top(s: _Sync, item: dict) -> Path:
 def _store_delivery(led: Any, work_id: str, facts: dict, *, source: str = "github") -> list[str]:
     """Write the delivery facts that changed (candidate, ci, merge, and release and deploy when a tag or a GitHub deployment
     says so) as ledger rows. A stage nothing says stays as it is. An unknown fact (GitHub unreachable) never replaces one
-    that is known. Returns the stages written."""
+    that is known about the same commit (or about no commit); for another commit it does, so the ledger never shows an
+    older commit's `success` as the state of the candidate. Returns the stages written."""
     have = led.delivery(work_id)
     written: list[str] = []
     for stage in ("candidate", "ci", "merge", "release", "deploy"):
@@ -554,9 +557,13 @@ def _store_delivery(led: Any, work_id: str, facts: dict, *, source: str = "githu
         if not _STATE_OK.match(state):
             state = "unknown"
         old = have.get(stage) or {}
-        if state == "unknown" and old.get("state") not in (None, "", "unknown"):
-            continue
         ref, detail = str(fact.get("ref") or ""), str(fact.get("detail") or "")
+        if (
+            state == "unknown"
+            and old.get("state") not in (None, "", "unknown")
+            and (not ref or ref == old.get("ref"))
+        ):
+            continue  # nothing new is known about the commit the earlier fact is about; another commit's unknown is shown
         if (old.get("state"), old.get("ref")) == (state, ref) and old.get("detail", "") == detail:
             continue
         led.set_delivery(work_id, stage, state, ref=ref, source=source, detail=detail)
@@ -766,7 +773,7 @@ def _push_item(
             code="no-branch",
             hint="work on a feature branch, push it, and run `sync push --create-pr` there",
         )
-    required, _source, tags_for = _delivery_inputs(s, base, top)
+    required, _source, _dropped, tags_for = _delivery_inputs(s, base, top)
     result = sync.sync_work(
         s.remote,
         s.store,
@@ -865,7 +872,7 @@ def sync_replay(args: Any) -> int:
         ids = sorted({entry["work"] for entry in s.led.sync_rows()})
         _mirror_links(s, ids)
         for work_id in queued_for:
-            _write_event(s, work_id, "sync replay", milestone, res.actions)
+            _write_event(s, work_id, "sync replay", milestone, res.by_work.get(work_id, []))
         lines = ["; ".join(res.actions) if res.actions else "nothing was queued"]
         lines += [_conflict_line(c.get("work", ""), c) for c in res.conflicts]
         lines += [f"ERROR {e}" for e in res.errors]
@@ -913,7 +920,7 @@ def sync_pull(args: Any) -> int:
                 lines.append(f"{item['id']}: {note}: nothing was read")
                 continue
             drift = _drift(s, item, link, issue, pr)
-            required, _source, tags_for = _delivery_inputs(
+            required, _source, _dropped, tags_for = _delivery_inputs(
                 s, pr.base if pr is not None else "", _item_top(s, item)
             )
             facts = sync.delivery_facts(
@@ -1075,38 +1082,77 @@ def ci_command(args: Any) -> int:
             )
         elif args.work:
             raise EngError("no engineering ledger in this clone", code="no-ledger")
-        pr = None
-        for item in items:
+        from .remote import Offline, RemoteError
+
+        def branch_pr() -> Any:
+            if not branch or branch == "HEAD":
+                return None
+            try:
+                return s.remote.find_pr(branch)
+            except (Offline, RemoteError):
+                return None
+
+        def own_pr(item: dict) -> Any:
+            """The pull request of THIS item (its sync link, else the one on the checked-out branch when that is the item's
+            own branch), never another item's: an item without one reports `no pull request`."""
             number = (s.store.get_link(item["id"]) or {}).get("pr")
             if number:
-                _issue, pr, _note = _read_remote(s, {"pr": number})
-                if pr is not None:
-                    break
-        if pr is None and branch and branch != "HEAD":
-            from .remote import Offline, RemoteError
+                return _read_remote(s, {"pr": number})[1]
+            return branch_pr() if branch and item.get("branch") == branch else None
 
-            try:
-                pr = s.remote.find_pr(branch)
-            except (Offline, RemoteError):
-                pr = None
-        required, source, tags_for = _delivery_inputs(s, pr.base if pr is not None else "", top)
-        facts = sync.delivery_facts(
-            s.remote,
-            pr,
-            {"candidate": {"ref": sha, "state": "recorded", "detail": branch}},
-            required,
-            tags_for,
-        )
+        readings: dict[Any, tuple[dict, tuple[str, ...], str, int]] = {}
+
+        def reading(pr: Any) -> tuple[dict, tuple[str, ...], str, int]:
+            key = pr.number if pr is not None else None
+            if key not in readings:
+                required, source, dropped, tags_for = _delivery_inputs(
+                    s, pr.base if pr is not None else "", top
+                )
+                facts = sync.delivery_facts(
+                    s.remote,
+                    pr,
+                    {"candidate": {"ref": sha, "state": "recorded", "detail": branch}},
+                    required,
+                    tags_for,
+                    commit=sha,
+                )
+                readings[key] = (facts, required, source, dropped)
+            return readings[key]
+
         stored: dict[str, list[str]] = {}
+        shown = None
+        shown_pr = False
         for item in items:
-            stored[item["id"]] = _store_delivery(s.led, item["id"], facts)
+            pr = own_pr(item)
+            got = reading(pr)
+            if shown is None or (pr is not None and not shown_pr):
+                shown, shown_pr = (
+                    got,
+                    pr is not None,
+                )  # the report shows the first item that has a pull request
+            stored[item["id"]] = _store_delivery(s.led, item["id"], got[0])
+        if shown is None:
+            shown = reading(branch_pr())
+        facts, required, source, dropped = shown
         ci = facts.get("ci", {})
         lines = [
             f"commit {sha[:12]}" + (f" on {branch}" if branch else ""),
             f"ci: {ci.get('state', 'unknown')}"
             + (f" ({ci['detail']})" if ci.get("detail") else ""),
+        ]
+        if source == "none" and ci.get("state") == "unknown":
+            lines.append(
+                "hint: no required checks are known, so a skipped or neutral check cannot be judged; list them under "
+                "[github] required_checks in .claude/hr-eng.toml, or protect the branch on GitHub"
+            )
+        lines += [
             "required checks: "
-            + (f"{', '.join(required)} ({source})" if required else "none known"),
+            + (
+                f"{', '.join(_short(n, 80) for n in required)} ({source})"
+                if required
+                else "none known"
+            )
+            + (f"; {dropped} name(s) ignored: not plain text" if dropped else ""),
             _delivery_line(facts),
         ]
         if items:

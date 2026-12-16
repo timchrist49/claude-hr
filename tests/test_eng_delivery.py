@@ -25,7 +25,7 @@ from claude_hr.eng import cli, project
 from claude_hr.eng.errors import EngError
 from claude_hr.eng.ledger import Ledger
 from claude_hr.eng.remote import FixtureRemote, GhRemote
-from claude_hr.eng.sync import MARKER, MemoryStore, sync_work, work_label
+from claude_hr.eng.sync import MARKER, WORK_LABEL, MemoryStore, sync_work
 
 REPO = "acme/widgets"
 API = f"repos/{REPO}"
@@ -53,12 +53,21 @@ class FakeGh:
         self.statuses: dict[int, list[str]] = {}  # deployment id -> states, newest first
         self.releases: dict[str, dict] = {}
         self.search = (
-            "works"  # works | lag (records made through the API are not indexed yet) | error
+            "works"  # works | lag (records made through the API are not indexed yet) | error | 429
         )
         self.calls: list[list[str]] = []
+        self.prs: dict[int, dict] = {}  # number -> pull request row (see add_pr)
+        self.labels: set[str] = set()  # the repository's labels
+        self.label_create = "ok"  # ok | refuse (403: no right to create labels)
+        self.list_fails_from_page = (
+            0  # the plain issue list answers 403 from this page on (0: never)
+        )
+        self.post_budget: int | None = (
+            None  # issues created before POST answers 503 (None: no limit)
+        )
 
     def writes(self) -> list[list[str]]:
-        return [c for c in self.calls if c[c.index("-X") + 1] != "GET"]
+        return [c for c in self.calls if "-X" in c and c[c.index("-X") + 1] != "GET"]
 
     # -- issues
     def add_issue(self, body: str = "", *, labels=(), indexed: bool = True) -> dict:
@@ -80,9 +89,29 @@ class FakeGh:
     def _public(self, row: dict) -> dict:
         return {k: v for k, v in row.items() if not k.startswith("_")}
 
+    def add_pr(self, head: str, head_sha: str, *, base: str = "main", merge_sha: str = "") -> dict:
+        number = 100 + len(self.prs) + 1
+        self.prs[number] = {
+            "number": number,
+            "title": f"pr {number}",
+            "body": "",
+            "state": "closed" if merge_sha else "open",
+            "draft": False,
+            "head": {"ref": head, "sha": head_sha},
+            "base": {"ref": base},
+            "html_url": f"https://github.com/{REPO}/pull/{number}",
+            "merged": bool(merge_sha),
+            "merge_commit_sha": merge_sha or None,
+            "author_association": "OWNER",
+            "user": {"login": "me"},
+        }
+        return self.prs[number]
+
     # -- routing
     def __call__(self, cmd, timeout=None, env=None, cwd=None, input_text=None):
         self.calls.append(list(cmd))
+        if "-X" not in cmd:  # `gh api user --jq .login`: the account lookup of a GitHub write
+            return subprocess.CompletedProcess(cmd, 0, "me\n", "")
         method = cmd[cmd.index("-X") + 1]
         path = cmd[cmd.index("--hostname") + 2]
         params: dict[str, str] = {}
@@ -103,6 +132,8 @@ class FakeGh:
         if path == "search/issues":
             if self.search == "error":
                 raise _Http(422)
+            if self.search == "429":
+                raise _Http(429)
             phrase = p["q"].split('"')[1]
             hits = [
                 self._public(r)
@@ -117,20 +148,47 @@ class FakeGh:
             if "labels" in p:
                 rows = [r for r in rows if any(x["name"] == p["labels"] for x in r["labels"])]
             page, size = int(p.get("page", "1")), int(p.get("per_page", "30"))
+            if (
+                "labels" not in p
+                and self.list_fails_from_page
+                and page >= self.list_fails_from_page
+            ):
+                raise _Http(403)
             return [self._public(r) for r in rows[(page - 1) * size : page * size]]
         if path == f"{API}/issues" and method == "POST":
+            if self.post_budget is not None:
+                if self.post_budget <= 0:
+                    raise _Http(503)
+                self.post_budget -= 1
             row = self.add_issue(
                 body["body"], labels=body.get("labels", ()), indexed=self.search != "lag"
             )
             row["title"] = body["title"]
             return self._public(row)
+        if path == f"{API}/labels" and method == "POST":
+            if self.label_create == "refuse":
+                raise _Http(403)
+            if body["name"] in self.labels:
+                raise _Http(422)
+            self.labels.add(body["name"])
+            return {"name": body["name"]}
+        if path.startswith(f"{API}/issues/") and path.endswith("/labels") and method == "POST":
+            row = self.issues[int(path.split("/")[-2]) - 1]
+            row["labels"] += [{"name": x} for x in body["labels"]]
+            return [dict(x) for x in row["labels"]]
         if path.startswith(f"{API}/issues/"):
             row = self.issues[int(path.rsplit("/", 1)[1]) - 1]
             if method == "PATCH":
                 row["body"] = body["body"]
             return self._public(row)
         if path == f"{API}/pulls":
-            return []
+            head = p["head"].split(":", 1)[1]
+            return [r for r in self.prs.values() if r["head"]["ref"] == head]
+        if path.startswith(f"{API}/pulls/"):
+            row = self.prs[int(path.rsplit("/", 1)[1])]
+            if method == "PATCH":
+                row["body"] = body["body"]
+            return row
         if path.endswith("/check-runs"):
             return {"check_runs": self.check_runs.get(path.split("/")[-2], [])}
         if path.endswith("/status"):
@@ -376,13 +434,30 @@ def test_release_and_deploy_are_absent_until_something_says_so(eng, gh, tmp_path
     assert "  release: -" in shown.out and "  deploy: -" in shown.out
 
 
-def test_a_tag_on_the_candidate_that_main_contains_is_a_release_and_a_github_release_publishes_it(
+def delivered(tmp_path: Path, gh: FakeGh, *, tag: str | None = "v1.0.0") -> tuple[Path, str, str]:
+    """A feature branch merged into main by a merge commit (tagged `tag`), its pull request merged on GitHub; the checkout is
+    back on the branch (HEAD = the branch head) and work item A1 has the branch recorded, so `eng ci` finds the pull
+    request through it. Returns (top, branch head, merge commit)."""
+    top = enrolled(tmp_path, required=("build",), branch="feat/x")
+    write(top, "a.txt", "work\n")
+    feat = commit_all(top, "feature work")
+    git(top, "checkout", "-q", "main")
+    git(top, "merge", "--no-ff", "-q", "feat/x", "-m", "merge feat/x")
+    merged = head(top)
+    if tag:
+        git(top, "tag", tag)
+    git(top, "checkout", "-q", "feat/x")
+    with Ledger.open(top) as led:
+        led.link("A1", branch="feat/x")
+    gh.add_pr("feat/x", feat, merge_sha=merged)
+    gh.run_ok(feat, "build")
+    return top, feat, merged
+
+
+def test_a_tag_on_the_merge_commit_of_the_items_pull_request_is_a_release_and_a_github_release_publishes_it(
     eng, gh, tmp_path
 ):
-    top = enrolled(tmp_path, required=("build",))
-    sha = head(top)
-    git(top, "tag", "v1.0.0")
-    gh.run_ok(sha, "build")
+    top, _feat, _merged = delivered(tmp_path, gh)
     tagged = json.loads(eng(top, "ci", "--json").out)["delivery"]
     assert tagged["release"]["state"] == "tagged" and tagged["release"]["ref"] == "v1.0.0"
     assert "no GitHub release" in tagged["release"]["detail"]
@@ -401,22 +476,23 @@ def test_a_tag_on_the_candidate_that_main_contains_is_a_release_and_a_github_rel
     assert json.loads(eng(top, "ci", "--json").out)["delivery"]["release"]["state"] == "draft"
 
 
-def test_a_tag_the_default_branch_does_not_contain_is_not_a_release(eng, gh, tmp_path):
+def test_a_tag_the_pull_requests_base_does_not_contain_is_not_a_release(eng, gh, tmp_path):
     top = enrolled(tmp_path, required=("build",), branch="feat/x")
     write(top, "a.txt", "work\n")
     sha = commit_all(top, "feature work")
     git(top, "tag", "v9.9.9")  # on a commit that main does not contain
     gh.run_ok(sha, "build")
+    gh.add_pr("feat/x", sha)  # open: nothing merged yet
+    with Ledger.open(top) as led:
+        led.link("A1", branch="feat/x")
     facts = json.loads(eng(top, "ci", "--json").out)["delivery"]
-    assert "release" not in facts
+    assert facts["merge"]["state"] == "open" and "release" not in facts
     assert "  release: -" in eng(top, "delivery", "show").out
 
 
 def test_deploy_is_the_latest_github_deployment_status_of_the_commit(eng, gh, tmp_path):
-    top = enrolled(tmp_path, required=("build",))
-    sha = head(top)
-    gh.run_ok(sha, "build")
-    gh.deployments[sha] = [
+    top, _feat, merged = delivered(tmp_path, gh, tag=None)
+    gh.deployments[merged] = [
         {"id": 5, "environment": "production", "created_at": "2026-12-01T00:00:00Z"}
     ]
     gh.statuses[5] = ["in_progress", "queued"]
@@ -432,10 +508,8 @@ def test_deploy_is_the_latest_github_deployment_status_of_the_commit(eng, gh, tm
 
 
 def test_a_deploy_that_cannot_be_read_keeps_what_was_recorded(eng, gh, tmp_path, monkeypatch):
-    top = enrolled(tmp_path, required=("build",))
-    sha = head(top)
-    gh.run_ok(sha, "build")
-    gh.deployments[sha] = [
+    top, _feat, merged = delivered(tmp_path, gh, tag=None)
+    gh.deployments[merged] = [
         {"id": 5, "environment": "staging", "created_at": "2026-12-01T00:00:00Z"}
     ]
     gh.statuses[5] = ["success"]
@@ -474,20 +548,20 @@ def _busy_repo(gh: FakeGh, n: int = 1500) -> None:
         gh.add_issue("an unrelated issue")
 
 
-def _work() -> dict:
+def _work(work_id: str = "W1") -> dict:
     return {
-        "id": "W1",
+        "id": work_id,
         "objective": "Ship the greeting CLI",
         "state": "active",
         "next_step": "build",
     }
 
 
-def _sync(remote, store):
+def _sync(remote, store, work_id: str = "W1"):
     return sync_work(
         remote,
         store,
-        _work(),
+        _work(work_id),
         plan=None,
         checks=[],
         delivery={},
@@ -509,13 +583,16 @@ def test_an_old_record_in_a_repository_of_1500_issues_is_found_by_search_not_dup
     remote = GhRemote(REPO, runner=fake)
     result = _sync(remote, MemoryStore())  # an empty store: this clone has never synchronized
     assert result.actions[0].startswith("issue:update #1501"), result.actions
-    assert not [c for c in fake.writes() if "POST" in c]  # nothing was created
+    assert not [c for c in fake.writes() if f"{API}/issues" in c]  # no issue was created
     assert len([r for r in fake.issues if MARKER.format(id="W1") in r["body"]]) == 1
+    # a record made before the label existed (0.7.0) gets the label with this update, nothing else is written
+    assert [x["name"] for x in fake.issues[1500]["labels"]] == [WORK_LABEL]
+    assert result.actions == ["issue:update #1501", "issue:label #1501"]
 
 
 def test_a_lost_create_response_is_retried_onto_the_record_even_when_search_lags():
     """The create succeeded but its response was lost; the retry runs with an empty store, in a repository of 1500
-    issues, where search has not indexed the new record yet: the label `claude-hr-work:<id>` finds it."""
+    issues, where search has not indexed the new record yet: the label `claude-hr-work` finds it."""
     fake = FakeGh()
     fake.search = "lag"
     _busy_repo(fake)
@@ -523,7 +600,7 @@ def test_a_lost_create_response_is_retried_onto_the_record_even_when_search_lags
     first = _sync(remote, MemoryStore())
     assert first.actions == ["issue:create #1501"]
     created = fake.issues[-1]
-    assert [x["name"] for x in created["labels"]] == [work_label("W1")] == ["claude-hr-work:W1"]
+    assert [x["name"] for x in created["labels"]] == [WORK_LABEL] == ["claude-hr-work"]
     again = _sync(
         GhRemote(REPO, runner=fake), MemoryStore()
     )  # retry: a fresh store, the first run's state is lost
@@ -535,8 +612,8 @@ def test_when_search_fails_the_label_still_finds_the_record():
     fake = FakeGh()
     fake.search = "error"
     _busy_repo(fake)
-    fake.add_issue(f"{MARKER.format(id='W1')}", labels=[work_label("W1")])
-    found = GhRemote(REPO, runner=fake).find_issue(MARKER.format(id="W1"), work_label("W1"))
+    fake.add_issue(f"{MARKER.format(id='W1')}", labels=[WORK_LABEL])
+    found = GhRemote(REPO, runner=fake).find_issue(MARKER.format(id="W1"), WORK_LABEL)
     assert found is not None and found.number == 1501
 
 
@@ -545,26 +622,270 @@ def test_a_strangers_search_hit_is_reported_not_adopted():
     stranger = fake.add_issue(f"{MARKER.format(id='W1')}")
     stranger["author_association"], stranger["user"] = "NONE", {"login": "mallory"}
     remote = GhRemote(REPO, runner=fake)
-    assert remote.find_issue(MARKER.format(id="W1"), work_label("W1")) is None
+    assert remote.find_issue(MARKER.format(id="W1"), WORK_LABEL) is None
     assert remote.untrusted == [1]
-
-
-def test_a_work_id_too_long_for_a_github_label_gets_a_digest_label():
-    long_id = "W" + "x" * 60
-    label = work_label(long_id)
-    assert (
-        len(label) <= 50
-        and label.startswith("claude-hr-work:")
-        and label != f"claude-hr-work:{long_id}"
-    )
-    assert work_label(long_id) == label  # deterministic
-    assert work_label("W1") == "claude-hr-work:W1"
 
 
 def test_the_fixture_remote_accepts_the_label_argument():
     remote = FixtureRemote(REPO)
-    record = remote.create_issue("t", f"x {MARKER.format(id='W1')}", [work_label("W1")])
-    assert remote.find_issue(MARKER.format(id="W1"), work_label("W1")).number == record.number
+    record = remote.create_issue("t", f"x {MARKER.format(id='W1')}", [WORK_LABEL])
+    assert remote.find_issue(MARKER.format(id="W1"), WORK_LABEL).number == record.number
+
+
+def test_one_constant_label_serves_every_work_id_and_is_made_once_per_run():
+    """E3: the label is `claude-hr-work` whatever the work ID (no label per work item on the repository); it is created
+    once per command run, `already_exists` counts as made, and the work ID lives in the body marker only."""
+    fake = FakeGh()
+    remote = GhRemote(REPO, runner=fake)
+    for work_id in ("W1", "fix_login", "W" + "x" * 60):
+        assert _sync(remote, MemoryStore(), work_id).actions[0].startswith("issue:create")
+    assert {x["name"] for r in fake.issues for x in r["labels"]} == {WORK_LABEL}
+    assert fake.labels == {WORK_LABEL}
+    label_posts = [c for c in fake.writes() if f"{API}/labels" in c]
+    assert len(label_posts) == 1  # once for the run, not once per record
+    again = FakeGh()
+    again.labels.add(WORK_LABEL)  # an earlier run made it: the 422 is success
+    _sync(GhRemote(REPO, runner=again), MemoryStore())
+    assert [x["name"] for x in again.issues[0]["labels"]] == [WORK_LABEL]
+
+
+def test_a_refused_label_creation_carries_on_without_the_label():
+    fake = FakeGh()
+    fake.label_create = "refuse"
+    first = _sync(GhRemote(REPO, runner=fake), MemoryStore())
+    assert first.actions == ["issue:create #1"] and fake.issues[0]["labels"] == []
+    # without a label the record is still found (search, then the list) and not duplicated
+    again = _sync(GhRemote(REPO, runner=fake), MemoryStore())
+    assert "create" not in again.actions[0] and len(fake.issues) == 1
+
+
+def test_a_work_id_with_an_underscore_is_found_by_the_label_when_search_lags():
+    """S4: the label lookup used to be skipped for an ID with `_` (the label regex lacked it), so in a repository of more
+    than 1000 issues a retry after a lost create response opened a second record."""
+    fake = FakeGh()
+    fake.search = "lag"
+    _busy_repo(fake)
+    _sync(GhRemote(REPO, runner=fake), MemoryStore(), "fix_login")
+    assert len(fake.issues) == 1501
+    again = _sync(GhRemote(REPO, runner=fake), MemoryStore(), "fix_login")
+    assert "create" not in again.actions[0] and len(fake.issues) == 1501
+
+
+def test_a_labelled_record_beyond_the_first_1000_issues_is_found_with_search_down():
+    fake = FakeGh()
+    fake.search = "error"
+    _busy_repo(fake, 2500)
+    fake.add_issue(MARKER.format(id="W1"), labels=[WORK_LABEL])
+    result = _sync(GhRemote(REPO, runner=fake), MemoryStore())
+    assert result.actions[0].startswith("issue:update #2501") and len(fake.issues) == 2501
+
+
+def test_a_record_of_0_7_0_has_no_label_is_found_by_search_and_gets_the_label_once():
+    fake = FakeGh()
+    _busy_repo(fake)
+    fake.add_issue(MARKER.format(id="W1"))  # made by 0.7.0: no label
+    first = _sync(GhRemote(REPO, runner=fake), MemoryStore())
+    assert first.actions == ["issue:update #1501", "issue:label #1501"]
+    again = _sync(GhRemote(REPO, runner=fake), MemoryStore())
+    assert "label" not in " ".join(again.actions) and len(fake.issues) == 1501
+    assert [x["name"] for x in fake.issues[-1]["labels"]] == [WORK_LABEL]
+
+
+def test_a_search_that_answers_429_goes_on_to_the_label_and_the_list_instead_of_queuing():
+    """E5: HTTP 429 or 5xx of the search is Offline in the transport; find_issue must try the other ways."""
+    fake = FakeGh()
+    fake.search = "429"
+    fake.add_issue(MARKER.format(id="W1"), labels=[WORK_LABEL])
+    remote = GhRemote(REPO, runner=fake)
+    assert remote.find_issue(MARKER.format(id="W1"), WORK_LABEL).number == 1
+    unlabelled = FakeGh()
+    unlabelled.search = "429"
+    unlabelled.add_issue(MARKER.format(id="W1"))  # 0.7.0: only the list has it
+    found = GhRemote(REPO, runner=unlabelled).find_issue(MARKER.format(id="W1"), WORK_LABEL)
+    assert found is not None and found.number == 1
+    result = _sync(GhRemote(REPO, runner=unlabelled), MemoryStore())
+    assert not result.queued and result.actions[0].startswith("issue:update #1")
+
+
+def test_a_search_that_times_out_still_stops_the_lookup():
+    """A transport failure (nothing came back) is not a refusal: the write is queued, never a second record made."""
+
+    def timed_out(cmd, timeout=None, env=None, cwd=None, input_text=None):
+        return subprocess.CompletedProcess(cmd, 124, "", "")
+
+    from claude_hr.eng.remote import Offline
+
+    with pytest.raises(Offline):
+        GhRemote(REPO, runner=timed_out).find_issue(MARKER.format(id="W1"), WORK_LABEL)
+
+
+def test_a_failure_deep_in_the_plain_list_queues_the_write_and_opens_no_second_record():
+    """Missed: a 4xx on page 2 of the plain list raised a RemoteError (the push failed); now the write waits (Offline)."""
+    fake = FakeGh()
+    fake.search = "lag"
+    _busy_repo(fake)
+    fake.list_fails_from_page = 2
+    result = _sync(GhRemote(REPO, runner=fake), MemoryStore())
+    assert result.queued and not result.errors
+    assert len(fake.issues) == 1500  # nothing was created on a half-read list
+
+
+# ---- E1: release and deploy belong to the item's own pull request ------------------------------------------------------------
+
+
+def test_a_tagged_head_of_main_is_no_release_of_an_item_that_did_not_change_it(eng, gh, tmp_path):
+    """E1: right after a release HEAD is the tagged merge commit. Two open items that never touched it must not get a
+    `published` release, and a later `sync push` on a fresh branch must not add one."""
+    top = enrolled(tmp_path, required=("build",))
+    with Ledger.open(top) as led:
+        led.new_work("A2", "Second item", ["more"])
+    sha = head(top)
+    git(top, "tag", "v0.7.0")
+    gh.run_ok(sha, "build")
+    gh.releases["v0.7.0"] = {
+        "html_url": f"https://github.com/{REPO}/releases/tag/v0.7.0",
+        "draft": False,
+    }
+    gh.deployments[sha] = [
+        {"id": 7, "environment": "production", "created_at": "2026-12-01T00:00:00Z"}
+    ]
+    gh.statuses[7] = ["success"]
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert {"release", "deploy"}.isdisjoint(json.loads(run.out)["delivery"])
+    with Ledger.open(top) as led:
+        for item in ("A1", "A2"):
+            assert {"release", "deploy"}.isdisjoint(led.delivery(item)), item
+    git(top, "checkout", "-q", "-b", "feat/new")  # a feature branch with no commit yet
+    assert eng(top, "sync", "push").code == 0
+    with Ledger.open(top) as led:
+        for item in ("A1", "A2"):
+            assert {"release", "deploy"}.isdisjoint(led.delivery(item)), item
+
+
+def test_an_items_pull_request_is_not_applied_to_another_item(eng, gh, tmp_path):
+    """E1 / missed: items A1 and A2 are open and only A1 has a pull request: A2 reports `no pull request` and no release."""
+    top, _feat, _merged = delivered(tmp_path, gh)
+    with Ledger.open(top) as led:
+        led.new_work("A2", "Second item", ["more"])
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    with Ledger.open(top) as led:
+        one, two = led.delivery("A1"), led.delivery("A2")
+    assert one["merge"]["state"] == "merged" and one["release"]["state"] == "tagged"
+    assert two["merge"]["state"] == "none" and "release" not in two and "deploy" not in two
+
+
+def test_a_release_is_judged_against_the_pull_requests_base_branch(tmp_path):
+    from claude_hr.eng.sync import git_release_tags
+
+    top = enrolled(tmp_path)
+    git(top, "checkout", "-q", "-b", "release/x")
+    write(top, "r.txt", "r\n")
+    on_release = commit_all(top, "release work")
+    git(top, "tag", "v2.0.0")
+    git(top, "checkout", "-q", "main")
+    assert git_release_tags(top, on_release, "release/x") == [
+        "v2.0.0"
+    ]  # the item's base contains it
+    assert git_release_tags(top, on_release) == []  # the default branch (main) does not
+    assert (
+        git_release_tags(top, on_release, "no/such") == []
+    )  # a base this clone lacks: not main by default
+    assert git_release_tags(top, on_release, "bad..name") == []
+
+
+def test_the_pull_request_head_wins_over_a_candidate_stored_earlier(eng, gh, tmp_path):
+    """Missed: after `eng ci` on one commit, `sync pull` read CI, release and deploy for that old commit although the
+    pull request had moved on."""
+    top = enrolled(tmp_path, required=("build",), branch="feat/x")
+    old = head(top)
+    write(top, "a.txt", "more\n")
+    new = commit_all(top, "more work")
+    gh.run_ok(old, "build", "failure")
+    gh.run_ok(new, "build")
+    assert (
+        eng(top, "ci").code == 0
+    )  # HEAD is `new`; then the item is linked to a pull request whose head is `new`
+    with Ledger.open(top) as led:
+        led.set_delivery("A1", "candidate", "recorded", ref=old, source="github")
+        led.link("A1", branch="feat/x")
+    gh.add_pr("feat/x", new)
+    assert eng(top, "sync", "push").code == 0
+    assert stored(top, "candidate")["ref"] == new and stored(top, "ci")["state"] == "success"
+
+
+# ---- E4 / S5: one github-write event per item, with that item's own actions -------------------------------------------------
+
+
+def test_a_replay_that_stops_offline_records_a_write_only_for_the_item_that_wrote(
+    eng, gh, tmp_path
+):
+    top = enrolled(tmp_path)
+    with Ledger.open(top) as led:
+        led.new_work("A2", "Second item", ["more"])
+    gh.post_budget = 0  # every issue create answers 503: both writes are queued
+    first = eng(top, "sync", "push")
+    assert gh.issues == [] and "queued" in first.out
+    gh.post_budget = 1  # the next create works, the one after it is Offline again
+    run = eng(top, "sync", "replay")
+    assert len(gh.issues) == 1, run.out + run.err
+    written = "A1" if "[A1]" in gh.issues[0]["title"] else "A2"
+    other = "A2" if written == "A1" else "A1"
+    with Ledger.open(top) as led:
+        mine = [e for e in led.events(written, 50) if e["kind"] == "github-write"]
+        theirs = [e for e in led.events(other, 50) if e["kind"] == "github-write"]
+    assert len(mine) == 1 and "issue:create #1" in mine[0]["note"]
+    assert theirs == []  # nothing was written for it, so no event claims a write
+
+
+# ---- E6: an unknown CI of another commit replaces a known one of an older commit --------------------------------------------
+
+
+def test_an_unknown_ci_of_a_new_commit_replaces_the_success_of_the_old_one(eng, gh, tmp_path):
+    top = enrolled(tmp_path)  # no required list, protection unreadable
+    x = head(top)
+    gh.run_ok(x, "build")
+    assert eng(top, "ci").code == 0 and stored(top, "ci")["state"] == "success"
+    write(top, "a.txt", "y\n")
+    y = commit_all(top, "y")
+    gh.run_ok(y, "build")
+    gh.run_ok(y, "docs", "skipped")
+    run = eng(top, "ci")
+    assert run.code == 0 and "ci: unknown (no required checks configured" in run.out
+    assert "[github] required_checks" in run.out and "protect the branch" in run.out  # the hint
+    assert stored(top, "ci")["state"] == "unknown" and stored(top, "ci")["ref"] == y
+    # offline for the SAME commit still keeps what is known
+    with Ledger.open(top) as led:
+        led.set_delivery("A1", "ci", "success", ref=y, source="github")
+
+    def unreachable(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 1, "", "could not resolve host")
+
+    gh_runs = procutil.run
+    procutil.run = unreachable
+    try:
+        assert eng(top, "ci").code == 0
+    finally:
+        procutil.run = gh_runs
+    assert stored(top, "ci")["state"] == "success"
+
+
+# ---- S6: required-check names are plain text ---------------------------------------------------------------------------------
+
+
+def test_required_check_names_from_protection_are_plain_text_or_dropped_and_counted(
+    eng, gh, tmp_path
+):
+    top = enrolled(tmp_path)
+    gh.protection = ["build (ubuntu-latest, 3.12)", "x\x1b[2J", "evil‮name", "ok_name"]
+    gh.run_ok(head(top), "ok_name")
+    run = eng(top, "ci", "--json")
+    report = json.loads(run.out)
+    assert report["required_checks"] == ["build (ubuntu-latest, 3.12)", "ok_name"]
+    assert "\x1b" not in run.out and "‮" not in run.out
+    text = eng(top, "ci")
+    assert "\x1b" not in text.out and "2 name(s) ignored" in text.out
 
 
 # ---- C-M2: milestone and the write switch ------------------------------------------------------------------------------------
@@ -652,6 +973,10 @@ def test_github_keys_round_trip_and_default_to_the_old_behaviour():
         "required_checks = [1]",
         'required_checks = [""]',
         'required_checks = ["a\\nb"]',
+        'required_checks = ["a\\u009b2J"]',  # a C1 control (8-bit CSI)
+        'required_checks = ["a\\u202eb"]',  # a bidi override
+        'required_checks = ["\\u00e9-check"]',  # not plain ASCII
+        'required_checks = ["' + "x" * 101 + '"]',
         "required_checks = [" + ", ".join(f'"c{i}"' for i in range(65)) + "]",
         'write = "yes"',
         "write = 1",

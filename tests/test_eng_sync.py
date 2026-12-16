@@ -823,6 +823,8 @@ def test_sync_through_gh_remote_end_to_end_with_a_fake_runner():
 
     def answer_create(cmd, timeout=None, env=None, cwd=None, input_text=None):
         runner.calls.append((list(cmd), {"input_text": input_text}))
+        if "POST" in cmd and f"repos/{REPO}/labels" in cmd:  # the work label is made first
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
         if "POST" in cmd:
             created["body"] = json.loads(input_text)["body"]
             return subprocess.CompletedProcess(cmd, 0, json.dumps(created), "")
@@ -842,8 +844,9 @@ def test_sync_through_gh_remote_end_to_end_with_a_fake_runner():
         origin_repo=REPO,
     )
     assert result.actions == ["issue:create #1"]
-    post = [c for c in runner.calls if "POST" in c[0]][0]
-    assert MARKER.format(id="W1") in json.loads(post[1]["input_text"])["body"]
+    post = [c for c in runner.calls if "POST" in c[0] and f"repos/{REPO}/issues" in c[0]][0]
+    sent = json.loads(post[1]["input_text"])
+    assert MARKER.format(id="W1") in sent["body"] and sent["labels"] == ["claude-hr-work"]
     assert all("Ship the greeting" not in a for c in runner.calls for a in c[0])
 
 
