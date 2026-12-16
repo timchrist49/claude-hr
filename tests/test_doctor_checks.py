@@ -408,12 +408,14 @@ def test_doctor_does_not_touch_the_settings_it_inspects(sandbox, fake_claude):
 
 
 # ---- plugins and the footprint budget --------------------------------------------------------------------------------
-STANDARD_WITHOUT_HEADROOM = (
+PLUGIN_LIST_WITHOUT_HEADROOM = (
     "hr-core",
     "hr-gates",
     "claude-md-management",
     "security-guidance",
     "context7",
+    "hr-engineering",
+    "ponytail",
 )
 
 
@@ -428,16 +430,34 @@ def test_plugins_check_does_not_ask_for_a_plugin_that_sync_will_not_install(
     from claude_hr.claude_setup import ClaudeSetup
 
     monkeypatch.setattr(
-        ClaudeSetup, "_installed_plugins", lambda self: _listing(STANDARD_WITHOUT_HEADROOM)
+        ClaudeSetup, "_installed_plugins", lambda self: _listing(PLUGIN_LIST_WITHOUT_HEADROOM)
     )
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "false")
     got = checks()["plugins"]
-    assert got.status == "ok" and "5/5" in got.detail and not got.fix
+    assert got.status == "ok" and "7/7" in got.detail and not got.fix
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     got = checks()["plugins"]
-    assert got.status == "warn" and "headroom-snip" in got.fix and "5/6" in got.detail
-    # the unattended update never installs plugins: a missing one is doctor's to report, `plugins sync` is the fix
+    assert got.status == "warn" and "headroom-snip" in got.fix and "7/8" in got.detail
+    assert "profile" not in got.detail  # one list, no profile to name
     assert got.fix.startswith("claude-hr-ctl plugins sync")
+
+
+def test_plugins_check_names_a_machine_whose_record_has_no_plugins_entry(
+    sandbox, fake_claude, monkeypatch
+):
+    """The daily update adds missing plugins only for a machine whose `setup` recorded the plugins step (a machine set up
+    with --skip plugins, or by a release before that was recorded, keeps what it has): doctor says so, as it does for settings."""
+    from claude_hr import claude_setup
+    from claude_hr.claude_setup import ClaudeSetup
+
+    monkeypatch.setattr(ClaudeSetup, "_installed_plugins", lambda self: _listing(["hr-core"]))
+    _apply_baseline()
+    claude_setup.record_applied_version("settings", "claude-md")
+    got = checks()["plugins"]
+    assert got.status == "warn" and "no plugins entry" in got.detail
+    claude_setup.record_applied_version("plugins")
+    got = checks()["plugins"]
+    assert got.status == "warn" and "no plugins entry" not in got.detail
 
 
 def test_footprint_budget_is_checked_from_the_plugin_list_doctor_already_fetched(
@@ -474,10 +494,10 @@ def test_footprint_budget_is_checked_from_the_plugin_list_doctor_already_fetched
     assert checks()["footprint"].status == "ok"
     monkeypatch.setenv("CLAUDE_HR_FOOTPRINT__BUDGET_STANDARD_TOKENS", "500")
     assert checks()["footprint"].status == "warn"  # the cap is configurable
-    # other profiles add plugins on purpose: the estimate is shown, the cap does not apply
+    # there are no profiles: the cap applies whenever it is set, and an old profile setting changes nothing
     monkeypatch.setenv("CLAUDE_HR_PLUGINS__PROFILE", "full")
     got = checks()["footprint"]
-    assert got.status == "ok" and "no cap set" in got.detail
+    assert got.status == "warn" and "no cap set" not in got.detail
     monkeypatch.delenv("CLAUDE_HR_PLUGINS__PROFILE")
     monkeypatch.delenv("CLAUDE_HR_FOOTPRINT__BUDGET_STANDARD_TOKENS")
     monkeypatch.setattr(ClaudeSetup, "_installed_plugins", lambda self: [])

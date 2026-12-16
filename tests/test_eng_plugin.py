@@ -1,9 +1,10 @@
-"""The hr-engineering plugin (plugins/hr-engineering) and what wires it in: the profile, the marketplace entry, the guidance text
+"""The hr-engineering plugin (plugins/hr-engineering) and what wires it in: the marketplace entry, the guidance text
 that SessionStart injects and the footprint verdicts.
 
 Proved here, offline: the eight roles and nine skills have the shape the design gives them (docs/ENGINEERING.md, sections 6 to
-9); the hook commands, run for real under `sh`, cost nothing in a project that is not enrolled, call `claude-hr-hook eng EVENT`
-in one that is, and turn every failure of that call into exit 0; the real `claude plugin validate` loads the whole plugin when
+9); the hook commands, run for real under `sh`, cost nothing in a project that is not enrolled (SessionStart also starts Python
+in a git work tree that is not enrolled and not declined: that is where a repository enrols itself privately), call
+`claude-hr-hook eng EVENT` in one that is, and turn every failure of that call into exit 0; the real `claude plugin validate` loads the whole plugin when
 the CLI is installed. Not proved here: that Claude Code delivers Interrupt, PreCompact and SessionEnd to the hooks, or selects
 the models the agents name (section 11 of the design: that needs a live worker).
 """
@@ -349,8 +350,9 @@ def _script_of(command: str) -> str:
 
 def test_every_hook_command_is_a_pre_check_then_a_call_that_cannot_fail():
     """The shape the design fixes in section 8: no `exec` (a stale claude-hr-hook that does not know `eng` exits 2, and
-    Claude Code reads that as a block of the prompt or of stopping), and `|| exit 0` after the call."""
-    pre_checks = set()
+    Claude Code reads that as a block of the prompt or of stopping), and `|| exit 0` after the call. Eight events share one
+    enrollment pre-check; SessionStart has its own (it also looks for a git work tree that can enrol itself)."""
+    pre_checks = {}
     for event, (_, arg, _) in HOOKS.items():
         command = hooks_json()[event][0]["hooks"][0]["command"]
         script = _script_of(command)
@@ -360,8 +362,17 @@ def test_every_hook_command_is_a_pre_check_then_a_call_that_cannot_fail():
         pre = script[: -len(tail)]
         assert '"${CLAUDE_PROJECT_DIR:-.}"' in pre and ".claude/hr-eng.toml" in pre, event
         assert "-lt 6" in pre and pre.endswith("|| exit 0"), event
-        pre_checks.add(pre)
-    assert len(pre_checks) == 1, "every hook must make the same enrollment check"
+        pre_checks[event] = pre
+    own = pre_checks.pop("SessionStart")
+    assert len(set(pre_checks.values())) == 1, (
+        "the other eight hooks must make the same enrollment check"
+    )
+    (shared,) = set(pre_checks.values())
+    assert own != shared
+    # SessionStart: the enrollment file wins, else the first .git entry decides, and a declined clone (the no-auto marker
+    # inside .git) stops before Python starts
+    assert "no-auto" in own and ".git" in own and "no-auto" not in shared and ".git" not in shared
+    assert own.index(".claude/hr-eng.toml") < own.index(".git")
 
 
 SH = shutil.which("sh")
@@ -430,9 +441,12 @@ class Rig:
         stdout: str = "",
         stderr: str = "",
         path: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env.pop("CLAUDE_PROJECT_DIR", None)
+        env.pop("CLAUDE_HR_ENGINEERING__AUTO_ENROLL", None)
+        env.update(extra_env or {})
         if project_dir is not None:
             env["CLAUDE_PROJECT_DIR"] = str(project_dir)
         env["PATH"] = path if path is not None else str(self.bin) + os.pathsep + env.get("PATH", "")
@@ -576,6 +590,136 @@ def test_a_folder_called_hr_eng_toml_is_not_an_enrollment(rig):
     assert rig.calls == []
 
 
+# SessionStart's own pre-check: a git work tree that is not enrolled starts Python (that is where it enrols itself privately),
+# unless the clone is declined (<.git>/claude-hr-eng/no-auto); a folder with neither enrollment nor .git does not.
+@needs_sh
+def test_session_start_in_a_git_work_tree_that_is_not_enrolled_calls_the_hook(rig):
+    skip_when_enrolled_above(rig.project)
+    (rig.project / ".git").mkdir()
+    run = rig.run(command_for("start"), project_dir=rig.project, payload='{"cwd": "x"}')
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert rig.calls == ["eng start"]
+    assert rig.stdin.read_text(encoding="utf-8") == '{"cwd": "x"}'
+
+
+@needs_sh
+def test_session_start_in_a_declined_clone_starts_no_python(rig):
+    skip_when_enrolled_above(rig.project)
+    marker = rig.project / ".git" / "claude-hr-eng" / "no-auto"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"")
+    run = rig.run(command_for("start"), project_dir=rig.project, exit_code=2, stdout="noise")
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert rig.calls == []
+
+
+@needs_sh
+def test_the_no_auto_marker_does_not_silence_an_enrolled_project(rig):
+    marker = rig.project / ".git" / "claude-hr-eng" / "no-auto"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"")
+    rig.enroll()
+    run = rig.run(command_for("start"), project_dir=rig.project)
+    assert run.returncode == 0 and rig.calls == ["eng start"]
+
+
+@needs_sh
+@pytest.mark.parametrize("dot_git", ["folder", "file"])
+def test_session_start_with_auto_enrol_turned_off_starts_no_python_in_a_work_tree_that_is_not_enrolled(
+    rig, dot_git
+):
+    """CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0 is the machine-wide opt-out: the shell sees it, so Python never starts in every
+    repository (a fake hook binary records its calls: there must be none)."""
+    skip_when_enrolled_above(rig.project)
+    if dot_git == "folder":
+        (rig.project / ".git").mkdir()
+    else:
+        (rig.project / ".git").write_text("gitdir: /elsewhere/worktrees/x\n", encoding="utf-8")
+    off = {"CLAUDE_HR_ENGINEERING__AUTO_ENROLL": "0"}
+    run = rig.run(
+        command_for("start"), project_dir=rig.project, exit_code=2, stdout="noise", extra_env=off
+    )
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert rig.calls == []
+    # without the variable (or with another value) the same tree does start it
+    run = rig.run(command_for("start"), project_dir=rig.project)
+    assert run.returncode == 0 and rig.calls == ["eng start"]
+    run = rig.run(
+        command_for("start"),
+        project_dir=rig.project,
+        extra_env={"CLAUDE_HR_ENGINEERING__AUTO_ENROLL": "1"},
+    )
+    assert rig.calls == ["eng start", "eng start"]
+
+
+@needs_sh
+def test_the_auto_enrol_opt_out_does_not_silence_an_enrolled_project(rig):
+    rig.enroll()
+    (rig.project / ".git").mkdir()
+    run = rig.run(
+        command_for("start"),
+        project_dir=rig.project,
+        extra_env={"CLAUDE_HR_ENGINEERING__AUTO_ENROLL": "0"},
+    )
+    assert run.returncode == 0 and rig.calls == ["eng start"]
+
+
+@needs_sh
+def test_session_start_with_a_dot_git_file_leaves_the_decision_to_python(rig):
+    """A linked worktree or a submodule has a `.git` FILE: the shell cannot see the marker, so Python decides."""
+    skip_when_enrolled_above(rig.project)
+    (rig.project / ".git").write_text("gitdir: /elsewhere/worktrees/x\n", encoding="utf-8")
+    run = rig.run(command_for("start"), project_dir=rig.project)
+    assert run.returncode == 0 and rig.calls == ["eng start"]
+
+
+@needs_sh
+@pytest.mark.parametrize("depth", [1, 3, 5])
+def test_session_start_finds_the_git_work_tree_above_the_folder(rig, depth):
+    skip_when_enrolled_above(rig.project)
+    (rig.project / ".git").mkdir()
+    folder = rig.project.joinpath(*"abcde"[:depth])
+    folder.mkdir(parents=True)
+    run = rig.run(command_for("start"), project_dir=folder)
+    assert run.returncode == 0 and rig.calls == ["eng start"]
+
+
+@needs_sh
+def test_session_start_stops_at_the_first_git_entry_so_a_parent_enrollment_does_not_capture_a_nested_repository(
+    rig,
+):
+    """The Python side stops at the first .git too (project.find_enrollment): a nested clone that is declined must not be
+    started because a folder above it is enrolled."""
+    rig.enroll()
+    nested = rig.project / "vendor" / "lib"
+    marker = nested / ".git" / "claude-hr-eng" / "no-auto"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"")
+    run = rig.run(command_for("start"), project_dir=nested)
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert rig.calls == []
+
+
+@needs_sh
+def test_session_start_outside_any_git_work_tree_and_enrollment_costs_nothing(rig):
+    skip_when_enrolled_above(rig.project)
+    run = rig.run(command_for("start"), project_dir=rig.project, exit_code=2, stdout="noise")
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert rig.calls == []
+
+
+@needs_sh
+def test_session_start_without_claude_hr_hook_on_path_still_exits_zero_in_a_git_work_tree(rig):
+    skip_when_enrolled_above(rig.project)
+    (rig.project / ".git").mkdir()
+    only_sh = os.path.dirname(SH)
+    if shutil.which("claude-hr-hook", path=only_sh):
+        pytest.skip("a claude-hr-hook is installed next to sh")
+    run = rig.run(command_for("start"), project_dir=rig.project, path=only_sh, exit_code=2)
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert rig.calls == []
+
+
 # ---- the real CLI -----------------------------------------------------------------------------------------------------
 def test_claude_plugin_validate_loads_every_part_and_knows_every_event(tmp_path):
     claude = shutil.which("claude")
@@ -616,7 +760,7 @@ def test_claude_plugin_validate_loads_every_part_and_knows_every_event(tmp_path)
         assert f"skills: hr-engineering:{name}" in out, name
 
 
-# ---- the manifest, the marketplace and the profile ---------------------------------------------------------------------
+# ---- the manifest, the marketplace and the README -------------------------------------------------------------------------
 def test_the_manifest_and_the_marketplace_entry_agree_with_the_version_of_the_package():
     manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
@@ -629,48 +773,33 @@ def test_the_manifest_and_the_marketplace_entry_agree_with_the_version_of_the_pa
     assert manifest["version"] == entry["version"] == __version__
     assert f'version = "{__version__}"' in pyproject
     assert entry["source"] == "./plugins/hr-engineering" and entry["category"] == "productivity"
-    assert "engineering" in entry["description"] and "opt-in" in manifest["description"].lower()
+    assert "engineering" in entry["description"]
 
 
-def test_the_engineering_profile_is_standard_plus_this_plugin_and_no_other_profile_has_it():
-    from claude_hr import claude_setup, config
-    from claude_hr.headroom import Headroom
-
-    cfg = config.load()
-    setup = claude_setup.ClaudeSetup(cfg, Headroom(cfg), Path("/fake/claude"))
-    plan = setup.plugin_plan()
-    standard = setup.profile_plugins(plan, "standard")
-    assert setup.profile_plugins(plan, "engineering") == [*standard, "hr-engineering@claude-hr"]
-    assert "claude-hr" in plan["marketplaces"]
-    for other in ("minimal", "standard", "process", "audit", "full", "lean-output"):
-        assert "hr-engineering@claude-hr" not in setup.profile_plugins(plan, other), other
-    profile = plan["profiles"]["engineering"]
-    assert profile["extends"] == "standard" and profile["plugins"] == ["hr-engineering@claude-hr"]
-    assert_all(
-        profile["description"],
-        "listed in every session | Python | every prompt | every stop | 600 | enrolled",
-    )
-
-
-def test_the_readme_says_what_it_is_that_it_is_opt_in_how_to_enroll_the_cost_and_how_to_turn_it_off():
+def test_the_readme_says_what_it_is_that_it_enrolls_privately_the_cost_and_how_to_turn_it_off():
     text = (PLUGIN / "README.md").read_text(encoding="utf-8")
     assert len(text.split()) >= 60
     assert_all(
         text,
-        "opt-in | claude-hr-ctl eng enroll | .claude/hr-eng.toml | profile engineering | 600 tokens | start Python",
+        "part of the setup | no separate profile | private | .claude/hr-eng.toml | .claude/hr/ | info/exclude"
+        " | fail closed | claude-hr-ctl eng enroll --private --repair | claude-hr-ctl eng unenroll | --no-auto"
+        " | claude-migrate | 600 tokens | start Python",
     )
+    assert "profile engineering" not in text and "setup --profile" not in text
     cost, off = text.split("## What it costs", 1)[1].split("## Turning it off", 1)
-    # both situations are priced: installed but not enrolled, and enrolled
+    # both situations are priced: not enrolled (or declined), and enrolled
     assert_all(
         cost,
-        "not enrolled | about 400 tokens | No Python starts | Enrolled project | start Python"
-        " | every prompt and every stop | about 600 tokens | at most one short",
+        "not a git work tree | about 400 tokens | No Python starts | Enrolled project | start Python"
+        " | every prompt and every stop | about 600 tokens | at most one short | stays quiet",
     )
     assert_all(
         off,
-        "delete `.claude/hr-eng.toml` | claude plugin disable hr-engineering@claude-hr --scope project"
-        " | claude-hr-ctl setup --profile standard --prune | claude plugin uninstall hr-engineering@claude-hr",
+        "claude-hr-ctl eng unenroll --apply --no-auto | CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0"
+        " | claude plugin disable hr-engineering@claude-hr --scope project"
+        " | claude plugin uninstall hr-engineering@claude-hr",
     )
+    assert "--profile" not in off and "--prune" not in off
 
 
 def test_hr_plan_points_enrolled_projects_with_several_deliverables_to_the_initiative_plan():

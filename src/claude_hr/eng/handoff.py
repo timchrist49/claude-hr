@@ -571,9 +571,11 @@ def ensure_entry_block(top: str | os.PathLike[str], cfg: Any, *, apply: bool) ->
     Returns "created" / "would-create" (no entry file: one is created holding just the block), "added" / "would-add"
     (appended to an existing file), "updated" / "would-update", "unchanged", or "malformed" (a begin marker without its
     end marker, an entry file that is not a regular file, or a path through a symbolic link or junction or out of the
-    repository: nothing is written)."""
+    repository: nothing is written). A private project (`cfg.private`) never gets a block: "unchanged"."""
     from .project import write_path_problem
 
+    if getattr(cfg, "private", False):
+        return "unchanged"  # nothing of a private project goes into a file the repository tracks
     root = Path(top)
     rel = entry_file(root, cfg)
     path = root / rel

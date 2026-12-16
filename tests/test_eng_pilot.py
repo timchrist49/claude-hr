@@ -144,9 +144,6 @@ class Sandbox:
         except FileNotFoundError:
             return {}
 
-    def set_profile(self, name: str) -> None:
-        write(self.hr, "config.toml", f'[plugins]\nprofile = "{name}"\n')
-
     def enable_eng(self, on: bool) -> None:
         data = self.settings()
         plugins = data.setdefault("enabledPlugins", {})
@@ -168,8 +165,12 @@ def sb(tmp_path) -> Sandbox:
             "install.ps1": "Write-Host old\n",
         },
     )
-    write(s.hr, "config.toml", '# my own comment\n[plugins]\nprofile = "standard"\n')
-    write(s.claude, "settings.json", json.dumps({"enabledPlugins": {"hr-core@claude-hr": True}}))
+    write(s.hr, "config.toml", "# my own comment\n[plugins]\nextra = []\n")
+    write(
+        s.claude,
+        "settings.json",
+        json.dumps({"enabledPlugins": {"hr-core@claude-hr": True, pilot.ENG_PLUGIN: True}}),
+    )
     s.install_tools(OLD)
     s.tool(s.claudebin, "claude", "claude", "x")
     s.tool(
@@ -235,10 +236,6 @@ class FakeRunner:
                 return self.install_rc
             shutil.copytree(src, self.s.repo, ignore=shutil.ignore_patterns(".git"))
             self.s.install_tools(self.version or NEW)
-            pflag = "-Profile" if os.name == "nt" else "--profile"
-            if pflag in a:  # what `claude-hr-ctl setup --profile X` does
-                self.s.set_profile(a[a.index(pflag) + 1])
-                self.s.enable_eng(a[a.index(pflag) + 1] in pilot.ENG_PROFILES)
             return 0
         if a[1:4] == ["tool", "install", "--force"]:
             text = (Path(a[-1]) / "src" / "claude_hr" / "__init__.py").read_text(encoding="utf-8")
@@ -246,12 +243,6 @@ class FakeRunner:
             return 0
         if a[1:3] == ["tool", "uninstall"]:
             self.s.remove_tools()
-            return 0
-        if a[1:3] == ["plugin", "uninstall"]:
-            self.s.enable_eng(False)
-            return 0
-        if a[1:3] == ["config", "set"]:
-            self.s.set_profile(a[4])
             return 0
         raise AssertionError(f"unexpected command: {a}")
 
@@ -515,7 +506,8 @@ def test_preview_changes_nothing_and_says_what_apply_would_do(sb, pkg):
     assert (r.installed_version, r.version, r.relation) == (OLD, NEW, "an upgrade")
     assert r.commit == pkg.commit and r.package_name == TOP and not r.already_installed
     assert str(sb.repo) in r.replaces[0] and ".git goes into the snapshot" in r.replaces[0]
-    assert str(sb.tooldir) in r.replaces[1] and "standard" in r.replaces[2]
+    assert str(sb.tooldir) in r.replaces[1] and len(r.replaces) == 2
+    assert "profile" not in r.render()
     assert str(sb.config) in r.leaves[0] and str(sb.claude) in r.leaves[1]
     assert r.omni == {str(sb.omni): sha(sb.omni.read_bytes())}
     assert "Nothing was changed." in r.render()
@@ -539,11 +531,13 @@ def test_apply_health_second_apply_and_rollback(sb, pkg):
     assert install[-2:] == sandbox_flags and (
         "--profile" not in install and "-Profile" not in install
     )
+    assert not [c for c in runner.calls if c[1:3] in (["plugin", "uninstall"], ["config", "set"])]
     snap = sb.hr / "pilot" / "snapshots" / "1"
     assert tree(snap / "repo") == repo_before and (snap / "repo" / ".git").is_dir()
     assert (snap / "config.toml").read_bytes() == config_before
     meta = json.loads((snap / "meta.json").read_text(encoding="utf-8"))
-    assert (meta["profile"], meta["installed_version"], meta["repo_git"]) == ("standard", OLD, True)
+    assert (meta["installed_version"], meta["repo_git"]) == (OLD, True)
+    assert "profile" not in meta, "the profile is no longer recorded"
     assert meta["launcher_hashes"] == {str(sb.omni): sha(omni_before[0])}
     h = pilot.health(sb.env)
     assert [i.name for i in h.items] == [
@@ -613,6 +607,120 @@ def test_a_crash_at_any_step_is_finished_or_undone(sb, pkg, step, recover_with):
     assert not list((sb.hr / "pilot" / "snapshots").glob("*.partial"))
 
 
+# ---- data written by claude-hr 0.4 to 0.6 (a plugin profile in the snapshot and in the journal) -------------------------
+def _journal_path(sb) -> Path:
+    return sb.hr / "pilot" / "journal.json"
+
+
+def _edit_json(path: Path, change) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _no_plugin_or_config_command(runner: FakeRunner) -> bool:
+    return not [c for c in runner.calls if c[1:3] in (["plugin", "uninstall"], ["config", "set"])]
+
+
+@pytest.mark.parametrize("previous", ["standard", "engineering", "complete", "minimal"])
+def test_a_snapshot_of_an_older_claude_hr_with_a_profile_rolls_back_code_only(sb, pkg, previous):
+    repo_before = tree(sb.repo)
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    _edit_json(
+        sb.hr / "pilot" / "snapshots" / "1" / "meta.json", lambda m: m.update(profile=previous)
+    )
+    runner = FakeRunner(sb)
+    rb = pilot.rollback(env=sb.env, installer_runner=runner)
+    assert rb.ok, rb.render()
+    old_state(sb, repo_before)
+    assert _no_plugin_or_config_command(runner), runner.calls
+    assert pilot.ENG_PLUGIN in sb.settings()["enabledPlugins"]
+
+
+def test_an_apply_interrupted_at_the_old_profile_step_is_undone(sb, pkg):
+    repo_before = tree(sb.repo)
+    runner = FakeRunner(sb)
+    with pytest.raises(SystemExit):
+        pilot.apply(
+            pkg.path,
+            expected_sha256=pkg.sha256,
+            env={**sb.env, pilot.CRASH_ENV: "installing"},
+            installer_runner=runner,
+        )
+    # what 0.4 to 0.6 left when they died inside a restore, at their 'profile' step
+    _edit_json(
+        _journal_path(sb),
+        lambda j: j["steps"].extend(
+            [
+                {"step": "restoring", "at": 1},
+                {"step": "reinstalling", "at": 2},
+                {"step": "profile", "at": 3},
+            ]
+        ),
+    )
+    _edit_json(
+        sb.hr / "pilot" / "snapshots" / "1" / "meta.json", lambda m: m.update(profile="engineering")
+    )
+    again = FakeRunner(sb)
+    rb = pilot.rollback(env=sb.env, installer_runner=again)
+    assert rb.ok and rb.recovered, rb.render()
+    old_state(sb, repo_before)
+    assert _no_plugin_or_config_command(again), again.calls
+
+
+def test_an_old_profile_only_rollback_journal_is_closed_without_error(sb, pkg):
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    _journal_path(sb).write_text(
+        json.dumps(
+            {
+                "op": "rollback",
+                "profile_only": True,
+                "snapshot": 1,
+                "state": "running",
+                "steps": [{"step": "profile", "at": 1}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = FakeRunner(sb)
+    second = pilot.build(pkg.path.parent.parent / "source repo", pkg.path.parent / "o2", number=2)
+    r = pilot.apply(second.path, expected_sha256=second.sha256, env=sb.env, installer_runner=runner)
+    assert r.ok and any("profile-only rollback" in x for x in r.recovered), r.render()
+    assert sb.version() == NEW and _no_plugin_or_config_command(runner)
+
+
+def test_an_old_full_rollback_journal_at_the_profile_step_is_finished(sb, pkg):
+    repo_before = tree(sb.repo)
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    _journal_path(sb).write_text(
+        json.dumps(
+            {
+                "op": "rollback",
+                "profile_only": False,
+                "snapshot": 1,
+                "state": "running",
+                "steps": [{"step": "restoring", "at": 1}, {"step": "profile", "at": 2}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _edit_json(
+        sb.hr / "pilot" / "snapshots" / "1" / "meta.json", lambda m: m.update(profile="complete")
+    )
+    runner = FakeRunner(sb)
+    r = pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner)
+    assert r.ok and any("finished the interrupted rollback" in x for x in r.recovered), r.render()
+    assert _no_plugin_or_config_command(runner)
+    assert repo_before  # the rolled-back code was then replaced again by this apply
+    new_state(sb, pkg)
+
+
 def test_an_installer_killed_halfway_is_undone_by_the_next_apply(sb, pkg):
     repo_before = tree(sb.repo)
     with pytest.raises(SystemExit):
@@ -677,48 +785,68 @@ def test_a_rollback_after_a_failed_apply_returns_to_before_the_last_good_one(sb,
     old_state(sb, repo_before)
 
 
-def test_profile_only_rollback_keeps_the_new_cli(sb, pkg):
-    with pytest.raises(pilot.PilotError) as e:
-        pilot.apply(
-            pkg.path,
-            expected_sha256=pkg.sha256,
-            profile="Bad Name",
-            env=sb.env,
-            installer_runner=FakeRunner(sb),
-        )
-    assert code_of(e) == "bad-profile"
+def test_profile_arguments_are_accepted_and_ignored(sb, pkg, capsys):
     runner = FakeRunner(sb)
     r = pilot.apply(
         pkg.path,
         expected_sha256=pkg.sha256,
-        profile="engineering",
+        profile="engineering",  # any string, even one that was never a profile
         env=sb.env,
         installer_runner=runner,
     )
     assert r.status == "installed" and r.health.ok
-    pflag = "-Profile" if os.name == "nt" else "--profile"
-    assert runner.calls[0][runner.calls[0].index(pflag) + 1] == "engineering"
-    sb.enable_eng(False)  # the profile wants the plugin: health says so, and changes nothing
-    item = {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"]
-    assert not item.ok and "does not enable it" in item.reason
-    assert pilot.ENG_PLUGIN not in sb.settings()["enabledPlugins"]
-    sb.enable_eng(True)
+    (install,) = runner.calls
+    assert "--profile" not in install and "-Profile" not in install and "engineering" not in install
+    # a second apply of the same digest still does nothing, whatever profile the old command line names
+    again = pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, profile="minimal", env=sb.env, installer_runner=runner
+    )
+    assert again.status == "already installed" and len(runner.calls) == 1
 
+    # --profile-only is a true no-op: it must not roll the worker back (it used to only remove the engineering plugin)
+    snaps = sorted(p.name for p in (sb.hr / "pilot" / "snapshots").glob("*"))
+    journal = (
+        (sb.hr / "pilot" / "journal.json").read_bytes()
+        if (sb.hr / "pilot" / "journal.json").exists()
+        else None
+    )
+    calls = len(runner.calls)
     rb = pilot.rollback(profile_only=True, env=sb.env, installer_runner=runner)
-    assert rb.ok and rb.profile_only, rb.render()
-    claude_cmd, ctl_cmd = runner.calls[1:]
-    assert claude_cmd[1:] == ["plugin", "uninstall", pilot.ENG_PLUGIN, "--scope", "user", "-y"]
-    assert Path(ctl_cmd[0]).parent == sb.toolbin and ctl_cmd[1:] == [
-        "config",
-        "set",
-        "plugins.profile",
-        "standard",
-    ]
-    assert sb.version() == NEW and not (sb.repo / ".git").exists(), "profile-only keeps the new CLI"
-    assert pilot.ENG_PLUGIN not in sb.settings()["enabledPlugins"]
-    assert 'profile = "standard"' in sb.config.read_text(encoding="utf-8")
-    assert pilot.rollback(profile_only=True, env=sb.env, installer_runner=runner).ok
-    assert len(runner.calls) == 3, "a repeated profile-only rollback has nothing left to do"
+    assert rb.ok and rb.snapshot is None and rb.exit_code == 0, rb.render()
+    assert rb.message == "nothing to do: --profile-only is ignored since 0.7.0"
+    assert rb.render() == rb.message + "\n"
+    assert sb.version() == NEW, "the installed version is unchanged"
+    assert len(runner.calls) == calls, "nothing was reinstalled"
+    assert sorted(p.name for p in (sb.hr / "pilot" / "snapshots").glob("*")) == snaps
+    jp = sb.hr / "pilot" / "journal.json"
+    assert (jp.read_bytes() if jp.exists() else None) == journal
+    assert pilot.ENG_PLUGIN in sb.settings()["enabledPlugins"], (
+        "a rollback leaves the plugins alone"
+    )
+
+    assert pilot.PROFILE_NOTE == "note: --profile is ignored; claude-hr has one setup since 0.7.0"
+
+
+def test_the_command_line_accepts_the_old_flags_and_prints_the_note(monkeypatch, capsys):
+    seen = {}
+
+    class Done:
+        exit_code = 0
+
+        def render(self):
+            return "done\n"
+
+    # stubbed: the real apply and rollback would act on whatever environment this process has
+    monkeypatch.setattr(pilot, "apply", lambda package, **kw: seen.update(apply=kw) or Done())
+    monkeypatch.setattr(pilot, "rollback", lambda **kw: seen.update(rollback=kw) or Done())
+    digest = "0" * 64
+    assert pilot.main(["apply", "p.tar.gz", "--sha256", digest, "--profile", "complete"]) == 0
+    assert pilot.PROFILE_NOTE in capsys.readouterr().err
+    assert pilot.main(["rollback", "--profile-only"]) == 0
+    assert pilot.PROFILE_NOTE in capsys.readouterr().err
+    assert seen["rollback"] == {"profile_only": True}
+    assert pilot.main(["apply", "p.tar.gz", "--sha256", digest]) == 0
+    assert pilot.PROFILE_NOTE not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("missing", ["UV_TOOL_DIR", "UV_TOOL_BIN_DIR"])
@@ -750,36 +878,17 @@ def test_a_live_lock_refuses_and_a_dead_owner_is_taken_over(sb, pkg):
     assert not lock.exists()
 
 
-def test_the_complete_profile_is_judged_like_engineering_because_it_includes_hr_engineering(
-    sb, pkg
-):
-    """`complete` extends `engineering`: a machine on it must have hr-engineering enabled (health), and a rollback to it must
-    not remove the plugin (before 0.6.0 both treated it as a profile without the plugin)."""
-    sb.set_profile("complete")
-    sb.enable_eng(False)
-    item = {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"]
-    assert not item.ok and "does not enable it" in item.reason, item
-    sb.enable_eng(True)
+def test_the_engineering_plugin_is_always_wanted_by_health(sb):
     item = {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"]
     assert item.ok and "is enabled" in item.reason, item
-    sb.set_profile("standard")  # a profile without the plugin never asks for it
     sb.enable_eng(False)
-    assert {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"].ok
-
-
-@pytest.mark.parametrize(
-    ("previous", "removed"), [("complete", False), ("engineering", False), ("standard", True)]
-)
-def test_a_rollback_removes_hr_engineering_only_when_the_previous_profile_lacks_it(
-    sb, previous, removed
-):
-    sb.enable_eng(True)
-    runner = FakeRunner(sb)
-    P = pilot._Paths(sb.env)
-    ok, lines = pilot._restore_profile(P, pilot._Run(P, runner), {"profile": previous})
-    uninstalls = [c for c in runner.calls if c[1:3] == ["plugin", "uninstall"]]
-    assert bool(uninstalls) is removed, (previous, lines, runner.calls)
-    assert ok, lines
+    item = {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"]
+    assert (
+        not item.ok
+        and f"{pilot.ENG_PLUGIN} is wanted, settings.json does not enable it" in item.reason
+    )
+    (sb.claude / "settings.json").unlink()
+    assert not {i.name: i for i in pilot.health(sb.env).items}["engineering plugin"].ok
 
 
 def test_health_names_every_failing_item(sb, pkg):
@@ -981,32 +1090,14 @@ def test_a_rollback_without_uv_refuses_and_can_be_run_again(sb, pkg):
 
 
 # ---- a worker whose python3 is older than 3.11 (Ubuntu 22.04 has 3.10) ----------------------------------------------------------
-CONFIGS = [
-    ('[plugins]\nprofile = "engineering"\n', "engineering"),
-    ("[plugins]\nprofile = 'minimal'  # lean\n", "minimal"),
-    (
-        '[other]\nprofile = "nope"\n[plugins]\nx = 1\nprofile = "standard"\n[after]\nprofile = "no"\n',
-        "standard",
-    ),
-    ("[plugins]\nprofile = standard\n", ""),
-    ("# nothing\n", ""),
-]
-
-
-@pytest.mark.parametrize(("text", "want"), CONFIGS)
-def test_the_profile_is_read_without_tomllib(tmp_path, monkeypatch, text, want):
-    """health reads plugins.profile; on Python 3.10 there is no tomllib and it used to crash with a traceback."""
-    from types import SimpleNamespace
-
-    config = tmp_path / "config.toml"
-    config.write_text(text, encoding="utf-8", newline="\n")
+def test_pilot_needs_no_tomllib_and_health_runs_without_it(sb, monkeypatch):
+    """pilot.py must run on Python 3.10, which has no tomllib: it reads no TOML at all any more."""
+    assert "tomllib" not in Path(pilot.__file__).read_text(encoding="utf-8")
     monkeypatch.setitem(
         sys.modules, "tomllib", None
-    )  # `import tomllib` now raises ImportError, as on 3.10
-    assert pilot._config_profile(SimpleNamespace(config=config)) == want
-    monkeypatch.undo()
-    if want or "profile" not in text or text.startswith("# "):
-        assert pilot._config_profile(SimpleNamespace(config=config)) == want
+    )  # `import tomllib` raises ImportError, as on 3.10
+    items = {i.name: i for i in pilot.health(sb.env).items}
+    assert items["engineering plugin"].ok
 
 
 def test_a_folder_swap_survives_a_rename_that_windows_refuses_for_a_moment(tmp_path, monkeypatch):
@@ -1039,3 +1130,13 @@ def test_a_folder_swap_survives_a_rename_that_windows_refuses_for_a_moment(tmp_p
     (src / "again.txt").write_text("x", encoding="utf-8")
     with pytest.raises(PermissionError):
         pilot._swap_in(src, target)
+
+
+def test_a_profile_only_rollback_from_the_command_line_is_a_clean_noop_in_json_mode(capsys):
+    assert (
+        pilot.main(["rollback", "--profile-only", "--json"]) == 0
+    )  # no sandbox env: it must not even look at it
+    cap = capsys.readouterr()
+    assert pilot.PROFILE_NOTE in cap.err
+    data = json.loads(cap.out)
+    assert data["ok"] and data["snapshot"] is None and "nothing to do" in data["message"]

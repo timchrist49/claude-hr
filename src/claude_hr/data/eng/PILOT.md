@@ -30,10 +30,9 @@ then, from the unpacked package folder:
 
 ```text
 python3 -I pilot.py preview ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>    changes nothing
-python3 -I pilot.py apply   ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>    [--profile engineering]
+python3 -I pilot.py apply   ../claude-hr-worker-v9-pilot-N.tar.gz --sha256 <digest>
 python3 -I pilot.py health                                                              exit 1 when any item fails
 python3 -I pilot.py rollback                                                            the newest snapshot back
-python3 -I pilot.py rollback --profile-only                                             only the plugin profile back
 ```
 
 Every command takes `--json`. Exit codes: 0 done, 1 failed (an apply that restored the snapshot, an unhealthy install, a
@@ -54,10 +53,10 @@ Building the same commit twice gives the same digest.
 * It checks the digest and the manifest of every file, and extracts with no trust in the archive (no absolute path, no `..`,
   no links or devices, size and count limits).
 * It takes a snapshot in `~/.claude-hr/pilot/snapshots/<n>/`: the whole `~/.claude-hr/repo` folder including its `.git`, a copy
-  of `config.toml`, the `uv tool list` text, the plugin profile, the installed version and the hash of the `claudehr-omni`
+  of `config.toml`, the `uv tool list` text, the installed version and the hash of the `claudehr-omni`
   launcher. The tool folders themselves are not copied: rollback reinstalls the tool from the snapshot of the repo folder.
 * It runs the normal installer from the package: `install.sh --local <source>` (Linux, macOS) or
-  `install.ps1 -Local <source>` (Windows), with `--profile` when given. The installer replaces `~/.claude-hr/repo` by a copy
+  `install.ps1 -Local <source>` (Windows). There is one setup, "complete": the installer's `claude-hr-ctl setup` converges the plugins. `apply --profile X` and `rollback --profile-only` are still accepted by older command lines and print `note: --profile is ignored; claude-hr has one setup since 0.7.0`; `apply` ignores the value, and `rollback --profile-only` does nothing at all (see Rollback). The installer replaces `~/.claude-hr/repo` by a copy
   without `.git`, so this worker no longer follows release tags and stays on this digest until the next pilot or a normal
   install.
 * It runs `health`. If the installer or the health check fails, the snapshot is restored automatically and apply exits 1
@@ -70,15 +69,14 @@ Building the same commit twice gives the same digest.
 
 `pilot.py` never writes `config.toml`, Claude Code's settings, memory or projects, and never runs or changes the
 `claudehr-omni` launcher: it only hashes it, and `health` fails if the hash changed since the snapshot. The installer and
-`claude-hr-ctl setup` do what they always do (a `--profile` given to apply is saved in `config.toml` by setup).
+`claude-hr-ctl setup` do what they always do.
 
 ## Rollback
 
 `rollback` restores the newest snapshot: the repo folder with its `.git`, the previous tool reinstalled from it
-(`uv tool install --force --reinstall ~/.claude-hr/repo`), and the previous plugin profile (`claude plugin uninstall
-hr-engineering@claude-hr` when the previous profile did not have it, and `claude-hr-ctl config set plugins.profile <previous>`
-when the profile differs). `rollback --profile-only` does only the profile part and keeps the new claude-hr. Without a
-snapshot it refuses; repeating it is safe.
+(`uv tool install --force --reinstall ~/.claude-hr/repo`). A rollback is code only: it leaves the plugins alone. `rollback --profile-only` (the old command that only removed the engineering plugin) is a no-op: it prints `nothing to do: --profile-only is ignored since 0.7.0`, takes no lock, touches no snapshot or journal and exits 0, so it can never roll the code back. Snapshots and
+interrupted journals written by 0.4 to 0.6 (which record a plugin profile) are still read and the profile part is ignored.
+Without a snapshot it refuses; repeating it is safe.
 
 Caveat: claude-hr older than 0.4.0 refuses a `.claude/hr-verify.toml` that uses the recipe keys `kind`, `produces`, `paths`,
 `needs` or `expect_stdout` (it fails closed). After a rollback to such a version, remove those keys from the recipe of each

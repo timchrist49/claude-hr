@@ -3,7 +3,11 @@
 Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check and a trailing `|| exit 0`
 (plugins/hr-engineering/hooks/hooks.json); docs/ENGINEERING.md section 8 is the specification of every rule here.
 
-* start (SessionStart): rebuilds the ledger from docs/handoff/state.json on a fresh clone, reattaches the session when
+* start (SessionStart): in a git work tree that is not enrolled it enrols the repository PRIVATELY first (enroll.auto_enroll:
+  the untracked folder .claude/hr/ and .claude/hr-eng.toml, both in the clone's git info/exclude; every condition and the
+  setting `auto_enroll` are in that function), and adds one line to the injection that says so. In a private project it
+  re-checks with git that the folder is still excluded and says how to repair it when it is not. Then: rebuilds the ledger
+  from the handoff's state.json on a fresh clone, reattaches the session when
   exactly one open leaf matches this worktree (several: lists them and writes nothing), and injects the framed resume
   brief plus the guidance of data/eng/engineering.md, at most `engineering.inject_chars` (2400) characters. An active
   item is reconciled (the paths changed since its last checkpoint are named, once) on compact or resume, and on startup
@@ -25,7 +29,8 @@ Limits: every handler fails open (handle never raises; a crash is written to cla
 with an 0.8 s busy timeout, skipping its write rather than waiting. Nothing here reads a transcript, and injected text is
 framed as project data. Configuration: reading claude_hr.config costs about 120 ms on the developer PC (more than the
 25 ms allowed), so the packaged defaults below apply, overridden only by CLAUDE_HR_ENGINEERING__NUDGE,
-CLAUDE_HR_ENGINEERING__STOP_BLOCK and CLAUDE_HR_ENGINEERING__INJECT_CHARS.
+CLAUDE_HR_ENGINEERING__STOP_BLOCK, CLAUDE_HR_ENGINEERING__INJECT_CHARS and CLAUDE_HR_ENGINEERING__AUTO_ENROLL (0 turns
+the private auto-enrollment of a git work tree off).
 
 Public entry points: handle(event, payload, env=None), main(argv), priority_switch(prompt),
 substantial_without_work(prompt), claims_completion(text), settings(env), EVENTS.
@@ -56,7 +61,12 @@ FLIGHT_META = (
     "hooks.flight"  # in-flight delegations made while no work item was open (events need an item)
 )
 FLIGHT_KEEP = 40
-DEFAULTS: dict[str, Any] = {"nudge": True, "stop_block": True, "inject_chars": INJECT_MAX}
+DEFAULTS: dict[str, Any] = {
+    "nudge": True,
+    "stop_block": True,
+    "inject_chars": INJECT_MAX,
+    "auto_enroll": True,
+}
 _OPEN = ("active", "paused")
 WITHHELD = "(withheld: it looks like a secret)"
 LESSON_LIMIT = 3  # approved lessons named at session start
@@ -389,10 +399,83 @@ def _compose(parts: list[str], guidance: str, limit: int) -> str:
     return body if len(body) <= limit else body[: limit - 1] + "…"
 
 
-def _handle_start(payload: dict, env) -> dict | None:
+def _created_line(exclude, top) -> str:
+    """The one line the session that enrolled the repository privately adds to its injection."""
+    label = "the clone's git info/exclude"
+    try:
+        if exclude is not None and _same_place(
+            Path(exclude), Path(top) / ".git" / "info" / "exclude"
+        ):
+            label = ".git/info/exclude"
+    except (OSError, ValueError):
+        pass
+    return (
+        "claude-hr created a private engineering workspace for this repository: .claude/hr/ and "
+        f".claude/hr-eng.toml, both listed in {label} (nothing to commit). Remove it with: {CTL} eng unenroll."
+    )
+
+
+def _private_line(top: Path, cfg) -> str:
+    """The one line a later session of a private project adds: where the notes are, or (git no longer ignores the folder)
+    how to repair it. Asks git once (about 0.05 s); an unreadable answer says the normal line, never a false alarm."""
+    from .. import gitexclude
+
+    where = f"{cfg.layout.handoff}/CURRENT.md"
+    try:
+        ignored, detail = gitexclude.verify_private(top)
+    except Exception:  # noqa: BLE001 - the check is a safeguard, not a reason to lose the brief
+        ignored, detail = None, ""
+    if ignored is False:
+        return (
+            f"claude-hr WARNING: the private folder .claude/hr/ is no longer excluded from git ({detail} would show up in "
+            "git status). Write no further files there and never commit or push them. The owner repairs it with: "
+            f"{CTL} eng enroll --private --repair"
+        )
+    return (
+        "Engineering notes for this repository are private (untracked) in .claude/hr/: read "
+        f"{where} for the state; never commit or reference them."
+    )
+
+
+def _auto_enroll(payload: dict, env) -> tuple[Path | None, str]:
+    """(project folder, the line to add) after a private auto-enrollment, else (None, ""). Runs only when the project is
+    not enrolled; enroll.auto_enroll checks every condition and never raises."""
+    start = _start_dir(payload, env)
+    if not start:
+        return None, ""
+    from . import enroll
+
+    result = enroll.auto_enroll(start)
+    if result.status != "enrolled" or result.top is None:
+        if result.transient:
+            # nothing was marked, so the next session tries again: say why once, in one short line (no ledger, no brief)
+            # a fixed sentence: the reason text comes from git and from the repository, so it is not repeated here
+            return None, (
+                "claude-hr could not create the private engineering workspace this time (git was slow or missing, or its "
+                "exclude file could not be written); the next session tries again. Details: "
+                f"{CTL} eng enroll --private (a dry run)."
+            )
+        return None, ""
     top_dir = _enrolled(payload, env)
     if top_dir is None:
-        return None
+        return None, ""
+    return top_dir, _created_line(result.exclude, result.top)
+
+
+def _handle_start(payload: dict, env) -> dict | None:
+    top_dir = _enrolled(payload, env)
+    conf = settings(env)
+    notice = ""
+    if top_dir is None:
+        if not conf["auto_enroll"]:
+            return None
+        top_dir, notice = _auto_enroll(payload, env)
+        if top_dir is None:
+            if notice:  # a transient refusal: the one line, the frame, nothing else
+                return _context(
+                    "SessionStart", _compose([FRAME, notice], "", int(conf["inject_chars"]))
+                )
+            return None
     from . import handoff
     from .project import load_project
 
@@ -401,9 +484,10 @@ def _handle_start(payload: dict, env) -> dict | None:
     except Exception:  # noqa: BLE001 - a broken config still gets the brief with the default layout
         cfg = None
     layout = cfg.layout if cfg is not None else None
+    if not notice and cfg is not None and cfg.private:
+        notice = _private_line(top_dir, cfg)
     source = _s(payload, "source").lower()
     session_id = _s(payload, "session_id")
-    conf = settings(env)
     extra: list[str] = []
     with _open(top_dir, create=True) as led:
         top = led.top
@@ -416,7 +500,7 @@ def _handle_start(payload: dict, env) -> dict | None:
                     report = hydrate(led, shared)
                     if report.created:
                         extra.append(
-                            "Recovered from docs/handoff/state.json: "
+                            f"Recovered from {layout.handoff if layout else 'docs/handoff'}/state.json: "
                             + _short(", ".join(report.created), 200)
                         )
                 except Exception:  # noqa: BLE001 - a bad shared state: the project brief only
@@ -499,7 +583,7 @@ def _handle_start(payload: dict, env) -> dict | None:
             leaf_state = next((w for w in state.get("work", []) if w.get("id") == work_id), {})
             lesson_text = f"{leaf_state.get('objective') or ''} {leaf_state.get('next_step') or ''}"
     extra.extend(_lesson_lines(top, cfg, changed, lesson_text))
-    text = _compose([FRAME, brief, *extra], _guidance(), int(conf["inject_chars"]))
+    text = _compose([FRAME, notice, brief, *extra], _guidance(), int(conf["inject_chars"]))
     return _context("SessionStart", text)
 
 

@@ -29,9 +29,14 @@ END = "<!-- CLAUDE-HR:END -->"
 # version. `uninstall` removes the file together with install.json.
 APPLIED_VERSION_FILE = "applied-version.json"
 BASELINE_STEPS = ("settings", "claude-md", "plugins")
-# What the unattended update job may re-apply: the two ownership-tracked, reversible merges. NEVER plugins or marketplaces
-# (installing code is a decision a person makes: `claude-hr-ctl plugins sync`, which doctor names when one is missing).
-UNATTENDED_STEPS = ("settings", "claude-md")
+# What the unattended update job may re-apply: the two ownership-tracked, reversible merges and, since 0.7.0, the plugins of
+# the one list in plugins.toml (see ClaudeSetup.sync_plugins(unattended=True): it only ADDS what is missing, from marketplaces
+# that are already registered, never with -y, never adds a marketplace and never prunes). Like the others it runs only when the
+# claude-hr version changed and only when `setup` recorded the step: `setup --skip plugins` stays skipped, and a plugin the
+# owner uninstalls by hand stays uninstalled until the next release.
+UNATTENDED_STEPS = ("settings", "claude-md", "plugins")
+# `claude plugin install` of the unattended path: a plugin that takes longer is reported as pending, not waited for
+UNATTENDED_PLUGIN_TIMEOUT = 120
 
 
 def _read_record() -> dict:
@@ -212,12 +217,17 @@ class Step:
 class ClaudeSetup:
     def __init__(self, cfg: Config, hr: Headroom, claude: Path | None, dry: bool = False):
         self.cfg, self.hr, self.claude, self.dry = cfg, hr, claude, dry
+        self._cwd: Path | None = (
+            None  # set only while the unattended plugins step runs (see _unattended_cwd)
+        )
 
     # ---- helpers --------------------------------------------------------------------------
-    def _claude(self, *args: str, timeout: float = 120):
+    def _claude(self, *args: str, timeout: float = 120, input_text: str | None = None):
         if not self.claude:
             return subprocess.CompletedProcess([], 127, "", "claude not found")
-        return procutil.run([str(self.claude), *args], timeout=timeout)
+        return procutil.run(
+            [str(self.claude), *args], timeout=timeout, input_text=input_text, cwd=self._cwd
+        )
 
     def statusline_command(self) -> str:
         """Absolute path to the tiny claude-hr-hook entry point (forward slashes work in cmd, PowerShell and Git Bash)."""
@@ -489,29 +499,21 @@ class ClaudeSetup:
         with (paths.package_data_dir() / "plugins.toml").open("rb") as fh:
             return tomllib.load(fh)
 
-    def profile_plugins(self, plan: dict, profile: str, _seen: set[str] | None = None) -> list[str]:
-        _seen = _seen or set()
-        if profile in _seen:
-            return []
-        _seen.add(profile)
-        prof = plan.get("profiles", {}).get(profile)
-        if prof is None:
-            raise KeyError(
-                f"unknown plugin profile '{profile}' (have: {', '.join(plan.get('profiles', {}))})"
-            )
-        out = self.profile_plugins(plan, prof["extends"], _seen) if prof.get("extends") else []
-        for p in prof.get("plugins", []):
-            if p not in out:
-                out.append(p)
+    def wanted_plugins(self, plan: dict) -> list[str]:
+        """The one list in plugins.toml (since 0.7.0 there are no profiles), in order, without duplicates."""
+        out: list[str] = []
+        for spec in plan.get("plugins", []):
+            if isinstance(spec, str) and spec not in out:
+                out.append(spec)
         return out
 
-    def effective_plugins(self, plan: dict, profile: str) -> list[str]:
-        """The profile's plugins that `plugins sync` really installs: those from a marketplace whose `requires` flag is off
+    def effective_plugins(self, plan: dict) -> list[str]:
+        """The plugins of the list that `plugins sync` really installs: those from a marketplace whose `requires` flag is off
         (headroom-snip with headroom.install_plugins = false) are left out. doctor uses the same list, so it never asks
         for something sync will not do."""
         gates = {n: m.get("requires") for n, m in plan.get("marketplaces", {}).items()}
         out = []
-        for spec in self.profile_plugins(plan, profile):
+        for spec in self.wanted_plugins(plan):
             req = gates.get(spec.partition("@")[2])
             if req and not self.cfg.flag(req):
                 continue
@@ -537,12 +539,15 @@ class ClaudeSetup:
     def _installed_plugins(self) -> list[dict]:
         return self._plugin_list()[0]
 
-    def _known_marketplaces(self) -> set[str]:
+    def _marketplace_names(self) -> set[str] | None:
+        """The names `claude plugin marketplace list --json` gives, or None when claude could not say."""
         r = self._claude("plugin", "marketplace", "list", "--json")
+        if r.returncode != 0:
+            return None
         try:
-            data = json.loads(r.stdout) if r.returncode == 0 else []
+            data = json.loads(r.stdout)
         except json.JSONDecodeError:
-            return set()
+            return None
         names = set()
         for item in data if isinstance(data, list) else data.get("marketplaces", []):
             if isinstance(item, dict) and item.get("name"):
@@ -551,21 +556,128 @@ class ClaudeSetup:
                 names.add(item)
         return names
 
-    def sync_plugins(self, profile: str | None = None, prune: bool = False) -> Step:
+    def _known_marketplaces(self) -> set[str]:
+        return self._marketplace_names() or set()
+
+    @staticmethod
+    def _unattended_cwd() -> Path | None:
+        """A folder claude-hr owns, as the working directory of the unattended `claude plugin` calls: run from inside a
+        cloned repository, claude would read that repository's .claude/settings.json (marketplaces, enabled plugins)."""
+        try:
+            d = paths.state_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        except Exception:  # noqa: BLE001 - never block the update job
+            return None
+
+    def _sync_plugins_unattended(self) -> Step:
+        self._cwd = self._unattended_cwd()
+        try:
+            return self._sync_plugins_unattended_in_cwd()
+        finally:
+            self._cwd = None
+
+    def _sync_plugins_unattended_in_cwd(self) -> Step:
+        """The unattended update job's plugins step: add what the list is missing, and nothing else. No marketplace is ever
+        added (one that is not registered is reported as pending: `setup` registers it, a person decides), no `-y` (a
+        marketplace-declared command is never accepted for anybody), no prune, stdin closed, 120 s per plugin. Fails open:
+        every problem is a line or a `needs` entry, never an exception. A step with `needs` is not recorded as applied, so the
+        next update tries again; one that raised nothing and has no `needs` is complete."""
+        step = Step("plugins")
+        if not self.claude:
+            step.add("skipped: claude not installed")
+            step.needs.append(
+                "plugins: skipped, claude is not installed (tried again at the next update)"
+            )
+            return step
+        try:
+            plan = self.plugin_plan()
+            effective = self.effective_plugins(plan)
+            known = self._marketplace_names()
+            if known is None:
+                step.add("pending: `claude plugin marketplace list` failed")
+                step.needs.append(
+                    "plugins: pending, claude could not list its marketplaces (tried again at the next update)"
+                )
+                return step
+            gates = {n: m.get("requires") for n, m in plan.get("marketplaces", {}).items()}
+            unregistered = {
+                n
+                for n in plan.get("marketplaces", {})
+                if n not in known and not (gates.get(n) and not self.cfg.flag(gates[n]))
+            }
+            needed_mp: set[str] = (
+                set()
+            )  # unregistered marketplaces a MISSING plugin of the list belongs to
+            if "claude-hr" in known and not self.dry:
+                # our own marketplace is a local checkout: re-read it so the plugins of this release are installable
+                self._claude(
+                    "plugin",
+                    "marketplace",
+                    "update",
+                    "claude-hr",
+                    timeout=UNATTENDED_PLUGIN_TIMEOUT,
+                    input_text="",
+                )
+            installed, why = self._plugin_list()
+            if why:
+                step.add(f"pending: {why}")
+                step.needs.append(f"plugins: pending, {why} (tried again at the next update)")
+                return step
+            have_names = {p["id"].split("@")[0] for p in installed if p.get("scope") == "user"}
+            for spec in effective:
+                pname, _, mp = spec.partition("@")
+                if pname in have_names:
+                    step.add(f"{pname}: installed")
+                    continue
+                if mp in unregistered:
+                    needed_mp.add(mp)
+                    step.add(f"{spec}: pending: marketplace {mp} not registered, run setup")
+                    continue
+                step.add(f"{spec}: {'would install' if self.dry else 'install'}")
+                if self.dry:
+                    step.changed = True
+                    continue
+                r = self._claude(
+                    "plugin",
+                    "install",
+                    spec,
+                    "--scope",
+                    "user",
+                    timeout=UNATTENDED_PLUGIN_TIMEOUT,
+                    input_text="",
+                )
+                if r.returncode == 0:
+                    step.changed = True
+                else:
+                    reason = (r.stderr or r.stdout).strip().splitlines()
+                    step.add(
+                        f"  pending: {(reason[-1] if reason else f'exit {r.returncode}')[:200]}"
+                    )
+                    step.needs.append(
+                        f"{spec} was not installed unattended ({(reason[-1] if reason else f'exit {r.returncode}')[:100]}): "
+                        f"run `claude-hr-ctl plugins sync` yourself"
+                    )
+            for mp in sorted(needed_mp):
+                step.needs.append(f"marketplace {mp} not registered, run `claude-hr-ctl setup`")
+        except Exception as exc:  # noqa: BLE001 - fail open: the update job must go on
+            step.add(f"pending: {type(exc).__name__}: {exc}")
+            step.needs.append(f"plugins: pending, {type(exc).__name__}: {exc}")
+        return step
+
+    def sync_plugins(self, prune: bool = False, unattended: bool = False) -> Step:
+        """Install every plugin of the one list that is missing (`prune`: also uninstall user-scope plugins outside it).
+        `unattended` is the daily update job's variant: see _sync_plugins_unattended."""
+        if unattended:
+            return self._sync_plugins_unattended()
         step = Step("plugins")
         if not self.claude:
             step.ok = False
             step.add("claude not found")
             return step
         plan = self.plugin_plan()
-        profile = profile or str(self.cfg.get("plugins.profile", "standard"))
-        try:
-            wanted = self.profile_plugins(plan, profile)
-            effective = self.effective_plugins(plan, profile)
-        except KeyError as exc:
-            step.ok = False
-            step.add(str(exc))
-            return step
+        wanted = self.wanted_plugins(plan)
+        effective = self.effective_plugins(plan)
         gates = {n: m.get("requires") for n, m in plan.get("marketplaces", {}).items()}
         known = self._known_marketplaces()
         repo = paths.repo_dir()
@@ -608,7 +720,7 @@ class ClaudeSetup:
                 if p.get("scope") == "user" and p["id"].split("@")[0] not in keep:
                     step.changed = True
                     step.add(
-                        f"{p['id']}: {'would uninstall' if self.dry else 'uninstall'} (not in profile)"
+                        f"{p['id']}: {'would uninstall' if self.dry else 'uninstall'} (not in the list)"
                     )
                     if not self.dry:
                         self._claude("plugin", "uninstall", p["id"], "--scope", "user", "-y")

@@ -267,9 +267,6 @@ def _wanted(cfg) -> bool:
         return False
     if os.environ.get("CLAUDE_HR_GATES", "").lower() == "off":
         return False
-    # profile "minimal" does not install hr-gates (the end-of-turn hook): a gate nothing would run is not offered
-    if str(cfg.get("plugins.profile", "standard")).strip().lower() == "minimal":
-        return False
     return True
 
 
@@ -1618,37 +1615,22 @@ def _plain_dir(path: Path) -> bool:
 def _exclude_file(root: Path) -> Path | None:
     """The `info/exclude` file that applies to this work tree, or None when there is any doubt.
 
-    A normal clone has a .git directory: `.git/info/exclude`, whose `info` folder is created when it is missing. In a
-    linked worktree or a submodule .git is a FILE and the exclude file lives elsewhere (the main repository's common
-    directory, or .git/modules/...): git says where, and that path gets the same rules, except that nothing is created
-    outside the git directory of this tree: `info` and the directory around it must already be real directories."""
-    from . import procutil, verify
+    gitexclude.locate finds it (and refuses a `.git` entry that names another repository's folder, a link, or a layout it
+    cannot verify). A normal clone has a .git directory: `.git/info/exclude`, whose `info` folder is created when it is
+    missing. In a linked worktree or a submodule .git is a FILE and the exclude file lives elsewhere (the main repository's
+    common directory, or .git/modules/...): nothing is created outside the git directory of this tree there, so `info` and
+    the directory around it must already be real directories."""
+    from . import gitexclude
 
-    git = Path(root) / ".git"
-    gst = os.lstat(git)
-    if verify._is_link(git):
+    loc, _why = gitexclude.locate(root)
+    if loc is None:
         return None
-    if stat.S_ISDIR(gst.st_mode):
-        info = git / "info"
-        try:
-            os.lstat(info)
-        except FileNotFoundError:
-            os.mkdir(info)
-        return info / "exclude" if _plain_dir(info) else None
-    if not stat.S_ISREG(gst.st_mode):
-        return None
-    done = procutil.run(
-        ["git", "-C", str(root), "rev-parse", "--git-path", "info/exclude"], timeout=5
-    )
-    lines = (done.stdout or "")[:4096].splitlines() if done.returncode == 0 else []
-    if len(lines) != 1 or not lines[0].strip() or "\0" in lines[0]:
-        return None
-    exclude = Path(lines[0].strip())
-    if not exclude.is_absolute():
-        exclude = Path(root) / exclude
+    exclude = loc.exclude
     info = exclude.parent
-    if exclude.name != "exclude" or info.name != "info":
-        return None
+    if not os.path.lexists(info):
+        if loc.common_dir != loc.top / ".git":
+            return None  # never create a folder outside the git directory of this tree
+        os.mkdir(info)
     return exclude if _plain_dir(info) and _plain_dir(info.parent) else None
 
 

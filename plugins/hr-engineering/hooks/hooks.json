@@ -1,5 +1,5 @@
 {
-  "description": "claude-hr engineering workflow hooks. Each command first looks for .claude/hr-eng.toml (in CLAUDE_PROJECT_DIR and the five folders above it) and exits 0 at once when the project is not enrolled: one small shell, no Python, no output. Otherwise it calls claude-hr-hook eng EVENT. There is no exec and every failure becomes exit 0, so a missing or older claude-hr-hook (exit code 2 would block a prompt or a stop) can never get in the way.",
+  "description": "claude-hr engineering workflow hooks. Each command first looks for .claude/hr-eng.toml (in CLAUDE_PROJECT_DIR and the five folders above it) and exits 0 at once when the project is not enrolled: one small shell, no Python, no output. Otherwise it calls claude-hr-hook eng EVENT. SessionStart also starts when it finds a git work tree that is not enrolled, not marked no-auto (<git dir>/claude-hr-eng/no-auto) and not turned off with CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0 (that one costs no Python either), because that is where a repository enrols itself privately. There is no exec and every failure becomes exit 0, so a missing or older claude-hr-hook (exit code 2 would block a prompt or a stop) can never get in the way.",
   "hooks": {
     "SessionStart": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ] && [ ! -f \"$d/.claude/hr-eng.toml\" ]; do d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng start || exit 0'",
+            "command": "sh -c 'd=\"${CLAUDE_PROJECT_DIR:-.}\"; i=0; while [ \"$i\" -lt 6 ]; do [ -f \"$d/.claude/hr-eng.toml\" ] && break; if [ -e \"$d/.git\" ]; then [ \"$CLAUDE_HR_ENGINEERING__AUTO_ENROLL\" = 0 ] && exit 0; [ -d \"$d/.git\" ] && [ -f \"$d/.git/claude-hr-eng/no-auto\" ] && exit 0; break; fi; d=\"$d/..\"; i=$((i+1)); done; [ \"$i\" -lt 6 ] || exit 0; command -v claude-hr-hook >/dev/null 2>&1 || exit 0; claude-hr-hook eng start || exit 0'",
             "timeout": 10
           }
         ]
