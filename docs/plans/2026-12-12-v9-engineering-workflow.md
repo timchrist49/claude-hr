@@ -116,7 +116,7 @@ any VM rollout are not.
 | V9-E2E | the five-step exercise as a test and a transcript | done |  | none |
 | V9-REVIEW | independent review panel and the security review | done |  | none |
 | V9-DOCS | README, OPERATIONS, SECURITY, DESIGN, CHANGELOG, defaults.toml, version bump, enrolling this repository | done |  | none |
-| V9-QUALIFY | closing pass on the final candidate commit: full suites on Windows and Linux, the v8 suite on Linux, the exercise, the pilot package and its sandbox install, interrupted upgrade and rollback | in-progress |  | 0.4.0 is merged and tagged; what remains is the evidence reported out of band (S5, T1, P1, P2, P3, F1, F2): the owner closes those rows, or a later release records it |
+| V9-QUALIFY | closing pass on the final candidate commit: full suites on Windows and Linux, the v8 suite on Linux, the exercise, the pilot package and its sandbox install, interrupted upgrade and rollback | in-progress |  | 0.4.0 is merged and tagged; the per-release record from 0.5.0 on is [docs/QUALIFICATION.md](../QUALIFICATION.md) (0.7.1: pending release); the evidence of S5, T1, P1, P2, P3, F1 and F2 for the 0.4.0 candidate stays out of band: the owner closes those rows, or a later release records it |
 
 ## Blockers
 - Live-worker items L1 to L7 cannot be verified on this PC; they are reported as deferred, not claimed.
@@ -148,17 +148,19 @@ any VM rollout are not.
   tag now exists, a rollout is a separate step for every release, and no requirement changed.
 - Releases after 0.4.0 are not requirements of this plan: 0.5.0 (claude-migrate; pull requests 15 and 16, tag v0.5.0) and 0.5.1 (pull
   request 17, merge 06f1170, tag v0.5.1: a Headroom smoke test that accepts a lossless proxy and records the failed stage, a wider Bash
-  guard, a tested claude.default_flags, docs) each passed every CI job, by name. 0.5.2 (linear-time secret-guard rules, a backstop for
-  --no-verify, this handoff refresh) is prepared on its release branch and tracked by the work item R052 in the ledger and the handoff.
+  guard, a tested claude.default_flags, docs) each passed every CI job, by name. 0.5.2 (pull request 18, tag v0.5.2), 0.6.0 (pull
+  request 19, tag v0.6.0) and 0.7.0 (pull request 20, tag v0.7.0) are released too; the facts of each release are in
+  [docs/QUALIFICATION.md](../QUALIFICATION.md). Release 0.7.1 (the audit fixes, decision records 0002 to 0006 and the v8-to-v9 map)
+  is built on `release/0.7.1` and not yet merged or tagged.
 - Still open: L1 to L7 (a live worker; not verifiable on this PC); S5, T1, P1, P2, P3, F1 and F2 name evidence that is reported out of
   band by design (suite counts, the package digest, the sandbox transcripts) and is recorded in no tracked file, so their rows were not
   closed in this refresh; the Headroom start-up stall (a new Headroom release does not become ready within the 150 s wait on some
   nights; the cause is unknown and the wait was not changed).
 
 ## Next action
-Finish the 0.5.2 patch release (work item R052; it is done once the tag v0.5.2 exists). Then: L1 to L7 need a live worker; each release
-reaches a worker only through a new pilot package (workers do not follow tags); the Headroom start-up stall has no known cause (since
-0.5.1 the update report names the stage that failed).
+Release 0.7.1 is built; next is review, CI and the owner's go to merge and tag (work item R071). Then: L1 to L7 need a live worker
+(what each needs is in [docs/QUALIFICATION.md](../QUALIFICATION.md)); each release reaches a worker only through a new pilot package
+(workers do not follow tags); the Headroom start-up stall has no known cause (since 0.5.1 the update report names the stage that failed).
 
 ## Open questions
 - Whether the pilot installer should also support macOS (not required by the plan; Windows development and Linux workers only).
