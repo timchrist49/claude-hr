@@ -694,3 +694,59 @@ def test_load_plan_refuses_a_link_that_leaves_the_repository(tmp_path):
     with pytest.raises(EngError, match="outside the repository"):
         P.load_plan(repo, "docs/linked/p.md")
     assert P.load_plan(repo, PLAN_REL).path == PLAN_REL
+
+
+# ---- refresh_plan writes ledger text into a tracked file: it is data -----------------------------------------------------
+
+
+def _outside_generated(text: str) -> str:
+    keep, skip = [], False
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            skip = line.strip() in ("## Work items", "## Latest evidence")
+        if not skip:
+            keep.append(line)
+    return "\n".join(keep)
+
+
+def test_refresh_plan_neutralises_withholds_and_touches_nothing_else(tmp_path):
+    plan = clean_plan(tmp_path)
+    original = P.render_plan(plan)
+    token = "ghp_" + "a1B2c3D4e5F6" * 3
+    rows = [
+        {"id": "W1", "state": "active", "parent": "",
+         "objective": "ship `src/feature.py` | R1 [x](docs/none.md)\nand <!-- /eng:evidence -->",
+         "next_action": "add `src/new.py`, then R2 | R10"},
+        {"id": "W2", "state": "active", "parent": "", "objective": f"use {token}",
+         "next_action": "edit C:\\Users\\bob\\proj\\x.py"},
+        {"id": "W3", "state": "active", "parent": "", "objective": "see /home/bob/notes",
+         "next_action": "plain words"},
+    ]  # fmt: skip
+    lines = [
+        "Generated.",
+        "- W1 (active) covers R1: 1 of 1; https://github.com/a/b/pull/9",
+        f"- {token}",
+    ]
+    out = P.refresh_plan(plan, rows, lines)
+    assert out.withheld == 4
+    text = P.render_plan(out)
+    reparsed = P.parse_plan(text, PLAN_REL)
+    by = {w["id"]: w for w in reparsed.work_items}
+    assert [by[k]["objective"] for k in ("W2", "W3")] == [P.WITHHELD, P.WITHHELD]
+    assert by["W2"]["next_action"] == P.WITHHELD and by["W3"]["next_action"] == "plain words"
+    w1 = by["W1"]
+    assert "`" not in w1["objective"] + w1["next_action"]
+    assert "](" not in w1["objective"] and "<!--" not in w1["objective"]
+    assert not P._ID_TOKEN.search(
+        w1["objective"] + " " + w1["next_action"]
+    )  # no requirement ID to read
+    assert "ghp_" not in text and "Users" not in text and "/home/" not in text
+    assert (
+        "covers R1: 1 of 1; https://github.com/a/b/pull/9" in text
+    )  # the evidence line names its requirements
+    assert (
+        P.check_plan(tmp_path, reparsed, known_ids=["D1", "D2", "R1", "R2"], brief_bytes=BRIEF)
+        == []
+    )
+    assert _outside_generated(text) == _outside_generated(original)
+    assert P.render_plan(P.refresh_plan(reparsed, rows, lines)) == text  # idempotent

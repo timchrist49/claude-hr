@@ -1438,12 +1438,26 @@ _PLAN_REVIEW_SUBJECTS = ("plan", "scope-change", "plan-review-due", "requirement
 
 
 def recipe_notice(top) -> str:
-    """CRITERIA_ONLY_NOTICE when the work tree has no verification recipe file at all, else "". Never raises (a hook
+    """CRITERIA_ONLY_NOTICE when the work tree has no verification recipe file, or only a trusted one without a test, build
+    or package check (see `_verifies`), else "". Never raises (a hook
     may call it); it does not block anything: a new private repository has no recipe and must still be usable."""
     try:
-        return "" if load_recipe(Path(top)).exists else CRITERIA_ONLY_NOTICE
+        return "" if _verifies(load_recipe(Path(top))) else CRITERIA_ONLY_NOTICE
     except Exception:  # noqa: BLE001 - advice only
         return ""
+
+
+def _verifies(rs: RecipeState) -> bool:
+    """False when finishing would rest on the criteria alone: no recipe file, or a trusted recipe with no check of kind
+    test, build or package (lint only). An untrusted or invalid recipe blocks finish by itself: no notice for it."""
+    if not rs.exists:
+        return False
+    if rs.error or not rs.trusted or rs.recipe is None:
+        return True
+    return any(
+        effective_kind(c) in ("test", "build", "package")
+        for c in combined_checks(rs.recipe, "full")
+    )
 
 
 def unchecked_builds(recipe) -> list[Blocker]:
@@ -1579,7 +1593,7 @@ def finish(
             except EngError:
                 pass
         return FinishResult(False, blockers, warnings, state, now or "")
-    notice = CRITERIA_ONLY_NOTICE if not rs.exists and _gate(ledger, item)[0] else ""
+    notice = CRITERIA_ONLY_NOTICE if not _verifies(rs) and _gate(ledger, item)[0] else ""
     ledger.mark_locally_checked(work_id, now or "")
     if notice:
         try:

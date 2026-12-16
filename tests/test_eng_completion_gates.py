@@ -318,6 +318,18 @@ def test_no_notice_with_a_recipe_for_a_hotfix_child_or_after_a_later_finish_with
     )  # the hotfix gate of a child does not claim the whole deliverable
 
 
+def test_a_lint_only_recipe_finishes_with_the_criteria_only_notice(tmp_path, opened):
+    root, state = trusted_recipe(tmp_path, "lint", check_toml("fast", "style", "lint"))
+    assert state.trusted and C.recipe_notice(root) == C.CRITERIA_ONLY_NOTICE
+    led = opened(root)
+    led.new_work("W", "x", ["y"])
+    pass_all(led, "W", ("C1",))
+    C.run_checks(led, "W")
+    done = C.finish(led, "W")
+    assert done.ok and done.notice == C.CRITERIA_ONLY_NOTICE
+    assert any(e["kind"] == "criteria_only" for e in led.events("W"))
+
+
 def test_the_notice_is_printed_by_work_finish(tmp_path):
     root = make_repo(tmp_path / "cli", {".gitignore": IGNORE, "README.md": "# x\n"})
     assert ctl("eng", "enroll", "--apply", cwd=root).returncode == 0
