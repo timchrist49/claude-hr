@@ -465,6 +465,51 @@ def test_check_agent_dispatch_is_pure_and_fails_closed_on_the_budget():
     assert policy.is_escalation_model("claude-opus-4-5") and not policy.is_escalation_model("haiku")
 
 
+def test_a_tools_deny_entry_spares_the_read_only_hr_core_agents_it_does_not_touch(tmp_path):
+    # the baseline security-review gate needs hr-core:security-reviewer (tools: Read, Grep, Glob) in every project
+    top = enrolled(tmp_path / "repo", tools_deny=("WebFetch",))
+    assert dispatch(top, "hr-core:security-reviewer", call="s") is None
+    assert decision(dispatch(top, "Explore", call="x"))[0] == "deny"  # unknown tools: refused
+    assert decision(dispatch(top, "other-plugin:agent", call="y"))[0] == "deny"
+    reads = enrolled(tmp_path / "reads", tools_deny=("Grep",))
+    assert decision(dispatch(reads, "hr-core:security-reviewer", call="s"))[0] == "deny"
+    pol = policy.Policy(tools_deny=("WebFetch",))
+    assert policy.check_agent_dispatch(pol, agent="hr-core:explorer") == ("", "")
+    assert policy.check_agent_dispatch(pol)[0] == "tool-denied"
+
+
+def test_an_unnormalised_verdict_cannot_skip_the_self_approved_rule(tmp_path, eng):
+    top = enrolled(tmp_path / "repo")
+    open_item(top)
+    for word in ("Approved", " APPROVED ", "approved"):
+        run = record(eng, top, "milestone", word)
+        assert run.code == 0 and last_review(top)["verdict"] == "self_approved", word
+    assert blockers(top) == ["milestone"]
+    assert record(eng, top, "milestone", "LGTM").code != 0  # not a verdict at all
+
+
+def test_the_table_and_the_skill_say_what_the_code_does():
+    from pathlib import Path
+
+    rows = {r["dimension"]: r["how"] for r in policy.enforcement_rows()}
+    # SessionStart reports origin and provider only; the worktree of an item is `eng bind check --work`
+    assert "origin or provider" in rows["repository and worktree"]
+    assert "bind check --work" in rows["repository and worktree"]
+    assert "any [tools] deny entry refuses every delegated agent" in rows["tools deny"]
+    assert "neither pinned nor checked by reads" in rows["GitHub destination and account"]
+    skill = (
+        Path(__file__).resolve().parents[1] / "plugins/hr-engineering/skills/eng-review/SKILL.md"
+    )
+    text = skill.read_text(encoding="utf-8")
+    for word in (
+        "failed-hypotheses",
+        "conflicting-evidence",
+        "self_approved",
+        "--independent-evidence",
+    ):
+        assert word in text, word
+
+
 # ---- 4. enforced or advice ----------------------------------------------------------------------------------------------------------
 TABLE = [
     ("client label", "advisory"),
