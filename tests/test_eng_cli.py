@@ -588,7 +588,19 @@ def test_finish_enforces_the_review_triggers_of_review_trigger(tmp_path):
     assert ("REVIEW_REQUIRED", "failed-hypotheses") in {
         (b["code"], b["subject"]) for b in blocked["blockers"]
     }
-    ok(eng(repo, "review", "record", "W1", "--subject", "milestone", "--verdict", "approved"))
+    outside = ("--independent-evidence", "reviewed by A. Smith on the pull request")
+    # an approval nobody observed (no reviewer dispatch, no evidence) and a milestone approval do not answer the trigger
+    ok(eng(repo, "review", "record", "W1", "--subject", "failed-hypotheses", "--verdict", "approved"))
+    ok(eng(repo, "review", "record", "W1", "--subject", "milestone", "--verdict", "approved", *outside))
+    still = eng_json(repo, "work", "finish", "W1", rc=1)
+    assert ("REVIEW_REQUIRED", "failed-hypotheses") in {
+        (b["code"], b["subject"]) for b in still["blockers"]
+    }
+    ok(
+        eng(
+            repo, "review", "record", "W1", "--subject", "failed-hypotheses", "--verdict", "approved", *outside
+        )
+    )
     assert eng_json(repo, "work", "finish", "W1")["ok"] is True
     milestone = eng_json(repo, "work", "finish", "W1", "--milestone", "pr-ready")
     assert milestone["ok"] is True  # the milestone review recorded above answers it

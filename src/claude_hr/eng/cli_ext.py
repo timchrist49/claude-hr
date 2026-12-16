@@ -1652,7 +1652,9 @@ def _every_role(summary: list[dict], cfg: Any) -> list[dict]:
     seen = {row["role"]: row for row in summary}
     out = []
     for role, family in routing.roles().items():
-        row = seen.pop(role, None) or {
+        row = (
+            seen.pop(role, None) or seen.pop(f"{routing.plugin_name()}:{role}", None)
+        ) or {
             "role": role, "family": family, "runs": 0, "requested": [], "resolved": {}, "unverified": False,
             "family_mismatch": False, "pin": "", "pin_mismatch": False, "input_tokens": 0, "output_tokens": 0,
             "cache_read": 0, "cache_write": 0, "duration_ms": 0, "sources": [],

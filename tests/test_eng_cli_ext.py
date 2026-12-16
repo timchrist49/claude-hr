@@ -476,6 +476,14 @@ def test_review_record_clears_a_changed_check_definition_and_a_rejection_does_no
         assert [b.code for b in checks.compute_blockers(led, "REL", top=top)] == [
             "CHECK_DEFINITION_CHANGED"
         ]
+    unobserved = eng(
+        top, "review", "record", "REL", "--subject", "check-definition", "--verdict", "approved"
+    )
+    assert unobserved.code == 0 and "self_approved" in unobserved.out  # no reviewer was observed
+    with ledger(top) as led:
+        assert [b.code for b in checks.compute_blockers(led, "REL", top=top)] == [
+            "CHECK_DEFINITION_CHANGED"
+        ]
     approved = eng(
         top,
         "review",
@@ -485,6 +493,8 @@ def test_review_record_clears_a_changed_check_definition_and_a_rejection_does_no
         "check-definition",
         "--verdict",
         "approved",
+        "--independent-evidence",
+        "reviewed by A. Smith on the pull request",
         "--finding",
         "R1:minor:the timeout is generous",
         "--note",
@@ -663,8 +673,9 @@ def test_model_observe_and_report_per_role(eng, tmp_path, monkeypatch):
     assert "hr-engineering:builder" in report.out and "claude-sonnet-5-5" in report.out
     assert "tokens in 100 out 20" in report.out
     rows = json.loads(eng(top, "model", "report", "--json").out)["roles"]
-    assert rows[0]["runs"] == 1 and rows[0]["resolved"] == {"claude-sonnet-5-5": 1}
-    assert rows[0]["sources"] == ["claude-code"]
+    row = next(r for r in rows if r["role"].endswith("builder"))  # every role is listed: find the one that ran
+    assert row["runs"] == 1 and row["resolved"] == {"claude-sonnet-5-5": 1}
+    assert row["sources"] == ["claude-code"]
 
 
 def test_model_observe_from_a_result_file_and_gateway_evidence(eng, tmp_path, monkeypatch):
