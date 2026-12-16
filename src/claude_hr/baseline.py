@@ -49,6 +49,15 @@ TAMPER_ASK = [
     "Write(**/.claude/settings.json)",
     "Edit(**/.claude/settings.local.json)",
     "Write(**/.claude/settings.local.json)",
+    # the engineering boundary file ([providers] allow, [tools] deny, [budget], fable, [github] repo) and the lesson folders
+    # (tracked default and the private one): under private enrolment they are untracked and nobody reviews a diff, so a
+    # widened boundary or an approved lesson by plain Edit must be seen by a person. A relocated tracked lessons folder
+    # (the project layout) is not covered here.
+    *(
+        f"{tool}({target})"
+        for target in ("**/.claude/hr-eng.toml", "**/.claude/hr/lessons/**", "**/docs/lessons/**")
+        for tool in ("Edit", "Write")
+    ),
     # trusting a verify recipe is what lets commands run unattended: only the user does that
     "Bash(claude-hr-ctl verify trust*)",
     "Bash(claude-hr ctl verify trust*)",
@@ -61,6 +70,7 @@ TAMPER_ASK = [
         for prefix in ("claude-hr-ctl", "claude-hr ctl")
         for verb in (
             "lesson promote",  # a named person approves a lesson
+            "lesson trial",  # a trial result moves a lesson toward approval
             "lesson share",
             "tidy apply",  # the reviewed, hash-approved move map
             "review record",  # an independent review clears a blocker

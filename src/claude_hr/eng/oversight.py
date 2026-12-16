@@ -29,6 +29,7 @@ Public entry points: Trigger, triggers, deterministic_review, review_packet, REV
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +56,9 @@ _FAILURES = ("failed", "could_not_run", "interrupted", "tree_changed", "timeout"
 _STATE_PREFIXES = ("docs/handoff/", "docs/plans/", "docs/lessons/")
 _SCOPE_SHARE = (1, 4)  # a quarter of the requirement IDs
 _SCOPE_REVISIONS = 3
+PLAN_REVIEW_REQUIREMENTS = (
+    3  # a plan this size is consequential: the plan reviewer looks before it is implemented
+)
 # an Acceptance cell that says nothing: the requirement cannot be shown to be delivered
 _NO_ACCEPTANCE = ("", "-", "none", "n/a", "tbd", "todo")
 
@@ -112,7 +116,8 @@ def triggers(facts: Any) -> list[Trigger]:
 
     Facts: milestone ("", finish, plan-revised, pr-ready; any other text counts as material, so a typo cannot skip a review),
     conflicting_evidence, requirements_changed (IDs added, superseded or deferred, or any requirement changed, since the last
-    review), requirements_total, plan_revisions, failed_hypotheses, check_definition_changed, new_deliverables.
+    review), requirements_total, plan_revisions, failed_hypotheses, check_definition_changed, new_deliverables, root_item
+    (default true: the plan-review-due trigger is for root items; a child item is covered by its root's plan).
     """
     if facts is None:
         return []
@@ -164,6 +169,23 @@ def triggers(facts: Any) -> list[Trigger]:
                 "review",
             )
         )
+    if _flag(_get(facts, "root_item", True)) and (
+        total >= PLAN_REVIEW_REQUIREMENTS or changed >= 2
+    ):
+        why = (
+            f"the plan has {total} requirements"
+            if total >= PLAN_REVIEW_REQUIREMENTS
+            else f"{changed} requirement IDs changed"
+        )
+        found.append(
+            Trigger(
+                "plan-review-due",
+                f"{why}: a consequential plan needs the independent plan reviewer before it is implemented and after a "
+                "material revision",
+                _role("plan-reviewer"),
+                "review",
+            )
+        )
     failed = _int(_get(facts, "failed_hypotheses"))
     if failed >= 2:
         found.append(
@@ -200,6 +222,30 @@ def triggers(facts: Any) -> list[Trigger]:
             )
         )
     return found
+
+
+_ID_TOKEN = re.compile(r"[A-Z]{1,3}[0-9]{1,4}")
+
+
+def plan_scope_facts(loaded: Any, since: int = 0) -> dict[str, int]:
+    """requirements_changed/_total, plan_revisions and new_deliverables as a loaded plan's own revision log says them.
+    `since`: count only the requirement changes of revisions after that plan revision; the number of revisions counts whole."""
+    changed: set[str] = set()
+    for row in list(_get(loaded, "revisions", None) or [])[
+        1:
+    ]:  # the first revision is the drafting of the plan itself
+        text = str(row.get("rev", "")).strip() if isinstance(row, Mapping) else ""
+        if since and (int(text) if text.isdigit() else 0) <= since:
+            continue
+        for key in ("added", "superseded", "deferred"):
+            changed |= set(_ID_TOKEN.findall(str(row.get(key, ""))))
+    revision = _int(_get(loaded, "revision", 0))
+    return {
+        "requirements_changed": len(changed),
+        "requirements_total": len(_get(loaded, "requirements", None) or []),
+        "plan_revisions": revision,
+        "new_deliverables": len(_get(loaded, "deliverables", None) or []) if revision <= 1 else 0,
+    }
 
 
 # ---- the deterministic comparison ---------------------------------------------------------------------------------------

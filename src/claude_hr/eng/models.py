@@ -481,6 +481,9 @@ class QualificationRecord:
 
     label: str
     task: str = ""
+    role: str = (
+        ""  # the engineering role the run exercised ("" when it was the lead or not one role)
+    )
     arm: str = "pilot"  # "baseline" (the current setup) or "pilot" (the engineering workflow)
     correct: bool = False  # every required check passed: scored before anything is counted
     missed_cases: int = 0
@@ -513,6 +516,7 @@ class QualificationRecord:
         return cls(
             label=str(data.get("label") or "run")[:80],
             task=str(data.get("task") or "")[:200],
+            role=_label(data.get("role")),
             arm=str(data.get("arm") or "pilot")[:20],
             correct=data.get("correct") is True,
             missed_cases=int(number("missed_cases")),
@@ -576,6 +580,7 @@ def summarize_qualification(records: Iterable[Any]) -> list[dict[str, Any]]:
             rows.append(
                 {
                     "task": task,
+                    "role": rec.role,
                     "rank": rank,
                     "label": rec.label,
                     "arm": rec.arm,
@@ -597,6 +602,26 @@ def summarize_qualification(records: Iterable[Any]) -> list[dict[str, Any]]:
                 }
             )
     return rows
+
+
+def qualification_lines(rows: Iterable[Mapping[str, Any]]) -> list[str]:
+    """summarize_qualification rows as a table: per role (as the records name it), quality columns first (correct, missed
+    cases, unnecessary edits), then the token columns, then retries, time and credits; caveats under the row they belong to."""
+    head = (
+        f"{'task':<16}{'rank':>4}  {'role':<18}{'arm':<9}{'correct':<8}{'missed':>6}{'extra':>6}"
+        f"{'tokens':>9}{'in':>8}{'out':>8}{'cache r/w':>14}{'retries':>8}{'sec':>7}{'credits':>8}  label"
+    )
+    lines = [head]
+    for r in rows:
+        lines.append(
+            f"{str(r['task'] or '-')[:15]:<16}{r['rank']:>4}  {str(r.get('role') or '-')[:17]:<18}{r['arm'][:8]:<9}"
+            f"{('yes' if r['correct'] else 'NO'):<8}{r['missed_cases']:>6}{r['unnecessary_edits']:>6}"
+            f"{r['tokens']:>9}{r['input_tokens']:>8}{r['output_tokens']:>8}"
+            f"{str(r['cache_read']) + '/' + str(r['cache_write']):>14}{r['retries']:>8}{r['elapsed_s']:>7.0f}"
+            f"{r['credits']:>8.2f}  {r['label']}"
+        )
+        lines += [f"    caveat: {c}" for c in r.get("caveats", ())]
+    return lines
 
 
 def qualification_text() -> str:
