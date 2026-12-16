@@ -238,7 +238,9 @@ def _register_core(sub) -> None:
     s = _verb(c, "status", cmd_check_status, "current and stale evidence (read-only)")
     s.add_argument("--work", metavar="ID")
 
-    p = _group(sub, "plan", "the master plan: new, show, check, authoritative, revise, set")
+    p = _group(
+        sub, "plan", "the master plan: new, show, check, authoritative, revise, set, refresh"
+    )
     s = _verb(p, "new", cmd_plan_new, "write a new draft plan that captures the request")
     s.add_argument("--initiative", required=True, metavar="SLUG")
     s.add_argument("--title", required=True)
@@ -266,6 +268,14 @@ def _register_core(sub) -> None:
     s.add_argument("--disposition", required=True)
     s.add_argument("--evidence")
     s.add_argument("--owner")
+
+    s = _verb(
+        p,
+        "refresh",
+        cmd_plan_refresh,
+        "write the Work items table and Latest evidence of the plan from the ledger (links, never CI state)",
+    )
+    s.add_argument("path", nargs="?", metavar="PATH")
 
     h = _group(sub, "handoff", "the shared handoff: write, check")
     _verb(
@@ -1341,7 +1351,9 @@ def cmd_work_release(args) -> int:
 _PLAN_TRIGGERS = ("scope-change", "requirements-intake")
 
 
-def _finish_triggers(ctx: common.Ctx, led, work_id: str, milestone: str) -> tuple[list, str]:
+def _finish_triggers(
+    ctx: common.Ctx, led, work_id: str, milestone: str, findings_out: list | None = None
+) -> tuple[list, str]:
     """The independent-review triggers `eng review trigger` computes for the item (milestone, conflicting evidence, scope
     change, repeated failures), so that finish enforces them as REVIEW_REQUIRED. Never raises: when they cannot be
     computed, finish goes on without them and says so in a warning. The plan's own triggers (scope change, requirements
@@ -1369,6 +1381,16 @@ def _finish_triggers(ctx: common.Ctx, led, work_id: str, milestone: str) -> tupl
         )
         if not checks._gate(led, item)[0]:
             due = [t for t in due if t.name not in _PLAN_TRIGGERS]
+        elif findings_out is not None:
+            # the deterministic review findings: they block only when the plan was materially changed (checks.review_findings)
+            from . import oversight
+
+            try:  # its own guard: a failure here must not lose the triggers computed above
+                facts = cli_ext._review_facts(ctx, led, item, milestone)
+                facts.update(cli_ext._scope_facts(ctx, item, min(first) if first else 0))
+                findings_out.extend(oversight.deterministic_review(facts))
+            except Exception:  # noqa: BLE001 - advice that could not be computed is not a blocker
+                pass
         return due, ""
     except Exception as exc:  # noqa: BLE001 - a trigger failure must never break finish; the other blockers still apply
         return [], (
@@ -1383,9 +1405,14 @@ def cmd_work_finish(args) -> int:
 
     ctx = _ctx(args)
     milestone = getattr(args, "milestone", None) or ""
+    found: list = []
     with _need_ledger(ctx) as led:
-        triggers, note = _finish_triggers(ctx, led, args.work_id, milestone)
-        result = checks.finish(led, args.work_id, project=ctx.cfg, triggers=triggers)
+        triggers, note = _finish_triggers(ctx, led, args.work_id, milestone, found)
+        blocking, advice = checks.review_findings(found, triggers)
+        result = checks.finish(
+            led, args.work_id, project=ctx.cfg, triggers=triggers, findings=blocking
+        )
+    result.warnings.extend(advice)
     if note:
         result.warnings.append(note)
     if args.json:
@@ -1398,6 +1425,8 @@ def cmd_work_finish(args) -> int:
             f"{args.work_id} is locally_checked (delivery is separate: {CTL} eng sync, {CTL} eng ci)",
             flush=True,
         )
+        if result.notice:
+            print(f"notice: {result.notice}", flush=True)
         return common.EXIT_OK
     print(
         f"{args.work_id} cannot finish ({result.state}): {len(result.blockers)} blocker(s)",
@@ -1615,23 +1644,37 @@ def cmd_plan_check(args) -> int:
     ctx = _ctx(args)
     rel = _plan_rel(ctx, args.path)
     p = planmod.load_plan(ctx.top, rel)
+    findings: list = []  # advice at plan check, a blocker at the finish of the item that owns the plan
     if common.ledger_exists(ctx):
+        from . import checks
+
         with common.open_ledger(ctx) as led:
             known = _ids_seen(ctx, led)
+            findings = checks.requirement_findings(led, p)
     else:
         known = _ids_seen(ctx)
     found = planmod.check_plan(
         ctx.top, p, known_ids=known, brief_bytes=planmod.read_brief(ctx.top, p)
     )
     if args.json:
-        obj = {"path": rel, "ok": not found, "blockers": [b.to_dict() for b in found]}
+        obj = {
+            "path": rel,
+            "ok": not found,
+            "blockers": [b.to_dict() for b in found],
+            "findings": [b.to_dict() for b in findings],
+        }
         common.emit(True, obj, "")
         return common.EXIT_BLOCKED if found else common.EXIT_OK
     if not found:
         print(f"{rel}: no blockers", flush=True)
+        for finding in findings:
+            print(f"finding {finding.line()}", flush=True)
         return common.EXIT_OK
     print(f"{rel}: {len(found)} blocker(s)", flush=True)
-    return common.blocked(found)
+    code = common.blocked(found)
+    for finding in findings:
+        print(f"finding {finding.line()}", flush=True)
+    return code
 
 
 @common.guarded
@@ -1702,6 +1745,68 @@ def cmd_plan_set(args) -> int:
     req = updated.requirement(args.req_id)
     obj = {"path": rel, "id": req.id, "disposition": req.disposition, "evidence": req.evidence}
     common.emit(args.json, obj, f"{rel}: {req.id} is {req.disposition}")
+    return common.EXIT_OK
+
+
+@common.guarded
+def cmd_plan_refresh(args) -> int:
+    """Work items and Latest evidence of the plan, generated from the ledger. Evidence carries links (issue and PR URLs) and
+    the count of passing criteria, never a CI state: CI is read per commit from GitHub, not stored in a tracked file."""
+    from . import checks, handoff
+    from . import plan as planmod
+
+    ctx = _ctx(args)
+    rel = _plan_rel(ctx, args.path)
+    p = planmod.load_plan(ctx.top, rel)
+    if not common.ledger_exists(ctx):
+        return common.refuse("no ledger in this clone: there is no work to refresh the plan from")
+    auth = planmod.authoritative_plan(ctx.top, ctx.cfg.layout)
+    repo = str(getattr(ctx.cfg, "github_repo", "") or "")
+    rows: list[dict] = []
+    lines = [
+        f"Generated from the ledger by {CTL} eng plan refresh. CI and merge state are not recorded here: open the PR."
+    ]
+    with common.open_ledger(ctx) as led:
+        for item in led.list_work(here_only=False):
+            if (item.get("plan") or auth or "") != rel:
+                continue
+            rows.append(
+                {
+                    "id": item["id"],
+                    "objective": item["objective"],
+                    "state": item["state"],
+                    "parent": item["parent"] or "",
+                    "next_action": item["next_step"],
+                }
+            )
+            try:
+                crit = checks.status(led, item["id"], top=ctx.top).criteria
+            except EngError:
+                crit = []
+            passing = sum(1 for c in crit if c["current"] and c["outcome"] == "passed")
+            covers = sorted({c["req"] for c in crit if c.get("req")})
+            parts = [
+                f"{item['id']} ({item['state']})"
+                + (f" covers {' '.join(covers)}" if covers else "")
+                + f": {passing} of {len(crit)} criteria pass now"
+            ]
+            for label, key in (("PR", "pr"), ("issue", "issue")):
+                if item.get(key):
+                    parts.append(f"{label} {handoff.item_link(key, item[key], repo)}")
+            lines.append("- " + "; ".join(parts))
+    if not rows:
+        msg = f"{rel}: no work item is linked to this plan (eng work new --plan {rel}): nothing written"
+        common.emit(args.json, {"path": rel, "work_items": 0, "changed": False}, msg)
+        return common.EXIT_OK
+    refreshed = planmod.refresh_plan(p, rows, lines)
+    changed = planmod.render_plan(refreshed) != planmod.render_plan(p)
+    if changed:
+        _save_plan(ctx, rel, refreshed)
+    common.emit(
+        args.json,
+        {"path": rel, "work_items": len(rows), "changed": changed},
+        f"{rel}: {len(rows)} work item(s) {'written' if changed else 'already current'}",
+    )
     return common.EXIT_OK
 
 
@@ -1814,30 +1919,60 @@ def _differences(committed: dict | None, fresh: dict) -> list[dict]:
     return diffs
 
 
+def _stale_handoff(ctx: common.Ctx, state: dict | None) -> list[str]:
+    """The reasons the handoff on disk is stale (handoff.stale_reasons): a Next action that names finished or cancelled
+    work, or a Generated time far older than the newest commit of non-documentation files. Never raises."""
+    try:
+        from . import handoff
+
+        folder = ctx.cfg.layout.handoff
+        try:
+            text = (ctx.top / folder / handoff.CURRENT_NAME).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            text = ""
+        newest = (
+            handoff.newest_code_commit(ctx.top, ("docs/", f"{folder.strip('/')}/"))
+            if text
+            else None
+        )
+        return handoff.stale_reasons(state, _active_plan(ctx), text, newest)
+    except Exception:  # noqa: BLE001 - advice only
+        return []
+
+
 @common.guarded
 def cmd_handoff_check(args) -> int:
     ctx = _ctx(args)
     committed = _committed_state(ctx)
     if not common.ledger_exists(ctx):
+        stale = _stale_handoff(ctx, committed)
         obj = {
             "behind": False,
             "committed": committed is not None,
             "differences": [],
             "ledger": False,
+            "stale": stale,
         }
         common.emit(
-            args.json, obj, "no ledger in this clone: the committed handoff is all there is"
+            args.json,
+            obj,
+            ["no ledger in this clone: the committed handoff is all there is"]
+            + [f"stale: {r}" for r in stale],
         )
-        return common.EXIT_OK
+        return common.EXIT_BLOCKED if stale else common.EXIT_OK
     with common.open_ledger(ctx) as led:
         fresh = _fresh_state(ctx, led, _active_plan(ctx))
     diffs = _differences(committed, fresh)
     behind = any(d["behind"] for d in diffs)
+    stale = _stale_handoff(ctx, fresh)
     obj = {
         "behind": behind,
         "committed": committed is not None,
         "differences": diffs,
         "ledger": True,
+        "stale": stale,
     }
     folder = ctx.cfg.layout.handoff
     private = ctx.cfg.private
@@ -1853,6 +1988,7 @@ def cmd_handoff_check(args) -> int:
     else:
         lines = [f"the {kind} handoff is up to date"]
     lines += _lines(f"{d['work']}: {d['detail']}" for d in diffs)
+    lines += _lines(f"stale: {r}" for r in stale)
     if behind:
         lines.append(
             f"next: {CTL} eng handoff write (private: nothing to commit)"
@@ -1860,7 +1996,7 @@ def cmd_handoff_check(args) -> int:
             else f"next: {CTL} eng handoff write, then commit and push {folder}/"
         )
     common.emit(args.json, obj, lines)
-    return common.EXIT_BLOCKED if behind else common.EXIT_OK
+    return common.EXIT_BLOCKED if behind or stale else common.EXIT_OK
 
 
 # ---- doctor -----------------------------------------------------------------------------------------------------------------
@@ -2000,6 +2136,11 @@ def _recipe_items(ctx: common.Ctx) -> list[dict]:
         if rs.trusted
         else _item("recipe", "warn", f"{rs.trust}: nothing of it runs until `{CTL} verify trust`")
     ]
+    if rs.trusted and rs.recipe is not None:
+        items += [
+            _item(b.code, "warn", f"{b.subject}: {b.detail}. Fix: {b.next_action}")
+            for b in checks.unchecked_builds(rs.recipe)
+        ]
     ignore = fingerprint.ignore_for(ctx.top)
     for check in checks.combined_checks(rs.recipe, "full"):
         produced = getattr(check, "produces", "") or ""

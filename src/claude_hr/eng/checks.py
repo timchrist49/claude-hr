@@ -31,13 +31,24 @@ Limits and readings (see the deviations in the V9-CHECKS report):
 * A check-definition review is a ledger event of kind `review` whose data has subject `check-definition`; `record_review`
   writes one with the recipe sha it reviewed. A rejecting verdict never clears anything.
 * The fingerprint is the ledger's (fingerprint.ignore_for), so evidence recorded here and judged by the ledger agree.
+* Codes of this module (not in model.BLOCKER_CODES): REQUIREMENT_WITHOUT_CRITERION (a root item that links a plan, while
+  a requirement of it is open or in-progress and no criterion of any item that is not cancelled names it),
+  RECIPE_BUILD_NOT_CHECKED (a warning from `unchecked_builds`: a build or package check without `produces`, or that no
+  check `needs`) and the plan module's PLAN_DONE_WITH_OPEN_REQUIREMENTS.
+* A root item finished with no recipe file at all still finishes (a new private repository has none) but carries
+  CRITERIA_ONLY_NOTICE: printed, stored as a `criteria_only` event and shown in the handoff; `recipe_notice(top)` gives the
+  same words to a caller that only has the folder.
+* REVIEW_UNCLAIMED_FILES, REVIEW_EVIDENCE_NOT_DONE and REVIEW_NO_NEXT_ACTION block a root item (`findings`) only when the
+  plan was materially changed (`review_findings`: the scope-change trigger is due); otherwise they are advice.
+* Evidence records the revision of the linked plan, else of the authoritative plan of an enrolled project, else 0.
 
 Errors are EngError: bad-state, no-recipe, unknown-check, unknown-criterion, empty, bad-argv, tree-unavailable and the
 ledger's own codes. Hook-safe entry points (no subprocess beyond git, no network): load_recipe, compute_blockers,
 status, next_check.
 
 Public entry points: load_recipe, run_checks, record_criterion, compute_blockers, finish, status, next_check,
-record_review, effective_kind, RecipeState, CheckOutcome, RunReport, FinishResult, StatusReport.
+record_review, effective_kind, requirement_findings, unchecked_builds, review_findings, recipe_notice, RecipeState,
+CheckOutcome, RunReport, FinishResult, StatusReport.
 """
 
 from __future__ import annotations
@@ -159,6 +170,7 @@ class FinishResult:
     warnings: list[str]
     state: str  # locally_checked, not_verified (was locally_checked, evidence no longer holds) or the ledger state
     fingerprint: str
+    notice: str = ""  # CRITERIA_ONLY_NOTICE when a root item was finished with no recipe (stored in the ledger too)
 
     def to_dict(self) -> dict:
         return {
@@ -167,6 +179,7 @@ class FinishResult:
             "warnings": list(self.warnings),
             "state": self.state,
             "fingerprint": self.fingerprint,
+            "notice": self.notice,
         }
 
 
@@ -326,8 +339,12 @@ def _env_allow():
 
 
 def _plan_revision(top: Path | None, item: dict) -> int:
-    rel = item.get("plan") or ""
-    if not rel or top is None:
+    """The revision of the item's linked plan, else of the project's authoritative plan (an item without an explicit link
+    still works under that plan), else 0."""
+    if top is None:
+        return 0
+    rel = item.get("plan") or _authoritative_plan(top) or ""
+    if not rel:
         return 0
     try:
         from . import plan as planmod
@@ -1139,6 +1156,53 @@ def _plan_blockers(top: Path | None, item: dict, plan) -> list[Blocker]:
     return list(planmod.check_plan(top, loaded, brief_bytes=planmod.read_brief(top, loaded)))
 
 
+def _linked_plan(top: Path | None, item: dict, plan):
+    """The plan object the root item owns by an explicit link (its `--plan`, or the `plan` the caller passed), else None.
+    The authoritative-plan fallback is not ownership: an unlinked item is not judged by requirement coverage."""
+    from . import plan as planmod
+
+    src = plan if plan is not None else (item.get("plan") or None)
+    if src is None or top is None:
+        return None
+    try:
+        return planmod.load_plan(top, src) if isinstance(src, (str, os.PathLike)) else src
+    except EngError:
+        return None  # _plan_blockers already reports a missing or unparseable plan
+
+
+def requirement_findings(ledger, plan) -> list[Blocker]:
+    """REQUIREMENT_WITHOUT_CRITERION for every requirement still open or in-progress that no criterion of any work item
+    that is not cancelled names (a criterion's `REQ` is how a requirement gets judged: through that criterion's check).
+    A deferred, superseded or dropped requirement is exempt: check_plan already demands its reason. A code of this
+    module (not in model.BLOCKER_CODES)."""
+    named = {
+        c.get("req")
+        for it in ledger.list_work(here_only=False)
+        if it["state"] != "cancelled"
+        for c in it["criteria"]
+        if c.get("req")
+    }
+    path = getattr(plan, "path", "") or "PLAN"
+    return [
+        Blocker(
+            "REQUIREMENT_WITHOUT_CRITERION",
+            r.id,
+            f"{r.id} is {r.disposition} and no work item has a criterion for it, so no check will ever judge it",
+            f"give the item that delivers it a criterion: {CTL} eng work revise WORK --reason T --criterion "
+            f"'TEXT::{r.id}::acceptance' --next T (repeat --criterion for each one it keeps: a revision replaces them), "
+            f"or open an item for it; or defer it with the owner's authorization: {CTL} eng plan revise "
+            f"{path} --reason T --change T --defer {r.id}:WHO, then eng plan set {path} {r.id} --disposition deferred",
+        )
+        for r in plan.requirements
+        if r.disposition in ("open", "in-progress") and r.id not in named
+    ]
+
+
+def _coverage_blockers(ledger, top, item: dict, plan) -> list[Blocker]:
+    loaded = _linked_plan(top, item, plan)
+    return requirement_findings(ledger, loaded) if loaded is not None else []
+
+
 def _authoritative_plan(top: Path) -> str | None:
     """The project's authoritative plan when the repository is enrolled (its own layout), else None. Never raises: a
     broken configuration or plan folder means no fallback (the explicit plan link still counts)."""
@@ -1180,10 +1244,12 @@ def compute_blockers(
     recipe_state: RecipeState | None = None,
     top=None,
     triggers=None,
+    findings=None,
 ) -> list[Blocker]:
     """Every blocker of docs/ENGINEERING.md section 2 "Finish" for `work_id`, each with the exact next command. Empty: it
     may finish. Hook-safe (git only). `triggers`: oversight.Trigger objects (or dicts) the caller computed; each one of
-    severity review or block without a later recorded review is REVIEW_REQUIRED."""
+    severity review or block without a later recorded review is REVIEW_REQUIRED. `findings`: Blocker objects the caller
+    decided count here (see review_findings); they are added as they are."""
     del project
     item = ledger.get(work_id)
     blockers: list[Blocker] = []
@@ -1278,7 +1344,73 @@ def compute_blockers(
     blockers.extend(_trigger_blockers(ledger, work_id, triggers))
     if as_root:
         blockers.extend(_plan_blockers(root, item, plan))
+        blockers.extend(_coverage_blockers(ledger, root, item, plan))
+        blockers.extend(findings or ())
     return blockers
+
+
+# The words a root item finished with no recipe carries (visible at finish, stored in the ledger event and the handoff)
+CRITERIA_ONLY_NOTICE = (
+    "locally_checked on criteria only: no trusted verification recipe covers build, test or package, "
+    "so a broken build is not detected"
+)
+CRITERIA_ONLY_EVENT = "criteria_only"
+REVIEW_FINDINGS_THAT_BLOCK = (
+    "REVIEW_UNCLAIMED_FILES",
+    "REVIEW_EVIDENCE_NOT_DONE",
+    "REVIEW_NO_NEXT_ACTION",
+)
+
+
+def recipe_notice(top) -> str:
+    """CRITERIA_ONLY_NOTICE when the work tree has no verification recipe file at all, else "". Never raises (a hook
+    may call it); it does not block anything: a new private repository has no recipe and must still be usable."""
+    try:
+        return "" if load_recipe(Path(top)).exists else CRITERIA_ONLY_NOTICE
+    except Exception:  # noqa: BLE001 - advice only
+        return ""
+
+
+def unchecked_builds(recipe) -> list[Blocker]:
+    """RECIPE_BUILD_NOT_CHECKED (a warning, never a blocker) for every build or package check of `recipe` that declares
+    no `produces`, or whose artifact no other check consumes through `needs`: it would finish on the build's exit code
+    alone. Each names the exact fix."""
+    checks = combined_checks(recipe, "full")
+    consumed = {need for c in checks for need in getattr(c, "needs", ())}
+    out = []
+    for check in checks:
+        kind = effective_kind(check)
+        if kind not in ("build", "package"):
+            continue
+        fixes = []
+        if not getattr(check, "produces", ""):
+            fixes.append('give it produces = "{out}/ARTIFACT" (the file it builds)')
+        if check.name not in consumed:
+            fixes.append(
+                f'add a [[full]] check with kind = "smoke" and needs = ["{check.name}"] that runs the artifact'
+            )
+        if fixes:
+            out.append(
+                Blocker(
+                    "RECIPE_BUILD_NOT_CHECKED",
+                    check.name,
+                    f"the {kind} check {check.name} has no checked artifact, so its exit code alone says the build works",
+                    f"in {RECIPE_REL}: " + "; ".join(fixes),
+                )
+            )
+    return out
+
+
+def review_findings(findings, due) -> tuple[list[Blocker], list[str]]:
+    """(blockers, advisory lines) from the deterministic review findings of a finish. REVIEW_UNCLAIMED_FILES,
+    REVIEW_EVIDENCE_NOT_DONE and REVIEW_NO_NEXT_ACTION block when the plan was materially changed (the scope-change
+    trigger is due: a quarter of the requirement IDs changed, or three plan revisions); otherwise they are only
+    advice. The other findings are not this function's business (conflicting evidence is a trigger already)."""
+    material = any(getattr(t, "name", None) == "scope-change" for t in due or ())
+    chosen = [b for b in findings or () if b.code in REVIEW_FINDINGS_THAT_BLOCK]
+    if material:
+        return chosen, []
+    return [], [b.line() for b in chosen]
 
 
 # ---- finish and status ----------------------------------------------------------------------------------------------------
@@ -1289,6 +1421,8 @@ def _warnings(root: Path | None, project, rs: RecipeState | None) -> list[str]:
             f"no {RECIPE_REL}: nothing but the criteria was checked "
             f"({CTL} verify init --write proposes one)"
         )
+    elif rs is not None and rs.trusted and rs.recipe is not None:
+        out.extend(b.line() for b in unchecked_builds(rs.recipe))
     if root is None:
         return out
     try:
@@ -1307,7 +1441,7 @@ def _warnings(root: Path | None, project, rs: RecipeState | None) -> list[str]:
 
 
 def finish(
-    ledger, work_id: str, *, plan=None, project=None, top=None, triggers=None
+    ledger, work_id: str, *, plan=None, project=None, top=None, triggers=None, findings=None
 ) -> FinishResult:
     """Compute the blockers; only without any, mark the item locally_checked. Running it again on a locally_checked item
     recomputes: stale evidence makes it fail and the item reports not_verified (an event records that)."""
@@ -1334,6 +1468,7 @@ def finish(
         recipe_state=rs,
         top=root,
         triggers=triggers,
+        findings=findings,
     )
     warnings = _warnings(root, project, rs)
     if blockers:
@@ -1349,8 +1484,14 @@ def finish(
             except EngError:
                 pass
         return FinishResult(False, blockers, warnings, state, now or "")
+    notice = CRITERIA_ONLY_NOTICE if not rs.exists and _gate(ledger, item)[0] else ""
     ledger.mark_locally_checked(work_id, now or "")
-    return FinishResult(True, [], warnings, "locally_checked", now or "")
+    if notice:
+        try:
+            ledger.event(work_id, CRITERIA_ONLY_EVENT, notice)
+        except EngError:
+            pass  # the notice is still printed; the ledger being busy must not undo a finish
+    return FinishResult(True, [], warnings, "locally_checked", now or "", notice)
 
 
 def status(ledger, work_id: str, *, top=None) -> StatusReport:

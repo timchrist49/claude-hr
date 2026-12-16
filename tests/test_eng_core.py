@@ -801,7 +801,9 @@ def test_export_is_deterministic_and_has_no_absolute_path(
     assert check["artifact_path"] == "{out}/app.zip"
     assert check["argv"][1:] == ["tools/run.py", "{out}/app.zip"]
     assert check["current"] is True and check["why_stale"] == ""
-    assert work["W"]["delivery"] == {"ci": {"detail": "all green", "ref": "abc", "state": "passed"}}
+    assert (
+        work["W"]["delivery"] == {}
+    )  # CI is a fact about one commit: local only, never in a tracked state.json
     assert work["W"]["checkpoint"]["head"] == gitx.head(repo)
     assert any(e["note"] == "edited sample.py" for e in work["W"]["events"])
     assert work["W"]["issue"] == "#7" and work["W"]["tree_label"] == "."
@@ -910,7 +912,9 @@ def test_hydrate_into_a_second_clone(led: Ledger, repo: Path, tmp_path: Path) ->
         kinds = [e["kind"] for e in fresh.events("W")]
         assert "interrupted" in kinds and "hypothesis" in kinds
         assert fresh.hypotheses("W")[0]["evidence"] == "unzip -l shows no __main__.py"
-        assert fresh.delivery("W")["ci"]["state"] == "passed"
+        assert (
+            fresh.delivery("W") == {}
+        )  # the CI fact stayed in the first ledger (`eng ci` reads it again)
         assert len(fresh.revisions("W")) == 1
         imported = fresh.latest_checks("W")
         assert imported and all(c["source"] == "imported" and not c["current"] for c in imported)

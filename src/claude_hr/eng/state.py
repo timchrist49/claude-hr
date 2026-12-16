@@ -38,6 +38,8 @@ MAX_WORK_ITEMS = 2000  # state.json is read on every session start: a file of a 
 NOTE_KEYS = frozenset({"note", "detail", "reason", "because", "evidence", "error", "why_stale"})
 NOTE_LIMIT = 400
 EVENT_LIMIT = 20
+HYPOTHESIS_LIMIT = 20  # failed hypotheses kept per work item (the events keep only the last EVENT_LIMIT of all kinds)
+LOCAL_ONLY_DELIVERY = ("ci",)  # delivery stages never written to state.json (see export_state)
 
 # The one list of secret shapes for everything the engineering workflow shares: state.json (export_state), the GitHub
 # record (sync.render_record) and the handoff files (handoff imports scan_secrets). Shapes only, no entropy guessing.
@@ -233,6 +235,13 @@ _CHECK_KEYS = (
 )
 
 
+def _ci_event(event: dict) -> bool:
+    """The `delivery` event `set_delivery` writes for a CI fact ("ci=success <sha>"): as stale as the fact itself."""
+    return event["kind"] == "delivery" and str(event["note"]).startswith(
+        tuple(f"{s}=" for s in LOCAL_ONLY_DELIVERY)
+    )
+
+
 def export_state(ledger, *, now: int | None = None, ids_seen=()) -> dict:
     """The sanitized state.json object of `ledger` (docs/ENGINEERING.md section 4). `now` is accepted for callers that
     pass a clock; the shape has no generation time, so it is not written (the file stays byte-stable)."""
@@ -265,10 +274,17 @@ def export_state(ledger, *, now: int | None = None, ids_seen=()) -> dict:
         if cp is None:
             start = ledger.start_snapshot(item["id"])
             cp = {**start, "note": "start of the work item"}
+        # CI is a fact about one commit: it stays in the local ledger and is read again from GitHub (`eng ci`), because a
+        # tracked state.json would show a stale "success" at the next commit
         delivery = {
             stage: {"state": fact["state"], "ref": fact["ref"], "detail": fact["detail"]}
             for stage, fact in ledger.delivery(item["id"]).items()
+            if stage not in LOCAL_ONLY_DELIVERY
         }
+        hypotheses = [
+            {"text": h["text"], "evidence": h["evidence"], "at": h["at"]}
+            for h in ledger.hypotheses(item["id"])[-HYPOTHESIS_LIMIT:]
+        ]
         work.append(
             {
                 "id": item["id"],
@@ -289,9 +305,11 @@ def export_state(ledger, *, now: int | None = None, ids_seen=()) -> dict:
                 "events": [
                     {k: ev[k] for k in ("seq", "kind", "note", "at", "data")}
                     for ev in ledger.events(item["id"], EVENT_LIMIT)
+                    if not _ci_event(ev)
                 ],
                 "checks": checks,
                 "delivery": delivery,
+                "hypotheses": hypotheses,
                 "checkpoint": {
                     "head": cp.get("head", ""),
                     "fingerprint": cp.get("fingerprint", ""),
@@ -470,10 +488,15 @@ def _bad_field(item: dict) -> str:
             return key
     if not _int_ok((item.get("checkpoint") or {}).get("at")):
         return "checkpoint.at"
-    for key in ("revisions", "events"):
+    for key in ("revisions", "events", "hypotheses"):
         value = item.get(key)
         if value and not isinstance(value, list):
             return key
+    for i, entry in enumerate(item.get("hypotheses") or []):
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(k) or "", str) for k in ("text", "evidence")
+        ):
+            return f"hypotheses[{i}]"
     for key in ("revisions", "events"):
         for i, entry in enumerate(item.get(key) or []):
             if not isinstance(entry, dict):
@@ -519,4 +542,11 @@ def _hydrate_one(ledger, item: dict, label: str, report: HydrateReport) -> None:
         raise _invalid(
             f"work {work_id}: a field has the wrong type or range ({type(exc).__name__})"
         ) from None
+    have = {(h["text"], h["evidence"]) for h in ledger.hypotheses(work_id)}
+    for entry in (
+        item.get("hypotheses") or []
+    ):  # failed approaches beyond the imported events: shown, never evidence
+        text, why = str(entry.get("text") or ""), str(entry.get("evidence") or "")
+        if text and why and (short(text, 400), short(why, 400)) not in have:
+            ledger.hypothesis(work_id, text, why)
     report.created.append(work_id)

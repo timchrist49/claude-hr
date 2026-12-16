@@ -42,8 +42,8 @@ One durable home per kind of record:
 |---|---|
 | The original request and its deliverables | the plan's capture block, plus the brief it references |
 | Material decisions | `docs/decisions/NNNN-slug.md`, one file each |
-| Failed approaches | the Failed approach section of a lesson in `docs/lessons/`, or Rejected options in a decision record |
-| Unresolved bugs and out-of-scope discoveries | a GitHub issue linked from the work item (`eng sync discover`), listed under Blockers of the plan |
+| Failed approaches | the ledger's failed hypotheses (`eng work hypothesis`; exported to `state.json`, shown in `CURRENT.md`, never counted as evidence), the Failed approach section of a lesson in `docs/lessons/`, or Rejected options in a decision record |
+| Unresolved bugs and out-of-scope discoveries | an open work item (listed in the handoff; work items have no kind, so a bug is told by its objective) plus the GitHub issue linked from it (`eng sync discover`), listed under Blockers of the plan |
 | Handoffs | `docs/handoff/CURRENT.md` and `state.json`, regenerated, never hand-edited |
 
 Existing layouts win: `eng enroll` looks for the plans, decisions and entry files the project already has (`docs/plan/`, `adr/`,
@@ -272,13 +272,13 @@ table: ID, Original deliverable, Source          captured once; never edited, on
 
 `docs/handoff/state.json` (schema 1) holds only metadata: work items (id, parent, objective, state, revision, next step, worktree
 label, links), criteria, the revision history, the last 20 events with notes cut to 400 characters, the latest check record per
-criterion or recipe check (no output text), delivery states, pending synchronizations, observed models per role, and the last
+criterion or recipe check (no output text), delivery states (never CI), failed hypotheses, pending synchronizations, observed models per role, and the last
 checkpoint's compact file manifest (names, no content). It never holds a transcript, an environment variable, an absolute path, a
 token or an output log; `state.export_state` scans every string for secret shapes and refuses to write when one is found. A fresh
 clone runs `eng recover` (or just opens a session: the SessionStart hook does it, and so does `eng resume` when there is no ledger yet): the ledger is rebuilt from `state.json`,
-imported evidence is marked `imported`. Neither `eng recover` nor the session start talks to GitHub: the CI fact in the recovered
-ledger is the one that was committed (for an older commit), and `eng ci` or `eng sync pull` reads the actual CI state of the
-current commit when GitHub is reachable. Files
+imported evidence is marked `imported`. Neither `eng recover` nor the session start talks to GitHub: `state.json` never holds a CI
+fact (it belongs to one commit and would read as current at the next one), so the recovered ledger has none, and `eng ci` or
+`eng sync pull` reads the actual CI state of the current commit when GitHub is reachable. Files
 that were never pushed, and the ledger of a lost machine, need a separate backup: the handoff states its last synchronized
 revision, and `eng handoff check` reports a committed handoff that is behind the ledger.
 

@@ -32,6 +32,10 @@ from typing import Any
 from .errors import EngError
 from .model import DISPOSITIONS, OPEN_STATES, short
 
+LOOK_IT_UP = "CI state is not stored: look it up on the PR (or run `claude-hr-ctl eng ci`)"
+STALE_DAYS = (
+    7  # a handoff generated more than this long before the newest commit of non-doc files is stale
+)
 CURRENT_NAME = "CURRENT.md"
 STATE_NAME = "state.json"
 MAX_CURRENT_LINES = 70
@@ -231,12 +235,15 @@ def _delivery_line(item: dict[str, Any] | None) -> str:
         if value:
             parts.append(f"{label} {value}")
     stages = item.get("delivery") if isinstance(item.get("delivery"), dict) else {}
-    for stage in sorted(stages)[:4]:
+    # CI is a fact about one commit and goes stale at the next push: never stored here (an older state.json may still hold it)
+    for stage in [s for s in sorted(stages) if s != "ci"][:4]:
         fact = stages[stage]
         state = str(fact.get("state") or "") if isinstance(fact, dict) else ""
         if state:
             parts.append(f"{short(str(stage), 20)} {short(state, 30)}")
-    return "Delivery: " + ", ".join(parts) if parts else ""
+    if not parts:
+        return ""
+    return "Delivery: " + ", ".join(parts) + f"; {LOOK_IT_UP}"
 
 
 def _check_problems(item: dict[str, Any] | None) -> list[str]:
@@ -271,6 +278,44 @@ def _next_check(item: dict[str, Any] | None) -> str:
     return f"claude-hr-ctl eng check run --work {item.get('id')}{only}"
 
 
+# The words `claude-hr-ctl eng work finish` stores when a root item finished with no recipe (checks.CRITERIA_ONLY_NOTICE)
+NOTICE_TEXT = (
+    "locally_checked on criteria only: no trusted verification recipe covers build, test or package, "
+    "so a broken build is not detected"
+)
+
+
+def _criteria_only(state: Any) -> list[str]:
+    """Work items whose latest finish had no recipe behind it: still locally_checked, and the last of their finish events
+    is `criteria_only` (a later finish with a recipe clears it)."""
+    out = []
+    for item in _work_items(state):
+        if item.get("state") != "locally_checked":
+            continue
+        kinds = [
+            e.get("kind")
+            for e in _list(item, "events")
+            if isinstance(e, dict) and e.get("kind") in ("locally_checked", "criteria_only")
+        ]
+        if kinds and kinds[-1] == "criteria_only":
+            out.append(str(item["id"]))
+    return sorted(out)
+
+
+def _failed_approaches(state: Any) -> list[str]:
+    out = []
+    for item in _work_items(state):
+        for row in _list(item, "hypotheses"):
+            if isinstance(row, dict) and row.get("text"):
+                why = (
+                    f" (evidence: {short(str(row.get('evidence') or ''), 100)})"
+                    if row.get("evidence")
+                    else ""
+                )
+                out.append(f"{item['id']}: {short(str(row['text']), 120)}{why}")
+    return out
+
+
 def _plan_objective(plan: Any, fallback: str = "") -> str:
     if plan is None:
         return fallback
@@ -288,6 +333,23 @@ def _disposition_groups(plan: Any) -> list[tuple[str, list[str]]]:
     return [(d, groups[d]) for d in order]
 
 
+_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}\Z")
+
+
+def item_link(kind: str, value: Any, github_repo: str = "") -> str:
+    """The URL of an issue (`kind` "issue") or pull request ("pr") a work item names: an https URL as it is, `#7` or `7`
+    as https://github.com/OWNER/NAME/... when the repository is known, anything else cut short; "" for none."""
+    text = short(str(value or ""), 200).strip()
+    if text.lower().startswith("https://"):
+        return text
+    number = re.fullmatch(r"#?([0-9]{1,9})", text)
+    if number and _REPO.match(github_repo or ""):
+        return (
+            f"https://github.com/{github_repo}/{'pull' if kind == 'pr' else 'issues'}/{number[1]}"
+        )
+    return text[:60]
+
+
 def _rel_link(target: str, from_dir: str) -> str:
     return Path(os.path.relpath(target or ".", from_dir or ".")).as_posix()
 
@@ -302,6 +364,7 @@ def render_current(
     now_iso: str,
     handoff_dir: str = "docs/handoff",
     objective: str = "",
+    github_repo: str = "",
 ) -> str:
     """`<handoff>/CURRENT.md`: at most 70 lines, LF, metadata only. `objective` is the project objective used when
     there is no plan (the plan's own objective wins)."""
@@ -347,14 +410,25 @@ def render_current(
             if item.get("next_step")
             else ""
         )
+        links = "".join(
+            f"; {label} {item_link(key, item.get(key), github_repo)}"
+            for label, key in (("issue", "issue"), ("PR", "pr"))
+            if item.get(key)
+        )
         lines.append(
             f"- {item.get('id')} ({item.get('state')}, revision {item.get('revision', 1)}{parent}): "
-            f"{short(str(item.get('objective') or ''), 160)}{step}"
+            f"{short(str(item.get('objective') or ''), 160)}{step}{links}"
         )
     if len(open_items) > 8:
         lines.append(f"- ... and {len(open_items) - 8} more (`claude-hr-ctl eng work list`)")
     if not open_items:
         lines.append("- none")
+    tried = _failed_approaches(state)
+    if tried:
+        lines += ["", "## Failed approaches (shown for context, not evidence)"]
+        lines += [f"- {t}" for t in tried[:3]]
+        if len(tried) > 3:
+            lines.append(f"- ... and {len(tried) - 3} more in state.json")
     lines += ["", "## Last interruption"]
     info = _interruption(state)
     if info:
@@ -374,6 +448,7 @@ def render_current(
     leaf = _active_leaf(state)
     problems = [short(b, 200) for b in (getattr(plan, "blockers", []) or [])][:5]
     problems += [short(p, 200) for p in _check_problems(leaf)][:5]
+    problems += [f"{w}: {NOTICE_TEXT}" for w in _criteria_only(state)][:3]
     lines += [f"- {p}" for p in problems] or ["- none recorded"]
     lines += ["", "## Next action"]
     next_action = str(getattr(plan, "next_action", "") or "") if plan is not None else ""
@@ -392,6 +467,7 @@ def render_current(
         "## Synchronization",
         f"- Last synchronized revision: {last if last not in (None, '') else 'none'}; pending "
         f"{len(_list(sync, 'pending'))}, conflicts {len(_list(sync, 'conflicts'))}",
+        f"- Delivery: {LOOK_IT_UP}",
     ]
     lines = [line.replace("\r", " ").replace("\n", " ") for line in lines][:MAX_CURRENT_LINES]
     return "\n".join(lines) + "\n"
@@ -433,6 +509,101 @@ def secret_findings(text: str) -> list[str]:
     if isinstance(extra, (list, tuple, set)) and extra:
         found.append("secret shape (state.scan_secrets)")
     return found
+
+
+_GENERATED = re.compile(r"^Generated (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z", re.MULTILINE)
+_DOC_SUFFIXES = (".md", ".rst", ".txt")
+
+
+def _generated_ts(text: str) -> float | None:
+    found = _GENERATED.search(text or "")
+    if not found:
+        return None
+    from datetime import UTC, datetime
+
+    try:
+        return datetime.strptime(found[1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC).timestamp()
+    except ValueError:
+        return None
+
+
+def generated_age(text: str, now: float | None = None) -> float | None:
+    """Seconds since the `Generated` line of a CURRENT.md, None when it has none."""
+    ts = _generated_ts(text)
+    if ts is None:
+        return None
+    import time
+
+    return (time.time() if now is None else now) - ts
+
+
+def newest_code_commit(
+    top: str | os.PathLike[str], doc_dirs: tuple[str, ...] = ("docs/",)
+) -> float | None:
+    """Commit time (epoch seconds) of the newest of the last 200 commits that touches a file that is not documentation
+    (not .md/.rst/.txt, not under `doc_dirs` or .claude/hr/), None when there is none or git cannot say. One read-only
+    git call; used by `eng handoff check`, never by a hook."""
+    from . import gitx
+
+    rc, out, _ = gitx.run_git(top, "log", "-n", "200", "--name-only", "--format=@@%ct")
+    if rc != 0:
+        return None
+    stamp: float | None = None
+    for raw in gitx.decode_path(out).splitlines():
+        line = raw.strip()
+        if line.startswith("@@"):
+            stamp = float(line[2:]) if line[2:].isdigit() else None
+        elif line and stamp is not None:
+            low = line.lower()
+            if not (low.endswith(_DOC_SUFFIXES) or low.startswith((*doc_dirs, ".claude/hr/"))):
+                return stamp
+    return None
+
+
+def _section(text: str, heading: str) -> str:
+    found = re.search(
+        rf"^## {re.escape(heading)}\s*$(.*?)(?=^## |\Z)", text or "", re.MULTILINE | re.DOTALL
+    )
+    return found[1] if found else ""
+
+
+def stale_reasons(
+    state: Any,
+    plan: Any,
+    current_text: str = "",
+    code_commit: float | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Why a handoff can no longer be trusted as the place to start (empty: it can): its Next action (the plan's, or the
+    one written in CURRENT.md) names a work ID that is locally_checked or cancelled, or its Generated time is more than
+    STALE_DAYS older than `code_commit`, the newest commit that touched a non-documentation file. Reads no git itself."""
+    text = " ".join(
+        [str(getattr(plan, "next_action", "") or ""), _section(current_text, "Next action")]
+    )
+    reasons = []
+    for item in _work_items(state):
+        if item.get("state") in OPEN_STATES:
+            continue
+        work_id = str(item["id"])
+        if re.search(
+            rf"(?<![A-Za-z0-9._-]){re.escape(work_id)}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])", text
+        ):
+            reasons.append(
+                f"the Next action names {work_id}, which is {item.get('state')}: write the next step "
+                f"(claude-hr-ctl eng work next, or the plan's Next action section) and run `claude-hr-ctl eng handoff write`"
+            )
+    generated = _generated_ts(current_text)
+    if (
+        generated is not None
+        and code_commit is not None
+        and code_commit - generated > STALE_DAYS * 86400
+    ):
+        days = int((code_commit - generated) // 86400)
+        reasons.append(
+            f"CURRENT.md was generated {days} days before the newest commit that changed code or configuration "
+            f"(limit {STALE_DAYS}): run `claude-hr-ctl eng handoff write` and update the plan's Next action"
+        )
+    return reasons
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -505,6 +676,7 @@ def write_handoff(
         now_iso=now_iso,
         handoff_dir=handoff,
         objective=getattr(cfg, "objective", "") or "",
+        github_repo=str(getattr(cfg, "github_repo", "") or ""),
     )
     state_text = json.dumps(
         state if isinstance(state, dict) else {}, sort_keys=True, indent=2, ensure_ascii=False
@@ -529,9 +701,13 @@ def write_handoff(
     except OSError:
         existing = None
     # compared with line endings normalised: a CRLF checkout (core.autocrlf) of an unchanged handoff is not rewritten
-    if existing is None or _without_generated_line(
-        existing.replace("\r\n", "\n")
-    ) != _without_generated_line(current.replace("\r\n", "\n")):
+    if (
+        existing is None
+        or _without_generated_line(existing.replace("\r\n", "\n"))
+        != _without_generated_line(current.replace("\r\n", "\n"))
+        or (generated_age(existing) or 0)
+        > STALE_DAYS * 86400  # an old Generated line is rewritten, or it stays stale
+    ):
         _atomic_write(current_path, current)
     _atomic_write(folder / STATE_NAME, state_text)
     return [f"{handoff}/{CURRENT_NAME}", f"{handoff}/{STATE_NAME}"]
@@ -827,6 +1003,14 @@ def resume_brief(
     )[:3]
     if problems:
         lines.append((40, "Blockers: " + short("; ".join(problems), 300)))
+    stale = stale_reasons(state, plan)
+    if stale:
+        lines.append((75, "Stale handoff: " + short(stale[0], 220)))
+    failed = _failed_approaches(state)
+    if failed:
+        lines.append(
+            (30, "Failed approaches (context, not evidence): " + short("; ".join(failed[:2]), 240))
+        )
     plan_next = str(getattr(plan, "next_action", "") or "") if plan is not None else ""
     step = str(_get(leaf, "next_step", "") or "")
     lines.append((100, f"Next action: {short(step or plan_next or '(none recorded)', 400)}"))
