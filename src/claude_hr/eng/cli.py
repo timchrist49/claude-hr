@@ -786,6 +786,9 @@ def cmd_unenroll(args) -> int:
         try:
             os.unlink(top / project.CONFIG_REL)
             done.append(f"deleted {project.CONFIG_REL}")
+            from .enroll import registry_remove
+
+            registry_remove(top)  # `migrate export` no longer carries this work tree
         except OSError as exc:
             return common.refuse(
                 f"{project.CONFIG_REL} could not be deleted ({exc.strerror or exc})"
