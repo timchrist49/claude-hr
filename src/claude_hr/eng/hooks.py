@@ -15,11 +15,19 @@ Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check
   lessons that fire on those paths or on the item's words are named, at most three lines of ID and title. One more line
   names a binding mismatch (origin against [github] repo, the provider class of the route against [providers] allow),
   from facts read without git and network; nothing stops the session.
-* prompt (UserPromptSubmit): a typed priority switch checkpoints the open item and adds one line; the substantial-work
-  nudge adds one line once per session. The two detectors are the pure functions priority_switch and
-  substantial_without_work.
+* prompt (UserPromptSubmit): a typed priority switch in a session whose item is active opens a linked child (objective:
+  "auto-opened: " and the first line of the prompt, 120 characters in all; the criterion is generic), pauses the item with
+  its next action kept, attaches the session to the child (so PreCompact, Interrupt and Stop act on it) and adds one
+  line; CLAUDE_HR_ENGINEERING__AUTO_CHILD=0 turns the child off (the item is then only checkpointed and the line asks
+  the model to run `eng work interrupt`). A finished or cancelled child hands its sessions back to the parent
+  (Ledger.cancel, mark_locally_checked). The substantial-work nudge (no open item here) adds one line once per session;
+  a correction phrase ("no,", "wrong", "that's not what", "you forgot", "still failing") adds one systemMessage line that
+  suggests /hr-engineering:eng-lesson, at most once an hour per session. The detectors are the pure functions
+  priority_switch, substantial_without_work and correction_phrase. A pick made with `eng resume ID` (or the child of
+  `eng work interrupt`) is attached to the next session whose hook runs here (Ledger.take_pending_attach).
 * checkpoint (Interrupt, PreCompact, SessionEnd): a durable checkpoint of the session's item; SessionEnd writes one
   event row and runs no git and no fingerprint (its budget is 1.5 s): the ledger is found by reading `.git` directly.
+  No payload text (last_assistant_message, a transcript) is ever stored.
 * dispatch (PreToolUse Agent/Task): denies an hr-engineering delegation that the project's policy blocks, a model
   override that is neither the role's family alias nor its pinned ID, or one too many in flight; records the dispatch. An
   agent that is not one of the plugin's roles is judged by the same bounds (parallelism, paid escalation when it asks for
@@ -29,17 +37,19 @@ Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check
 * observe (PostToolUse Agent/Task): records the model Claude Code reports, with pin_mismatch, and clears the in-flight one
   (for any agent). On PostToolUseFailure (the call failed or was interrupted) it records the failure and clears it too.
 * stop (Stop): when the last message claims completion and `finish` would be blocked, blocks once per (item, tree state).
-  The tree is scanned once: its digest judges the evidence and keys the block.
+  The tree is scanned once: its digest judges the evidence and keys the block. Otherwise, when a check of the session's
+  item went from failed to passing since the last Stop, one systemMessage line suggests /hr-engineering:eng-lesson.
 
 Limits: every handler fails open (handle never raises; a crash is written to claude-hr's crash log) and opens the ledger
 with an 0.8 s busy timeout, skipping its write rather than waiting. Nothing here reads a transcript, and injected text is
 framed as project data. Configuration: reading claude_hr.config costs about 120 ms on the developer PC (more than the
 25 ms allowed), so the packaged defaults below apply, overridden only by CLAUDE_HR_ENGINEERING__NUDGE,
-CLAUDE_HR_ENGINEERING__STOP_BLOCK, CLAUDE_HR_ENGINEERING__INJECT_CHARS and CLAUDE_HR_ENGINEERING__AUTO_ENROLL (0 turns
-the private auto-enrollment of a git work tree off).
+CLAUDE_HR_ENGINEERING__STOP_BLOCK, CLAUDE_HR_ENGINEERING__INJECT_CHARS, CLAUDE_HR_ENGINEERING__AUTO_ENROLL (0 turns
+the private auto-enrollment of a git work tree off) and CLAUDE_HR_ENGINEERING__AUTO_CHILD (0: no child item is opened
+by a typed priority switch).
 
 Public entry points: handle(event, payload, env=None), main(argv), priority_switch(prompt),
-substantial_without_work(prompt), claims_completion(text), settings(env), EVENTS.
+substantial_without_work(prompt), correction_phrase(prompt), claims_completion(text), settings(env), EVENTS.
 """
 
 from __future__ import annotations
@@ -51,6 +61,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+from .errors import EngError
 
 EVENTS = ("start", "prompt", "checkpoint", "dispatch", "observe", "stop")
 FRAME = (
@@ -76,6 +88,7 @@ DEFAULTS: dict[str, Any] = {
     "stop_block": True,
     "inject_chars": INJECT_MAX,
     "auto_enroll": True,
+    "auto_child": True,
 }
 _OPEN = ("active", "paused")
 WITHHELD = "(withheld: it looks like a secret)"
@@ -137,6 +150,13 @@ _SMALL_WORK = re.compile(
     r"\b(?:typos?|renam(?:e|es|ed|ing)|one-line|one-liner|comments?|whitespace|bump(?:s|ed|ing)?|"
     r"format(?:s|ted|ting)?)\b"
 )
+# words that make a prompt of at least 8 words substantial work, whatever its length (substantial_without_work)
+_SUBSTANTIAL_WORDS = re.compile(
+    r"\b(?:implement|refactor|build|migrate|redesign)\b|\badd an? (?:new )?feature\b|\bfix all\b"
+)
+_CORRECTION = re.compile(
+    r"(?:^|[.!?;\n])\s*no[,.!]|\bwrong\b|\bthat(?:['’]s| is) not what\b|\byou forgot\b|\bstill fail(?:ing|s)\b"
+)
 _COMPLETION = re.compile(
     r"\b(?:done|complete|completed|finished|ready to merge|all tests pass(?:es|ed)?|all checks pass(?:es|ed)?|"
     r"works now|shipped|fixed and verified)\b",
@@ -186,19 +206,39 @@ def priority_switch(prompt: Any) -> bool:
 
 
 def substantial_without_work(prompt: Any) -> bool:
-    """Does this prompt ask for substantial work (section 8)? At least 15 words, a work verb (implement, build, add,
-    create, refactor, migrate, redesign, fix, upgrade, integrate, develop, convert) and none of typo, rename, one-line,
-    comment, whitespace, bump, format. Quoted text and code are not read for the verbs; questions and slash commands
-    never count."""
+    """Does this prompt ask for substantial work (section 8)? Not a slash command, none of typo, rename, one-line,
+    comment, whitespace, bump, format, not a question (it ends with "?" and has fewer than 25 words), and one of: at least
+    25 words; at least 8 words with implement, refactor, build, migrate, redesign, "add a feature" or "fix all"; at least
+    15 words with a work verb (implement, build, add, create, refactor, migrate, redesign, fix, upgrade, integrate,
+    develop, convert). Quoted text and code are not read for the words."""
     if not isinstance(prompt, str) or prompt.lstrip().startswith("/"):
         return False
     prompt = prompt[
         :_TEXT_CAP
     ]  # bounded work whatever a prompt holds (the quote patterns scan to the end of a line)
-    if len(prompt.split()) < 15 or _is_question(prompt):
+    words = len(prompt.split())
+    if words < 8 or (words < 25 and (prompt.strip().endswith("?") or _is_question(prompt))):
+        return False
+    if _SMALL_WORK.search(prompt.lower()):
         return False
     text = _unquoted(prompt).lower()
-    return bool(_WORK_VERB.search(text)) and not _SMALL_WORK.search(prompt.lower())
+    return (
+        words >= 25
+        or bool(_SUBSTANTIAL_WORDS.search(text))
+        or (words >= 15 and bool(_WORK_VERB.search(text)))
+    )
+
+
+def correction_phrase(prompt: Any) -> bool:
+    """Does this prompt correct the model? Its first 600 characters hold "no," (at the start or after a sentence), "wrong",
+    "that's not what", "you forgot" or "still failing" (also "still fails"). Quoted text and code never count, and neither
+    do a question and a slash command."""
+    if not isinstance(prompt, str):
+        return False
+    head = prompt[:PROMPT_WINDOW]
+    if head.lstrip().startswith("/") or _is_question(head):
+        return False
+    return bool(_CORRECTION.search(_unquoted(head).lower()))
 
 
 def _bounded(text: str) -> str:
@@ -271,11 +311,14 @@ def _attached(led, session_id: str, *, states=_OPEN) -> dict | None:
     """The work item of this worktree the session was attached to most recently (in `states`), or None."""
     if not session_id:
         return None
-    best: tuple[int, dict] | None = None
+    best: tuple[tuple[int, int], dict] | None = None
     for item in led.list_work(states=states):
         for row in led.sessions(item["id"]):
-            if row.get("session_id") == session_id and (best is None or row["at"] >= best[0]):
-                best = (int(row["at"]), item)
+            # (time, row number): a re-attachment in the same second (a hotfix child, a finished child handing the session
+            # back) is newer than the attachment it follows
+            when = (int(row["at"]), int(row.get("seq") or 0))
+            if row.get("session_id") == session_id and (best is None or when >= best[0]):
+                best = (when, item)
     return best[1] if best else None
 
 
@@ -290,6 +333,117 @@ def _session_item(led, session_id: str, *, states=_OPEN) -> dict | None:
 
 def _context(event_name: str, text: str) -> dict:
     return {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}}
+
+
+def _take_pending(led, session_id: str) -> None:
+    """Attach the session to the item that `eng resume ID` or `eng work interrupt` left pending for this work tree (the
+    command line has no session id). Fail-open: a busy ledger leaves it for the next hook."""
+    if not session_id:
+        return
+    try:
+        led.take_pending_attach(session_id)
+    except Exception:  # noqa: BLE001 - busy or unreadable: the pick stays pending
+        pass
+
+
+def _quiet_pending(top_dir: Path, session_id: str) -> None:
+    """The prompt hook's cheap path: no git, no ledger unless a pick is pending (one file stat tells)."""
+    if not session_id:
+        return
+    try:
+        from .ledger import pending_path
+
+        found = _git_dirs_without_git(top_dir)
+        if found is None or not os.path.lexists(pending_path(found[1], found[2])):
+            return
+        led = _open_without_git(top_dir)
+        if led is not None:
+            with led:
+                _take_pending(led, session_id)
+    except Exception:  # noqa: BLE001 - a nicety: never a reason to crash the hook
+        pass
+
+
+_MARK = "stopmark:"  # meta key prefix: the highest check number a session had seen at its last Stop
+_LESSON_NUDGE = (
+    "lessonnudge:"  # meta key prefix: when a session was last offered the lesson capture
+)
+LESSON_NUDGE_SECONDS = 3600
+AUTO_CHILD_DEPTH = 3  # no automatic child below this many ancestors
+OBJECTIVE_LIMIT = 120
+AUTO_MARK = "auto-opened: "
+
+
+def _lesson_due(led, session_id: str) -> bool:
+    """True when this session was not offered the lesson capture within the last hour; records the offer."""
+    key = _LESSON_NUDGE + session_id[:128]
+    try:
+        last = int(led.get_meta(key) or 0)
+    except ValueError:
+        last = 0
+    now = int(time.time())
+    if 0 <= now - last < LESSON_NUDGE_SECONDS:
+        return False
+    led.set_meta(key, str(now))
+    return True
+
+
+def _first_line(prompt: str) -> str:
+    """The first non-empty line of a prompt: control characters and invisible format characters dropped, white space
+    folded, at most 400 characters."""
+    for raw in prompt[:_TEXT_CAP].splitlines():
+        text = _short(raw, 400)
+        if text:
+            return text
+    return ""
+
+
+def _auto_objective(line: str) -> str:
+    """ "auto-opened: <first line>" in at most OBJECTIVE_LIMIT characters; a first line that holds a secret shape or a
+    machine path is not stored at all (a work item is exported to the shared state and the brief)."""
+    from .state import has_absolute_path, scan_secrets
+
+    if not line or scan_secrets(line) or has_absolute_path(line):
+        return (
+            AUTO_MARK + "urgent request (its first line is not stored: it holds a secret or a path)"
+        )
+    return _short(AUTO_MARK + line, OBJECTIVE_LIMIT)
+
+
+def _auto_child(led, item: dict, prompt: str, session_id: str) -> tuple[str, bool]:
+    """(child ID, opened now) for a typed priority switch in a session whose item is active: the item is paused with its
+    next action kept, a linked child is opened and the session attached to it (one transaction). The same urgent text again
+    finds the child that is still open and opens nothing. ("", False) when no child can be opened (the item is not active,
+    too many levels, a refusal): the caller falls back to the checkpoint and the line."""
+    import hashlib
+
+    line = _first_line(prompt)
+    objective = _auto_objective(line)
+    if item["state"] != "active" or len(led.parent_chain(item["id"])) >= AUTO_CHILD_DEPTH:
+        return "", False
+    if item["objective"] == objective:
+        return item["id"], False  # this very item was opened for this very request
+    base = "AUTO-" + hashlib.sha256(" ".join(line.lower().split()).encode("utf-8")).hexdigest()[:8]
+    for n in range(1, 6):
+        child = base if n == 1 else f"{base}-{n}"
+        try:
+            known = led.get(child)
+        except EngError:
+            break  # an unused ID
+        if known["state"] in _OPEN:
+            led.attach_session(session_id, child, "auto-child")
+            return child, False
+    else:
+        return "", False
+    led.interrupt(
+        item["id"],
+        child,
+        objective,
+        ["The urgent request is resolved and checked (opened from a typed priority switch)"],
+        next_step=item["next_step"],
+        session_id=session_id,
+    )
+    return child, True
 
 
 # ---- start ----------------------------------------------------------------------------------------------------------
@@ -569,7 +723,7 @@ def _handle_start(payload: dict, env) -> dict | None:
             leaf = found["leaves"][0]
             work_id = leaf["id"]
             died = False
-            if leaf["state"] == "active" and source not in ("compact", "resume"):
+            if source not in ("compact", "resume"):
                 try:
                     died = _previous_session_died(led, work_id, session_id)
                 except Exception:  # noqa: BLE001 - unknown: a clean start stays quiet
@@ -579,7 +733,10 @@ def _handle_start(payload: dict, env) -> dict | None:
                     led.attach_session(session_id, work_id, "auto")
                 except Exception:  # noqa: BLE001 - busy: the brief still names the item
                     pass
-            if leaf["state"] == "active" and (source in ("compact", "resume") or died):
+            if leaf["state"] == "paused" or died:
+                extra.extend(_reconcile_lines(led, leaf, died))
+            wrote = source in ("compact", "resume") or died
+            if leaf["state"] == "paused" or wrote:
                 why = f"session {source or 'start'}" + (
                     " after a session that ended without SessionEnd" if died else ""
                 )
@@ -592,21 +749,34 @@ def _handle_start(payload: dict, env) -> dict | None:
                         extra.append(
                             "Changed since the last checkpoint: " + _short(", ".join(changed), 300)
                         )
-                        led.event(
-                            work_id,
-                            "reconciled",
-                            f"{why}: {len(changed)} paths changed since the checkpoint",
-                            {"changed_paths": [_short(p, 200) for p in changed[:12]]},
-                        )
+                        if wrote:  # a paused item is named at every start until it is resumed, and written once
+                            led.event(
+                                work_id,
+                                "reconciled",
+                                f"{why}: {len(changed)} paths changed since the checkpoint",
+                                {"changed_paths": [_short(p, 200) for p in changed[:12]]},
+                            )
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                note = _assumption_line(led, leaf)
+            except Exception:  # noqa: BLE001 - a help, never a reason to lose the brief
+                note = ""
+            if note:
+                extra.append(note)
         state = _state_of(led, top)
         if found["state"] == "several":
             # several open leaves: name them and touch none (the person picks)
             extra.append(f"Several open work items here; pick one with {CTL} eng resume ID:")
             for leaf in found["leaves"][:6]:
+                dead = ""
+                try:
+                    if _previous_session_died(led, leaf["id"], session_id):
+                        dead = f" [its last session ended without SessionEnd: {CTL} eng work reconcile {leaf['id']}]"
+                except Exception:  # noqa: BLE001 - unknown: say nothing
+                    pass
                 extra.append(
-                    f"- {leaf['id']} ({leaf['state']}): {_short(_withheld(leaf['objective']), 100)}"
+                    f"- {leaf['id']} ({leaf['state']}): {_short(_withheld(leaf['objective']), 100)}{dead}"
                 )
             if len(found["leaves"]) > 6:
                 extra.append(f"- and {len(found['leaves']) - 6} more ({CTL} eng work list)")
@@ -652,11 +822,50 @@ def _previous_session_died(led, work_id: str, session_id: str) -> bool:
     if not previous:
         return False
     last = str(previous[-1]["session_id"])[:128]  # led.sessions is ordered by attach time
-    for ev in led.events(work_id, limit=200):
-        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-        if ev["kind"] == "session_end" and data.get("session") == last:
-            return False
+    # SessionEnd wrote its row on the item the session was attached to at the end (a hotfix child, not this parent)
+    for where in {work_id, *led.session_works(last)}:
+        for ev in led.events(where, limit=200):
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if ev["kind"] == "session_end" and data.get("session") == last:
+                return False
     return True
+
+
+def _reconcile_lines(led, leaf: dict, died: bool) -> list[str]:
+    """What a start says about an open leaf that needs reconciling: its previous session died, or it is paused (its child
+    is finished and nobody resumed it). Names the exact next command."""
+    work_id = leaf["id"]
+    lines: list[str] = []
+    if died:
+        lines.append(
+            f"The previous session on {work_id} ended without SessionEnd (it died or was killed): run {CTL} eng work "
+            f"reconcile {work_id} before you continue."
+        )
+    if leaf["state"] == "paused":
+        settled = [
+            f"{c['id']} ({c['state']})" for c in led.children(work_id) if c["state"] not in _OPEN
+        ]
+        why = f"its child {', '.join(settled[:3])} is settled and" if settled else "it"
+        lines.append(
+            f"{work_id} is paused and {why} was never resumed: read {CTL} eng work reconcile {work_id}, then resume it "
+            f"with {CTL} eng resume {work_id} --note T --next T."
+        )
+    return lines
+
+
+def _assumption_line(led, leaf: dict) -> str:
+    """The assumptions recorded when the leaf or a parent was interrupted, and when one was resumed (the newest of each
+    item), as one line of the brief; "" when there are none."""
+    parts: list[str] = []
+    for work_id in [leaf["id"], *(c["id"] for c in leaf.get("chain") or [])]:
+        for ev in reversed(led.events(work_id, limit=60)):
+            data = ev.get("data")
+            if ev["kind"] in ("interrupted", "resumed") and isinstance(data, dict):
+                notes = [_withheld(_short(a, 100)) for a in data.get("assumptions") or []]
+                if notes:
+                    parts.append(f"{work_id}: " + "; ".join(notes[:3]))
+                    break
+    return ("Assumptions: " + _short(" | ".join(parts), 300)) if parts else ""
 
 
 def _lesson_lines(top: Path, cfg, changed: list[str], text: str) -> list[str]:
@@ -724,9 +933,12 @@ def _handle_prompt(payload: dict, env) -> dict | None:
     switch = priority_switch(prompt)
     conf = settings(env)
     nudge = bool(conf["nudge"]) and session_id and substantial_without_work(prompt)
-    if not switch and not nudge:
+    capture = bool(conf["nudge"]) and session_id and correction_phrase(prompt)
+    if not switch and not nudge and not capture:
+        _quiet_pending(top_dir, session_id)
         return None
     with _open(top_dir, create=True) as led:
+        _take_pending(led, session_id)
         open_here = led.list_work(states=_OPEN)
         if switch and open_here:
             item = _session_item(led, session_id)
@@ -738,6 +950,13 @@ def _handle_prompt(payload: dict, env) -> dict | None:
                     "--criterion ... --next T."
                 )
                 return _context("UserPromptSubmit", line)
+            if conf["auto_child"] and session_id:
+                try:
+                    child, opened = _auto_child(led, item, prompt, session_id)
+                except Exception:  # noqa: BLE001 - busy or refused: the checkpoint and the line below still help
+                    child, opened = "", False
+                if child:
+                    return _context("UserPromptSubmit", _child_line(item, child, opened))
             try:
                 led.checkpoint(item["id"], note="priority switch typed")
                 done = "checkpoint written"
@@ -757,11 +976,33 @@ def _handle_prompt(payload: dict, env) -> dict | None:
             except Exception:  # noqa: BLE001 - could not remember it: stay silent rather than repeat
                 return None
             line = (
-                "claude-hr engineering: no active work item; substantial work goes through "
-                f"{CTL} eng work new and the plan ({CTL} eng plan new)."
+                "claude-hr engineering: no active work item, and this request looks substantial: before editing, open a "
+                f"plan ({CTL} eng plan new) and a work item ({CTL} eng work new)."
             )
             return _context("UserPromptSubmit", line)
+        if capture and open_here:
+            item = _session_item(led, session_id)
+            if item is not None and _lesson_due(led, session_id):
+                ref = f"work {item['id']} revision {item['revision']}"
+                return {
+                    "systemMessage": "claude-hr engineering: that reads like a correction. If it taught something that "
+                    f"can recur, capture it with /hr-engineering:eng-lesson (evidence: {ref}, this correction)."
+                }
     return None
+
+
+def _child_line(parent: dict, child: str, opened: bool) -> str:
+    if not opened:
+        return (
+            f"claude-hr engineering: a priority switch was detected; {child} (auto-opened) already exists for this "
+            "request and is the active item of this session; keep working on it."
+        )
+    return (
+        f"claude-hr engineering: a priority switch was detected; {parent['id']} is paused with its next action kept and "
+        f"{child} (auto-opened, a child of {parent['id']}) is the active item of this session. Refine it with {CTL} eng "
+        f"work revise {child}; when it is finished: {CTL} eng work finish {child}, then {CTL} eng resume {parent['id']} "
+        "--note T --next T."
+    )
 
 
 # ---- checkpoint -----------------------------------------------------------------------------------------------------
@@ -880,6 +1121,7 @@ def _handle_checkpoint(payload: dict, env) -> None:
                 )
         return None
     with _open(top_dir) as led:
+        _take_pending(led, session_id)
         item = _session_item(led, session_id)
         if item is not None:
             note = f"{_short(event_name, 40)} checkpoint"
@@ -1317,6 +1559,76 @@ def _handle_stop(payload: dict, env) -> dict | None:
     return {"decision": "block", "reason": "\n".join(lines)[:STOP_REASON_LIMIT]}
 
 
+def _stop_capture(payload: dict, env) -> dict | None:
+    """The Stop hook's other duty: when a check of the session's item went from failed to passing since the session's last
+    Stop, one systemMessage line suggests capturing the lesson (never more than once an hour per session). No git, no model
+    call; at the first Stop of a session "since" means since it was first attached to an item (none: nothing is offered)."""
+    if payload.get("stop_hook_active") is True or not settings(env)["nudge"]:
+        return None
+    session_id = _s(payload, "session_id")
+    top_dir = _enrolled(payload, env)
+    if not session_id or top_dir is None:
+        return None
+    led = _open_without_git(top_dir)
+    if led is None:
+        return None
+    with led:
+        _take_pending(led, session_id)
+        item = _session_item(led, session_id, states=(*_OPEN, "locally_checked"))
+        if item is None:
+            return None
+        key = _MARK + session_id[:128]
+        raw = led.get_meta(key)
+        rows = led.checks(item["id"])
+        top = led.top_check_seq()
+        # since the last Stop; at the first Stop of a session: since the session was first attached to an item
+        since = (
+            min(
+                (
+                    int(r["at"])
+                    for w in led.session_works(session_id)
+                    for r in led.sessions(w)
+                    if r["session_id"] == session_id
+                ),
+                default=None,
+            )
+            if not raw.isdigit()
+            else None
+        )
+        recovered = None
+        last: dict[str, dict] = {}
+        for row in rows:
+            name = row["criterion"] or row["name"]
+            before = last.get(name)
+            new = (
+                int(row["seq"]) > int(raw)
+                if raw.isdigit()
+                else since is not None and int(row["started"]) >= since
+            )
+            if new and row["outcome"] == "passed" and before and before["outcome"] == "failed":
+                recovered = row
+            last[name] = row
+        if raw != str(top):
+            led.set_meta(key, str(top))
+        if recovered is None or not _lesson_due(led, session_id):
+            return None
+    what = recovered["criterion"] or recovered["name"]
+    return {
+        "systemMessage": f"claude-hr engineering: check {what} of {item['id']} went from failed to passing. If the fix can "
+        f"recur, capture the lesson with /hr-engineering:eng-lesson (evidence: {item['id']} check #{recovered['seq']})."
+    }
+
+
+def _stop(payload: dict, env) -> dict | None:
+    """The Stop handler: a pending pick is taken first (the gate then judges it), then the completion gate, else the lesson
+    capture nudge."""
+    top_dir = _enrolled(payload, env)
+    if top_dir is not None and payload.get("stop_hook_active") is not True:
+        _quiet_pending(top_dir, _s(payload, "session_id"))
+    blocked = _handle_stop(payload, env)
+    return blocked if blocked is not None else _stop_capture(payload, env)
+
+
 # ---- entry points ---------------------------------------------------------------------------------------------------
 
 _HANDLERS = {
@@ -1325,7 +1637,7 @@ _HANDLERS = {
     "checkpoint": _handle_checkpoint,
     "dispatch": _handle_dispatch,
     "observe": _handle_observe,
-    "stop": _handle_stop,
+    "stop": _stop,
 }
 
 

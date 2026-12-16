@@ -9,7 +9,8 @@ blockers are printed), 2 refused (`eng: <reason>` on stderr).
 This module owns the core workflow: enroll, unenroll, status, resume, recover, work, check, plan, handoff and doctor. Every
 other module is imported inside the function that needs it, so `--help` is fast and works outside a repository.
 Read-only verbs (status, resume without --note, work show|list|reconcile, check status, plan show|check|authoritative,
-handoff check, doctor) open the ledger with create=False and write no file.
+handoff check, doctor) open the ledger with create=False and write no file (`resume ID` only notes the pick in the
+ledger's meta table, for the session hooks).
 
 Readings of the contract (recorded as deviations): every verb but `enroll` and `unenroll` needs an enrolled project; `handoff write` in
 a clone without a ledger keeps the committed state.json instead of replacing it with an empty one; plan IDs ever seen
@@ -156,6 +157,13 @@ def _register_core(sub) -> None:
         "--invalidate", default="", metavar="C1,C2", help="criteria whose evidence no longer holds"
     )
     s.add_argument("--because", default="", help="why the --invalidate evidence is invalid")
+    s.add_argument(
+        "--assumption",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="an assumption that changed while the item waited (repeatable; shown in the reconcile report)",
+    )
 
     _verb(sub, "recover", cmd_recover, "rebuild the ledger from the handoff's state.json")
 
@@ -193,6 +201,13 @@ def _register_core(sub) -> None:
     _add_criterion(s, required=True)
     s.add_argument(
         "--next", dest="next_step", required=True, help="the parent's next step on resume"
+    )
+    s.add_argument(
+        "--assumption",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="what the parent takes for granted and the child may change (repeatable; shown when it is reconciled)",
     )
     s = _verb(w, "revise", cmd_work_revise, "a new revision of the criteria")
     s.add_argument("work_id", metavar="ID")
@@ -435,6 +450,11 @@ def _report_lines(report: dict) -> list[str]:
             )
     else:
         lines.append("  invalidated checks: none")
+    for dep in report.get("dependencies") or []:
+        done = "settled" if dep.get("settled") else "still open"
+        lines.append(f"  depends on {dep.get('id')} ({dep.get('state')}, {done})")
+    for change in report.get("decisions") or []:
+        lines.append(f"  plan decision {change.get('change')}: {change.get('text', '')}")
     for note in report.get("assumptions") or []:
         lines.append(f"  assumption: {note}")
     lines.append(f"  next step: {report.get('next_step', '')}")
@@ -1084,14 +1104,26 @@ def _show_for_resume(led, work_id: str) -> tuple[dict, list[str]]:
     return obj, lines
 
 
+def _remember_pick(led, work_id: str) -> None:
+    """The person picked `work_id` here: the next hook of this work tree attaches its session to it (the command line has
+    no session id). Only an open leaf of this work tree; a busy ledger or anything else just leaves the pick unremembered."""
+    try:
+        item = led.get(work_id)
+        open_child = any(c["state"] in ("active", "paused") for c in led.children(work_id))
+        if item["here"] and item["state"] in ("active", "paused") and not open_child:
+            led.set_pending_attach(work_id)
+    except EngError:
+        pass
+
+
 @common.guarded
 def cmd_resume(args) -> int:
     ctx = _ctx(args)
     writing = args.note is not None or args.next_step is not None
     if writing and not (args.work_id and args.note and args.next_step):
         return common.refuse("resume needs WORK_ID, --note and --next together")
-    if (args.invalidate or args.because) and not writing:
-        return common.refuse("--invalidate and --because go with --note and --next")
+    if (args.invalidate or args.because or args.assumption) and not writing:
+        return common.refuse("--invalidate, --because and --assumption go with --note and --next")
     rebuilt: list[str] = []
     if not common.ledger_exists(ctx) and not writing:
         rebuilt = _rebuild_from_handoff(
@@ -1114,10 +1146,14 @@ def cmd_resume(args) -> int:
                 next_step=args.next_step,
                 invalidate=keys,
                 because=args.because,
+                assumptions=args.assumption,
             )
+            _remember_pick(led, args.work_id)
             common.emit(args.json, report, [f"{args.work_id} resumed", *_report_lines(report)])
             return common.EXIT_OK
         obj, lines = _show_for_resume(led, args.work_id) if args.work_id else _choices(led)
+        if args.work_id:
+            _remember_pick(led, args.work_id)
     if rebuilt:
         if isinstance(obj, dict):
             obj["recovered"] = rebuilt
@@ -1308,8 +1344,17 @@ def cmd_work_interrupt(args) -> int:
     crit = _criteria(args.criterion)
     with _need_ledger(ctx) as led:
         child = led.interrupt(
-            args.parent, args.child, args.objective, crit, next_step=args.next_step
+            args.parent,
+            args.child,
+            args.objective,
+            crit,
+            next_step=args.next_step,
+            assumptions=args.assumption,
         )
+        try:  # the child is the item of the session that asked: its next hook attaches it (the CLI has no session id)
+            led.set_pending_attach(args.child)
+        except EngError:
+            pass
     lines = [
         f"{args.parent} paused (checkpoint written); its next step on resume: {args.next_step}",
         f"opened {_item_line(child)}",

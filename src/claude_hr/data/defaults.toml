@@ -30,10 +30,11 @@ env = {}                     # extra env vars written into settings.json `env`
 # config.toml: loading the config files costs about 120 ms and a hook runs on every prompt. Set them in the shell or in Claude
 # Code's settings `env`, for example CLAUDE_HR_ENGINEERING__STOP_BLOCK=0. They do nothing in a project that is not enrolled
 # (auto_enroll below is what enrolls a git work tree privately on its first session).
-nudge = true                 # CLAUDE_HR_ENGINEERING__NUDGE: one short line when a prompt switches priorities or starts substantial work with no work item open
+nudge = true                 # CLAUDE_HR_ENGINEERING__NUDGE: one short line when a prompt switches priorities or starts substantial work with no work item open, and one (at most hourly) that offers /hr-engineering:eng-lesson after a correction or a check that went from failed to passing
 stop_block = true            # CLAUDE_HR_ENGINEERING__STOP_BLOCK: block a Stop once per tree state when the last message claims completion but `eng work finish` would refuse
 inject_chars = 2400          # CLAUDE_HR_ENGINEERING__INJECT_CHARS: the most characters the SessionStart brief may add (400 to 2400; 2400 is about 600 tokens)
 auto_enroll = true            # CLAUDE_HR_ENGINEERING__AUTO_ENROLL: a git work tree is enrolled privately (untracked .claude/hr/ and .claude/hr-eng.toml, listed in the clone's own git exclude file, nothing to commit) on its first session; 0 turns that off
+auto_child = true             # CLAUDE_HR_ENGINEERING__AUTO_CHILD: a typed urgent request in a session whose work item is active opens a linked child item (objective "auto-opened: " + the first line of the prompt), pauses the item with its next action kept and moves the session to the child; 0 only checkpoints and asks the model to run `eng work interrupt`
 
 [skills]
 max_description_chars = 400   # `claude-hr-ctl skills` / `plugins audit` flag an installed skill whose listed description is longer than this
