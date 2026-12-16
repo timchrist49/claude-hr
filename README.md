@@ -291,13 +291,26 @@ is part of the one setup and the first session in a git work tree enrols it priv
   shared). The exclude file is a seat belt, not a lock: `git add -f` still adds the folder, `git clean -fdx` deletes it, and a fresh
   clone does not have it (the ledger in `.git` survives `git clean`, not a new clone). Windows git and WSL git cannot read each
   other's worktree git directory paths: in that case enrolment refuses and writes nothing. **Private plans are not backed up by
-  claude-hr, and `migrate export` does not carry them**: they live only in that machine's clone (see [Moving to a new machine](#moving-to-a-new-machine-migrate-050)).
+  claude-hr**: they live in that machine's clone, and since 0.7.1 `migrate export` carries them, when you run it, to a private
+  repository you name (`--no-engineering` leaves them out; see [Moving to a new machine](#moving-to-a-new-machine-migrate-050)).
+  Owner proposals that `eng lesson promote` writes stay untracked local files in a private project: no review path carries them.
+- **Stricter since 0.7.1.** `eng work finish` also blocks a plan that says `done` with a requirement still open, and a root item
+  that links a plan while an open requirement of it has no criterion on any work item; a tree with no verification recipe still
+  finishes but says so (`locally_checked on criteria only: ...`). `eng review record --verdict approved` clears a blocker only when a
+  reviewer, plan-reviewer or architect dispatch was observed (or `--independent-evidence` says where the review happened); otherwise it
+  is stored as `self_approved`. A lesson counts as approved only with its own promotion record, and a specialist only with a stored
+  qualification. Every Agent or Task call is counted against `max_parallel`, `max_escalations`, `[tools] deny` and the Fable
+  authorization, not only the eight roles. A typed urgent request opens a linked child item by itself (`CLAUDE_HR_ENGINEERING__AUTO_CHILD=0`
+  turns that off). CI, required checks, release and deployment are separate stages (`eng delivery show`), CI is never stored in a tracked
+  file, and `eng bind check` prints what is enforced and what is only advice. The details are in [ENGINEERING.md](docs/ENGINEERING.md),
+  the decisions in [0002 to 0006](docs/decisions/), and what was checked and what was not in [QUALIFICATION.md](docs/QUALIFICATION.md).
 - **Cost.** In a folder that is not a git work tree, a hook is one small shell and prints nothing (about 0.1 s on Windows). In a git
   work tree that is not enrolled, the SessionStart hook starts Python once to enrol it, or to decline it (in an ordinary clone a
   repository that was declined for good gets a marker, and `CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0` stops the shell check before Python
   starts, so later sessions do not start it; about 0.5 s on the one Windows PC where this was measured). In an enrolled project each prompt and each stop starts Python, and a session start adds at most about 600 tokens (measured on one Windows 11 PC, median of five runs with a warm byte-code cache: a prompt with nothing to say 0.2 s; session end 0.4 s; delegation gate or observe 0.7 s; stop with a claim and blockers 1.1 s; a checkpoint (interrupt, compaction, typed priority switch) 0.9 to 1.2 s; session start 1.3 s, up to about 2.5 s with a cold cache. Python itself starts in 0.06 s here; the rest is git and the tree fingerprint. Not measured on Linux or macOS). A new private project with no plan and no work item stays quiet. Measure the always-on part with `claude-hr-ctl footprint`.
 - **Off switches.** One repository: `claude-hr-ctl eng unenroll --apply --no-auto`. Every repository: `CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0`
   (projects that are already enrolled keep working). The hooks' other knobs are `CLAUDE_HR_ENGINEERING__NUDGE=0`,
+  `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` (a typed urgent request is then only checkpointed),
   `CLAUDE_HR_ENGINEERING__STOP_BLOCK=0` and `CLAUDE_HR_ENGINEERING__INJECT_CHARS=800`. The plugin itself:
   `claude plugin disable hr-engineering@claude-hr`, or `claude plugin uninstall hr-engineering@claude-hr` (the next claude-hr
   release adds it again, see [OPERATIONS.md](docs/OPERATIONS.md#keeping-a-plugin-off)).
@@ -317,7 +330,16 @@ skill `claude-migrate` (`/hr-core:claude-migrate OWNER/NAME`); without the skill
 - **Moved:** memory (`CLAUDE.md`, the auto-memory of every project, `agent-memory`), your own agents, commands, skills, rules, output styles, hooks and plans, claude-hr's config,
   and an inventory of the old machine and of its git clones. Settings, keybindings, `CLAUDE.md`, the plugin lists and the sanitized MCP list are copied to a review folder and **not applied**
   (claude-hr manages them: `claude-hr-ctl setup` writes them on the new machine).
-- **Not moved:** session transcripts, background jobs, logins and credentials, logs, any file that matches a secret pattern (withheld and listed by pattern name), and the private engineering notes of your repositories (`.claude/hr/`). `migrate` reads `~/.claude`, claude-hr's config and notes about the machine, and copies nothing out of a work tree, so those plans stay on the old machine until you copy them yourself; `REPOS.md` does not list them either, because it reads `git status`, which does not show excluded files.
+- **Private plans (0.7.1):** the text files of `.claude/hr/` and `.claude/hr-eng.toml` of every work tree that claude-hr enrolled privately on
+  the old machine (found through its registry, `state/eng-worktrees.json`; the folder must still exist and still carry claude-hr's exclude
+  block) travel too, below `state/engineering/` of the export, unless you pass `--no-engineering`. They go through the same secret scan and size
+  caps as the rest. The import plan lists each one with the local clone it would go to: the registered clone with the same `origin`, or the
+  folder you name with `--engineering-map SLUG=PATH` (the plan prints the slug); a clone that is not found is skipped with
+  `no local clone found for NAME: clone it, run claude-hr once in it, then import again`. `--apply` writes only into a git work tree after git
+  confirms that the private paths are ignored, never overwrites an existing file (a differing one stays; the incoming copy goes to the review
+  folder) and never touches a tracked file. Not carried: the ledger (`eng recover` rebuilds it from the carried handoff `state.json`) and any
+  `.claude/hr` that claude-hr did not create.
+- **Not moved:** session transcripts, background jobs, logins and credentials, logs, and any file that matches a secret pattern (withheld and listed by pattern name). `REPOS.md` does not list the private plans, because it reads `git status`, which does not show excluded files.
 - **Refuses** to push to a repository that is public, a fork, archived, owned by another account, not empty, or the remote of any git clone on the machine (so never a client repository).
   It shows a summary first (`export --dry-run`) and asks before pushing. Delete the temporary repository yourself afterwards; the tool never does.
 - **Limits:** the scanner knows common secret shapes only; the tests use a local repository, not GitHub. Details and limits: [OPERATIONS.md](docs/OPERATIONS.md#moving-the-claude-text-state-with-migrate)
@@ -365,9 +387,9 @@ claude-hr-ctl config set claude.default_flags '[]' # back to none
 | `verify init [--write] [--force]\|trust\|untrust\|run [--tier fast\|full]` | the manual way: propose the recipe `.claude/hr-verify.toml` from what the repo declares, trust its exact bytes (a person in a terminal only), revoke, run it |
 | `audit [path] [--json] [--strict] [--tools]` | read-only, zero-token audit of a repository (agent-config attack surface, hidden Unicode, workflow lint, masked secrets); exit 0 when it ran, 1 with `--strict` on any high or medium finding (an incomplete scan or an unreadable agent file counts), 2 when it could not run |
 | `init-repo [path] [--apply] [--only github,docs,editor,dependabot,codeowners,review,ci,eng]` | scaffold the files an agent workflow relies on, at the top level of a git work tree (a plain folder, a bare repository or a subdirectory gets a warning and exit 2 / only the groups that make sense there); a dry run unless `--apply`, creates only files that do not exist, skips the CI skeleton when another workflow already runs tests, never touches git or the network; the `eng` group is opt-in and is never part of a default run |
-| `eng enroll\|unenroll\|status\|resume\|recover\|work\|check\|plan\|handoff\|tidy\|sync\|ci\|review\|route\|model\|bind\|lesson\|doctor\|pilot …` | the [engineering workflow](#engineering-workflow) (`enroll` is tracked, `enroll --private` and `unenroll` are the private variant that sessions use by themselves). `claude-hr-ctl eng --help` and `eng <group> --help` list the exact forms ([ENGINEERING.md](docs/ENGINEERING.md) section 9); every verb takes `--json`; exit 0 done, 1 blocked (the blockers are printed), 2 refused; read-only verbs create no file |
-| `migrate export OWNER/NAME [--dry-run] [--yes] [--allow-owner OWNER] [--include-file PATH]` | copy the Claude text state of this machine into a private GitHub repository you name (a summary first; `--dry-run` stops there; asks before pushing unless `--yes`). See [Moving to a new machine](#moving-to-a-new-machine-migrate-050) |
-| `migrate import OWNER/NAME [--apply] [--expect-commit FULL_SHA] [--overwrite] [--map OLD=NEW] [--allow-owner OWNER]` | restore it on the new machine: a plan only until `--apply` (the plan prints the commit it read; `--expect-commit FULL_SHA`, the whole 40-digit id, makes `--apply` refuse if the repository is no longer at that commit); a differing file is kept unless `--overwrite`; settings and `CLAUDE.md` are never applied (review folder) |
+| `eng enroll\|unenroll\|status\|resume\|recover\|work\|check\|plan\|handoff\|tidy\|sync\|ci\|delivery\|review\|route\|model\|bind\|lesson\|doctor\|pilot …` | the [engineering workflow](#engineering-workflow) (`enroll` is tracked, `enroll --private` and `unenroll` are the private variant that sessions use by themselves). `claude-hr-ctl eng --help` and `eng <group> --help` list the exact forms ([ENGINEERING.md](docs/ENGINEERING.md) section 9); every verb takes `--json`; exit 0 done, 1 blocked (the blockers are printed), 2 refused; read-only verbs create no file |
+| `migrate export OWNER/NAME [--dry-run] [--yes] [--allow-owner OWNER] [--include-file PATH] [--no-engineering]` | copy the Claude text state of this machine, and the private plans of its enrolled work trees unless `--no-engineering`, into a private GitHub repository you name (a summary first; `--dry-run` stops there; asks before pushing unless `--yes`). See [Moving to a new machine](#moving-to-a-new-machine-migrate-050) |
+| `migrate import OWNER/NAME [--apply] [--expect-commit FULL_SHA] [--overwrite] [--map OLD=NEW] [--engineering-map SLUG=PATH] [--allow-owner OWNER]` | restore it on the new machine (the private plans into the clone with the same origin, or `SLUG=PATH`): a plan only until `--apply` (the plan prints the commit it read; `--expect-commit FULL_SHA`, the whole 40-digit id, makes `--apply` refuse if the repository is no longer at that commit); a differing file is kept unless `--overwrite`; settings and `CLAUDE.md` are never applied (review folder) |
 | `footprint [--probe] [--strict]` | estimated always-on tokens per enabled plugin and the hidden costs; `--probe` measures one real turn (spends tokens) |
 | `trail [--tail N] [--prune]` | the metadata-only audit trail of the end-of-turn gate |
 | `daemon status\|restart` | status: is the Claude background service routed through Headroom? restart: stops the service (without checking for running background sessions); the next `claude-hr agents` / `--bg` starts a new one routed through Headroom |
@@ -431,7 +453,7 @@ if you want it gone), any PATH line you added for the shim, and Headroom's downl
   permission prompts; see [SECURITY.md](docs/SECURITY.md).
 - [Headroom Desktop](docs/ADDONS.md) (a separate paid tray app) and claude-hr cannot both route Claude: it writes
   `ANTHROPIC_BASE_URL` into `settings.json`, which overrides claude-hr's per-launch routing. `doctor` warns when it sees it.
-- The private engineering notes (`.claude/hr/`) of a repository exist only in that work tree on that machine: claude-hr does not back them up, `migrate` does not carry them, and `git clean -fdx` or a fresh clone loses them (details: [Engineering workflow](#engineering-workflow)).
+- The private engineering notes (`.claude/hr/`) of a repository exist only in that work tree on that machine: claude-hr does not back them up, `git clean -fdx` or a fresh clone loses them, and `migrate export` carries them only when you run it (details: [Engineering workflow](#engineering-workflow)).
 - `CLAUDE_CODE_PROCESS_WRAPPER`/cgroup caps were verified on WSL2 Ubuntu 22.04 (systemd 249) with `dbus-user-session`
   installed, not on macOS. Without that package the caps are silently skipped (timers still work); `doctor` says so.
 

@@ -102,15 +102,22 @@
           "at": 1797316425,
           "kind": "opened",
           "note": "Release claude-hr 0.5.2: linear-time secret-guard rules, a backstop for --no-verify and a refreshed handoff",
-          "seq": 4
+          "seq": 1
         },
         {
           "at": 1797316454,
           "kind": "next",
           "note": "If tag v0.5.2 is absent: open the PR from release/0.5.2, wait for every CI job, merge, push the annotated tag alone; if it exists, cancel this item (released).",
-          "seq": 5
+          "seq": 2
+        },
+        {
+          "at": 1797443878,
+          "kind": "cancelled",
+          "note": "released: tag v0.5.2 exists (pull request 18)",
+          "seq": 6
         }
       ],
+      "hypotheses": [],
       "id": "R052",
       "issue": "",
       "next_step": "If tag v0.5.2 is absent: open the PR from release/0.5.2, wait for every CI job, merge, push the annotated tag alone; if it exists, cancel this item (released).",
@@ -145,9 +152,66 @@
           "revision": 1
         }
       ],
+      "state": "cancelled",
+      "tree_label": ".",
+      "updated": 1797443878
+    },
+    {
+      "branch": "",
+      "checkpoint": {
+        "at": 1797443881,
+        "files": {
+          "docs/QUALIFICATION.md": "bc0a6a1e47ec844ac1086161c1c41175c3146f8a"
+        },
+        "fingerprint": "1fe8d15fcd3b9eb869e2cec3b96da3ef3332e2674e76b1d532a3e3c0a58528f8",
+        "head": "21c12a5235ce791d6d0712125b036e71edfde652",
+        "note": "start of the work item"
+      },
+      "checks": [],
+      "created": 1797443881,
+      "criteria": [
+        {
+          "key": "C1",
+          "kind": "acceptance",
+          "req": "T1",
+          "text": "The merged release branch passes the full suite on Windows and Linux and every CI job"
+        }
+      ],
+      "delivery": {},
+      "events": [
+        {
+          "at": 1797443881,
+          "kind": "opened",
+          "note": "Release claude-hr 0.7.1: the audit fixes, the v8-to-v9 map, the decision records and the qualification record",
+          "seq": 7
+        }
+      ],
+      "hypotheses": [],
+      "id": "R071",
+      "issue": "",
+      "next_step": "Release 0.7.1 is built; next is review, CI and the owner's go to merge and tag",
+      "objective": "Release claude-hr 0.7.1: the audit fixes, the v8-to-v9 map, the decision records and the qualification record",
+      "plan": "docs/plans/2026-12-12-v9-engineering-workflow.md",
+      "pr": "",
+      "revision": 1,
+      "revisions": [
+        {
+          "at": 1797443881,
+          "criteria": [
+            {
+              "key": "C1",
+              "kind": "acceptance",
+              "req": "T1",
+              "text": "The merged release branch passes the full suite on Windows and Linux and every CI job"
+            }
+          ],
+          "reason": "created",
+          "revision": 1
+        }
+      ],
       "state": "active",
       "tree_label": ".",
-      "updated": 1797316454
+      "updated": 1797443881
     },
     {
       "branch": "",
@@ -304,7 +368,7 @@
           "at": 1797148544,
           "kind": "opened",
           "note": "Integrate the v9 engineering workflow into claude-hr 0.4.0 on a feature branch, local only: nine requirements, the end-to-end exercise, a versioned pilot package with tested install, verification and rollback commands",
-          "seq": 1
+          "seq": 3
         },
         {
           "at": 1797218022,
@@ -313,15 +377,16 @@
           },
           "kind": "revised",
           "note": "the owner authorized publication on 2026-12-14: the pull request and its merge; the tag and any VM rollout remain a separate decision (plan K4 supersedes K3)",
-          "seq": 2
+          "seq": 4
         },
         {
           "at": 1797316423,
           "kind": "cancelled",
           "note": "completed, not abandoned: pull request 14 was merged as 0078d35 and the tag v0.4.0 pushed; the ledger has no done state; the open live items L1 to L7 stay in the plan",
-          "seq": 3
+          "seq": 5
         }
       ],
+      "hypotheses": [],
       "id": "V9",
       "issue": "",
       "next_step": "Open the pull request for the 0.4.0 branch, wait for CI and merge only when it is green; do not tag v0.4.0 until the owner agrees (the tag updates every machine that follows releases); then roll out to one canary machine first",

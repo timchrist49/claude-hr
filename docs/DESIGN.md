@@ -207,7 +207,10 @@ recover the first clone's goal, and nothing tied the request, the plan, the evid
 - *Authority stays outside the model.* Model pins are evidence, never settings; Fable that is not available or not authorized
   gives a blocked route or an approved fallback, never a quiet substitute; a lesson that asks for a recipe, hook or permission
   change is guidance plus a proposal for its owner; GitHub is touched only for the repository named in `[github] repo`, which
-  enrollment leaves empty.
+  enrollment leaves empty. Since 0.7.1 an approval counts only when it was observed (a reviewer dispatch, or a stated
+  `--independent-evidence`) or carries its own record (a lesson's promotion record), every Agent or Task call is bounded and not only the
+  plugin's roles, and `eng bind check` prints what is enforced and what is advice (decision
+  [0006](decisions/0006-enforced-versus-advisory.md)).
 - *Rejected:* auto-binding to `origin` (a clone of a fork would write to the wrong repository), letting an approved lesson edit a
   skill, hook or recipe (a learned procedure cannot certify its own change), a service for shared state (Git is the only store
   a second machine is certain to share), and putting the workflow in the standard profile (its hooks start Python per prompt;
@@ -216,7 +219,8 @@ recover the first clone's goal, and nothing tied the request, the plan, the evid
   an untracked `.claude/hr/` and `.claude/hr-eng.toml`, both listed in that clone's own `info/exclude`, so nothing reaches a client's
   repository (ENGINEERING.md section 1.1). The cost the 0.4.0 decision wanted to avoid is kept small: a folder that is not a git work
   tree still costs only the shell check, and a git work tree costs one Python start to enroll or to decline it. The price of private
-  enrollment is that the plans exist on one machine only (no recovery by a fresh clone, no backup, not carried by `migrate`); the
+  enrollment is that the plans exist on one machine only (no recovery by a fresh clone, no backup; since 0.7.1 `migrate export` carries them
+  when a person runs it, decision [0005](decisions/0005-private-mode-keeps-plans-local.md)); the
   tracked enrollment stays for repositories whose plans belong in Git.
 - *Honest limits:* the offline suite proves the logic and the artifacts, not real Claude Code hook delivery, a live GitHub round
   trip, the token and latency cost against the old setup, Fable entitlement, or the routed OmniRoute worker (ENGINEERING.md

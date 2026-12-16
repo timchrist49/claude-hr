@@ -69,14 +69,31 @@ Building the same commit twice gives the same digest.
 
 `pilot.py` never writes `config.toml`, Claude Code's settings, memory or projects, and never runs or changes the
 `claudehr-omni` launcher: it only hashes it, and `health` fails if the hash changed since the snapshot. The installer and
-`claude-hr-ctl setup` do what they always do.
+`claude-hr-ctl setup` do what they always do: apply re-applies the managed `settings.json` keys, the CLAUDE.md block and the
+plugins of the Claude config folder, Headroom and the scheduled jobs (your own values stay), and a rollback does not undo them.
+`config.toml` is copied into the snapshot, and the installer adds a line to it only when a lite Headroom footprint was chosen.
+
+## Health
+
+`health` checks, among other things, `routing`: against the newest snapshot (taken before the apply) the names, never the values, of the
+`settings.json` env keys that hold BASE_URL, GATEWAY, OMNI or PROXY, the hashes of `omni` files (other than the `claudehr-omni`
+launcher, which has its own item) in the tool and PATH folders, `~/.claude-hr/bin` and the user systemd unit folders, and the names of
+user unit files with proxy or omni in them; and `installed copy`: every source file of this package must be present, unchanged and a
+regular file in `~/.claude-hr/repo` (a worker installed by an older package has no recorded list and passes with a note). A routing
+change you make on purpose after an apply turns `routing` red until the next apply; the item names what changed. `apply` over an
+installed copy that was edited since the last apply exits 2 (`installed-modified`), names the changed files and changes nothing;
+`apply ... --force-replace` goes on (the snapshot keeps your edit), and `preview` lists the edited files.
 
 ## Rollback
 
 `rollback` restores the newest snapshot: the repo folder with its `.git`, the previous tool reinstalled from it
 (`uv tool install --force --reinstall ~/.claude-hr/repo`). A rollback is code only: it leaves the plugins alone. `rollback --profile-only` (the old command that only removed the engineering plugin) is a no-op: it prints `nothing to do: --profile-only is ignored since 0.7.0`, takes no lock, touches no snapshot or journal and exits 0, so it can never roll the code back. Snapshots and
 interrupted journals written by 0.4 to 0.6 (which record a plugin profile) are still read and the profile part is ignored.
-Without a snapshot it refuses; repeating it is safe.
+Without a snapshot it refuses; repeating it is safe. A successful rollback ends with `left as it is (rollback restores the code only)`:
+the managed settings and CLAUDE.md block, the plugins the newer setup added (by name, when the snapshot recorded them), Headroom, the
+scheduled jobs and `config.toml`, with the commands that undo them by hand (`claude plugin uninstall NAME --scope user`,
+`claude-hr-ctl setup --skip settings claude-md plugins`, `claude-hr-ctl uninstall`, `claude-hr-ctl headroom install --version VERSION`,
+`claude-hr-ctl schedule remove`).
 
 Caveat: claude-hr older than 0.4.0 refuses a `.claude/hr-verify.toml` that uses the recipe keys `kind`, `produces`, `paths`,
 `needs` or `expect_stdout` (it fails closed). After a rollback to such a version, remove those keys from the recipe of each
