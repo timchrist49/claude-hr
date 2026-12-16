@@ -1155,6 +1155,65 @@ def test_a_hand_approved_lesson_with_a_forged_log_line_and_no_trials_is_a_candid
     assert kinds(store, lid) == ["unpromoted approval"]
 
 
+SHARE_LINE = f"- {at(1)} shared (client) authorized by alice"
+
+
+def test_a_forged_share_line_never_approves_a_candidate(store):
+    lid = cap(store).lesson.id  # never promoted, zero trials, and not even with passing trials
+    _forge_070(store, lid, line=SHARE_LINE)
+    got = store.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert store.search(changed_paths=["app/x.py"]) == [] and store.seal_legacy() == []
+    assert kinds(store, lid) == ["unpromoted approval"]
+
+
+@pytest.mark.parametrize("to", ["client", "shared"])
+def test_a_071_share_copy_without_its_record_and_with_an_edited_procedure_stays_a_candidate(
+    tmp_path, user_dir, store, to
+):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to=to, authorized_by="bob", now=at(5))
+    folder = user_dir / ("acme" if to == "client" else "shared")
+    path = folder / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(text.replace("Hello, Ada!", "Hello, Eve!"), encoding="utf-8", newline="\n")
+    other = LessonStore(tmp_path / "other", client="acme", user_dir=user_dir)
+    got = other.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert other.search(changed_paths=["app/x.py"]) == [] and other.seal_legacy() == []
+
+
+def test_a_071_share_writes_the_record_into_the_copy_so_the_share_is_provable(
+    tmp_path, user_dir, store
+):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="shared", authorized_by="bob", now=at(5))
+    other = LessonStore(tmp_path / "other", client="globex", user_dir=user_dir)
+    got = other.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", False)
+    assert got.promotion["by"] == "bob" and got.promotion["digest"] == L.content_digest(got)
+    assert ids(other.search(changed_paths=["app/x.py"])) == [lid]
+
+
+def test_a_070_client_copy_keeps_working_through_its_promoted_by_line(tmp_path, user_dir, store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(
+        text.replace(" (trials passed: second-task, counterexample)", ""),
+        encoding="utf-8",
+        newline="\n",
+    )
+    lone = LessonStore(tmp_path / "lone", client="acme", user_dir=user_dir)
+    got = lone.get(lid)
+    assert (got.unsealed, got.legacy) == ("", True)  # 0.7.0 wrote the promoted-by line and the share line
+    assert lone.seal_legacy() == [(lid, "alice")]  # the promoter, not the sharer
+
+
 def test_a_record_taken_out_of_a_071_promotion_does_not_make_it_a_070_one(store):
     lid = cap(store).lesson.id
     assert approve(store, lid).ok
