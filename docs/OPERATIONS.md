@@ -75,7 +75,7 @@ All keys live in `~/.claude-hr/config.toml` (or `/etc/claude-hr/config.toml`, or
 | `security.stop_review` | "off" | `off` (also false, 0, no, disabled) sets `ENABLE_STOP_REVIEW=0`; `plugin-default` (also on, true, 1, yes, enabled) leaves security-guidance's per-turn Opus review on |
 | `footprint.budget_standard_tokens` | 0 | 0 = no cap (the default): `footprint` and `doctor` show the always-on estimate and nothing is refused or warned about. A number above 0 makes `doctor` warn, and `footprint --strict` exit 1, above it. The key keeps its old name; since 0.7.0 it applies to the whole setup (there are no profiles) |
 | `engineering.auto_enroll` | true | a git work tree is enrolled privately (untracked `.claude/hr/` and `.claude/hr-eng.toml`, listed in the clone's own git exclude file, nothing to commit) at its first session. Read by the hooks from the environment only (`CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0` turns it off everywhere, and in a git work tree that is not enrolled the SessionStart shell check then stops before Python starts; only the literal `0` is tested there), like `engineering.nudge`, `auto_child`, `stop_block` and `inject_chars`; `config.toml` is not read for it. Projects that are already enrolled keep working |
-| `engineering.auto_child` | true | a typed urgent request in a session whose work item is active opens a linked child item (since 0.7.1), pauses the item with its next action kept and moves the session to the child; `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` only checkpoints and asks the model to run `eng work interrupt`. Environment only, like the other `engineering.*` keys |
+| `engineering.auto_child` | true | an explicit urgent request ("urgent", "hotfix", "emergency", "drop everything", "production is down", "stop what you are doing", "switch to ... now") at the start of a short prompt that is not a question, in a session whose work item is active, opens a linked child item (since 0.7.1; objective `auto-opened: priority switch`, never your text; at most one per session every 10 minutes), pauses the item with its next action kept and moves the session to the child; any other priority switch, and `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0`, only checkpoint and ask the model to run `eng work interrupt`. Environment only, like the other `engineering.*` keys (`CLAUDE_HR_ENGINEERING__NUDGE=0` switches off the whole reaction to a typed priority switch as well as the nudges) |
 | `skills.max_description_chars` | 400 | `skills` and `plugins audit` flag longer listed descriptions |
 
 `doctor` also prints an INFO line, `plain claude`, when `claude` on PATH is the real Claude Code and not the claude-hr shim: editor
@@ -378,16 +378,20 @@ back them up, `git clean -fdx` and a fresh clone lose the folder, and `git add -
 claude-hr enrolled privately on this machine (its registry is `~/.claude-hr/state/eng-worktrees.json`; the folder must still exist and
 still carry the exclude block), the text files of `.claude/hr/` and `.claude/hr-eng.toml` go into the export under `state/engineering/`
 (see "Moving the Claude text state with `migrate`" below; `--no-engineering` leaves them out). A work tree that 0.7.0 enrolled is not in the
-registry until `claude-hr-ctl eng enroll --private --repair` runs there; one that was moved on disk drops out of it until it is enrolled or repaired
+registry until its next session start under 0.7.1 registers it (one small file read, nothing written when it is registered already), or
+`claude-hr-ctl eng enroll --private --repair` runs there; one that was moved on disk drops out of it until it is enrolled, repaired or started in
 again; the registry is written without a lock, so two sessions starting in two repositories at the same instant can lose one entry
 (the next enrollment or repair puts it back). A hand-made `.claude/hr` is not exported: copy it by hand.
 
 The hooks' knobs are environment variables: `CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0`, `CLAUDE_HR_ENGINEERING__NUDGE=0`,
 `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0`, `CLAUDE_HR_ENGINEERING__STOP_BLOCK=0`, `CLAUDE_HR_ENGINEERING__INJECT_CHARS=800` (a hook may not afford
-reading the config files). `AUTO_CHILD` (`engineering.auto_child`, default on) decides whether a typed urgent request in a session whose item
-is active opens a linked child item (`AUTO-<8 hex>`, the session follows it, and goes back to the parent when the child is finished or
-cancelled) or is only checkpointed; the child, the pending attach in `~/.claude-hr/state/eng-pending/` (one small file per clone and work tree,
-30 minutes) and the capture nudges are described in ENGINEERING section 8.
+reading the config files; `config.toml` is not read for them). `NUDGE=0` turns off the nudge, the capture line and also everything a typed
+priority switch does (the checkpoint, its line and the child). `AUTO_CHILD` (`engineering.auto_child`, default on) decides whether an explicit
+urgent request in a session whose item is active opens a linked child item (`AUTO-<8 hex>`, objective `auto-opened: priority switch`, the
+session follows it, and goes back to the parent when the child is finished or cancelled; an auto-opened child that alone paused the parent
+resumes it) or is only checkpointed, with a line that asks the model to run `eng work interrupt`; the child, the pending attach in
+`~/.claude-hr/state/eng-pending/` (one small file per clone and work tree, 30 minutes; the first session whose hook runs in that work tree
+takes it) and the capture nudges are described in ENGINEERING section 8.
 Turn the workflow off for one tracked project by deleting `.claude/hr-eng.toml` (hooks go quiet at once; the marked block in `CLAUDE.md` and
 the files under `docs/` stay until you remove them with Git); for one private repository use `eng unenroll --apply --no-auto`.
 GitHub is touched only after a person sets `[github] repo` in `.claude/hr-eng.toml` and reviews it; `eng sync status` shows what
@@ -397,11 +401,21 @@ checks of the base branch's protection and rulesets through `gh api`, which need
 state is `unknown`) and `write = false` (`eng sync push`, `replay`, `resolve` and `discover` then refuse with `sync-write-off`, while
 `sync status`, `sync pull`, `eng ci` and `eng delivery show` keep reading). `eng ci` exits 1 on a failed, cancelled, timed-out, skipped or
 neutral required check and 0 while checks are pending; `eng delivery show` prints the candidate, CI, merge, release and deploy stages from the
-ledger without calling GitHub, and `--milestone NAME` on the four write commands records which milestone a write was authorized for. A record
-is found by search, then by the `claude-hr-work:<id>` label, then by a paged list, so a repository of over 1000 issues works; the
-release stage needs the tag to be local (`git fetch --tags`). None of it has been run against a live GitHub (QUALIFICATION.md). Editing
-`.claude/hr-eng.toml` and the lesson folders asks first (managed `ask` rules, SECURITY.md); `eng sync push`, `replay`, `discover` and `resolve`
-have no such rule. Before a
+ledger without calling GitHub, and `--milestone NAME` on the four write commands records which milestone a write was authorized for. A skipped
+or neutral required check counts as a failure on purpose (stricter than GitHub's merge rule). Release and deploy are read only through the work
+item's own pull request (an item with no pull request has none), and the release stage needs the tag to be local (`git fetch --tags`). A
+record carries the one repository label `claude-hr-work` (created once; dropped without a word if the token may not create labels) and is
+found by that label (listed to the end), then by search, then by a paged list of 10 pages, so a repository of over 1000 issues works; a
+record made by 0.7.0 gets the label with its next update. A `required_checks` name must be printable ASCII (the config file refuses another;
+a name read from branch protection that does not fit is dropped and counted). The first GitHub write (`sync push`, `replay`, `resolve`,
+`discover`) pins the `gh` account for the clone and prints one line on stderr; later writes refuse with `BINDING_MISMATCH` when `gh` is
+signed in as another account or cannot say which, and `eng bind check --pin-account` (which asks first) re-pins; `sync status`, `pull` and
+`ci` never pin or check. None of it has been run against a live GitHub (QUALIFICATION.md). Editing `.claude/hr-eng.toml` and the private
+lesson folder (`.claude/hr/lessons/`) asks first (managed `ask` rules, SECURITY.md), and so do `lesson specialist qualify`, `lesson curate
+--seal-legacy` and `bind check --pin-account`; a tracked `docs/lessons/` has no rule (a pull request reviews it); `eng sync push`, `replay`,
+`discover` and `resolve` have no such rule. A `[budget]` limit, `[providers] allow` or `[tools] deny` reaches agents outside the plugin
+(Explore, general-purpose, other plugins) only when the project set it itself, and a value equal to the packaged default counts as not set:
+set another number to bound them. Before a
 fan-out of agents check the plan meter: `claude-hr-ctl status` (when the 7-day window is above 90% or extra usage is being spent,
 use fewer agents or defer).
 
@@ -436,16 +450,18 @@ journals written by 0.4 to 0.6 are still read, and the profile in them is ignore
 edits `config.toml`, Claude Code's settings or memory, and never touches the `claudehr-omni` launcher (it only hashes it:
 `health` fails if the hash changed); the installer it runs does what `claude-hr-ctl setup` always does. `preview` says so since 0.7.1:
 `apply re-applies (the normal installer runs claude-hr setup):` the managed `settings.json` keys, the CLAUDE.md block and the plugins in
-the Claude config folder, Headroom and the scheduled jobs (your own values are kept, and rollback does not undo them), and `apply never
-touches:` project folders, memory, transcripts, credentials, `config.toml` (copied into the snapshot; the installer adds a line only when a
-lite Headroom footprint was chosen) and the launcher. After the install the worker no longer follows release tags until the next pilot or a normal
+the Claude config folder, Headroom and the scheduled jobs (your own values are kept, and rollback does not undo them) and `config.toml`
+(setup rewrites it, and the comments in it are lost, only when a lite Headroom footprint is chosen and not saved in it yet; the snapshot
+keeps a copy), and `apply never touches:` project folders, memory, transcripts, credentials and the launcher. After the install the worker no longer follows release tags until the next pilot or a normal
 install: the self-updater takes `vX.Y.Z` tags only, and a worker whose `~/.claude-hr/repo` has no `.git` makes `claude-hr-ctl update`
 skip claude-hr's own update (`not a managed checkout (dev install?)`) without running git, network or `uv`.
 
 **Health, 0.7.1.** `health` has two more items. `routing` compares with the newest snapshot (taken before the apply) the names, never the
 values, of the `settings.json` env keys that hold BASE_URL, GATEWAY, OMNI or PROXY, the hashes of `omni` files (other than the `claudehr-omni`
-launcher, which has its own item) in the tool and PATH folders, `~/.claude-hr/bin` and the user systemd unit folders, and the names of user
-unit files with proxy or omni in them (no `systemctl`, no scheduled tasks, no system units); it fails with `changed since snapshot N: ...` and
+launcher, which has its own item) in a few fixed folders (the uv tool bin folder, `~/.local/bin`, `~/.claude-hr/bin` and the user systemd
+unit folders; never the rest of `PATH`, so a different `PATH` in a cron job or a non-login ssh cannot turn it red, and a file counts as gone
+or new only in a folder both runs looked in), and the names of user unit files with proxy or omni in them (a unit file is never read; no
+`systemctl`, no scheduled tasks, no system units); it fails with `changed since snapshot N: ...` and
 names what changed, so a routing change you make on purpose after an apply turns it red until the next apply. `installed copy` requires every
 source file of the package (the list is in `MANIFEST.sha256`; the installer records it in `installed.json`) to be present, unchanged and a
 regular file in `~/.claude-hr/repo` (`installed copy was modified: PATHS`, exit 1; a worker installed by an older package passes with a note).
@@ -453,9 +469,11 @@ An `apply` over an installed copy that differs from the last applied package exi
 nothing (no snapshot); `apply ... --force-replace` goes on and the snapshot keeps the edit, and `preview` lists the edited files under `apply
 would replace`. A successful `rollback` ends with `left as it is (rollback restores the code only):` the managed settings and CLAUDE.md block,
 the plugins the newer setup added (by name from the snapshot, or `names not recorded: see claude plugin list`), the Headroom version before the
-apply, the scheduled jobs, and then the commands that undo them by hand: `claude plugin uninstall NAME --scope user`, `claude-hr-ctl setup --skip
-settings claude-md plugins`, `claude-hr-ctl uninstall`, `claude-hr-ctl headroom install --version VERSION`, `claude-hr-ctl schedule remove`;
-`config.toml` is copied into every snapshot and never restored.
+apply, the scheduled jobs, and then the commands that undo them by hand: `claude plugin uninstall NAME --scope user`, `claude-hr-ctl headroom
+install --version VERSION` and `claude-hr-ctl schedule remove`, or `claude-hr-ctl uninstall` to remove everything claude-hr set up (managed
+settings keys, CLAUDE.md block, MCP entry, claude-hr plugins and jobs; it stops Headroom; your own settings stay). A later `claude-hr-ctl
+setup` or the update job applies the managed settings, the block and the plugins again. `config.toml` is copied into every snapshot and
+never restored.
 
 **Which digest runs where.** The repository cannot show that each pilot VM runs the same package: `health` prints the version, not the digest.
 Read the digest each worker recorded in `~/.claude-hr/pilot/installed.json`, or run `pilot preview --sha256 DIGEST` on it (`already installed`),
@@ -488,25 +506,36 @@ Two files whose names differ only by case or accents (Linux can hold `Foo.md` an
 **Private plans (0.7.1).** Besides `~/.claude`, the export reads, for each work tree in claude-hr's registry of privately enrolled work trees
 (`state/eng-worktrees.json`) that still exists, still has claude-hr's exclude block and has `.claude/hr/` or `.claude/hr-eng.toml`, the
 regular text files of those two paths and writes them below `state/engineering/<slug>/` with a `state/engineering/index.json` (slug, display
-name = the folder name, `origin` with credentials, query and fragment removed, and the relative paths). The slug is 12 hex digits of a SHA-256
-of the normalized `owner/name` of `origin` (any host, case-insensitive), else of the folder name; two registered work trees with the same origin
-export once. The same secret scan, `migrate.max_file_kb` and `migrate.max_total_mb` apply, links are skipped, a plan or lesson that looks like
-it holds a credential is withheld and listed by pattern name in `MANIFEST.txt` and on screen, and the summary prints how many private engineering
-files are included. `--no-engineering` leaves them all out. A hand-made `.claude/hr` that claude-hr did not enroll is not exported, and the ledger
-(`.git/claude-hr-eng`: work items and evidence) is not carried: `eng recover` rebuilds it from the handoff `state.json` that is.
+name = the folder name, `origin` with credentials, query and fragment removed, and the relative paths). Every registered work tree gets its own
+slug (12 hex digits of a SHA-256 of the normalized `owner/name` of `origin` and the folder name, plus the registry id when two work trees
+share both), so no work tree is left out for sharing an origin. This is on by default and client clones are included: the summary before
+the confirmation lists each work tree (name, cleaned origin, file count; the first 30, the rest in `index.json`), and `--no-engineering` leaves
+them all out. The same secret scan, `migrate.max_file_kb` and `migrate.max_total_mb` apply, links are skipped, a plan or lesson that looks like
+it holds a credential is withheld and listed by pattern name in `MANIFEST.txt` and on screen. A hand-made `.claude/hr` that claude-hr did not
+enroll is not exported, and the ledger (`.git/claude-hr-eng`: work items and evidence) is not carried: `eng recover` rebuilds it from the
+handoff `state.json` that is. The first export (also `--dry-run`) writes the registry file once if a row of 0.7.0 has no `id` yet.
 
 `migrate import` prints, for each exported work tree, the local work tree it would go to: the one registered work tree whose normalized origin equals
-the exported one, or the folder named with `--engineering-map SLUG=PATH` (repeatable, the plan prints the slug). Several matches ask for the map; none
-prints `no local clone found for NAME: clone it, run claude-hr once in it, then import again` and skips that tree while the rest of the import
-succeeds. A clone is found only when claude-hr enrolled it (or you name it), because the registry is what is searched. With `--apply` it refuses a
-target that is not a git work tree; calls the private-enrollment preparation (the exclude block, then git must confirm that `.claude/hr` and
-`.claude/hr-eng.toml` are ignored; it refuses when git cannot confirm, or tracks files there) before it writes anything; refuses links and unsafe
-paths on every destination; never overwrites an existing file, even with `--overwrite` (a differing file stays and the incoming copy goes to
-`<review folder>/incoming/engineering/<slug>/...`); writes atomically and owner-only; registers the work tree; and never touches a tracked file.
-A refused work tree makes `import --apply` finish with exit 1 after the rest was applied; "no local clone found" does not. An export from an older
-version (no `state/engineering`) imports as before. A malformed index, a slug that is not 12 lowercase hex digits, or a path that is absolute, has
-`..`, a drive letter or a backslash, names `.git`, or is not `.claude/hr-eng.toml` or below `.claude/hr/` refuses the whole import before anything is
-written. Owner proposals in `lessons/proposals/` travel like any other private text: that is transport, not review.
+the exported one, or the folder named with `--engineering-map SLUG=PATH` (repeatable, the plan prints the slug); an export without an origin goes to
+the one registered work tree with the same folder name. Several clones for one export, or several exported trees for one clone, are never guessed:
+the plan names the slugs and asks for the map. With no clone it prints `no local clone found for NAME: clone it and enroll it (run claude-hr once
+in it; with auto-enrollment off run claude-hr-ctl eng enroll --private --apply in it), then import again, or name the folder with
+--engineering-map SLUG=PATH` and skips that tree while the rest of the import succeeds. A clone is found only when claude-hr enrolled it (or you
+name it), because the registry is what is searched. With `--apply` it refuses a target that is not a git work tree; calls the private-enrollment
+preparation (the exclude block, then git must confirm that `.claude/hr` and `.claude/hr-eng.toml` are ignored; it refuses when git cannot
+confirm, or tracks files there) before it writes anything; refuses links and unsafe paths on every destination; never overwrites an existing
+file, even with `--overwrite` (a differing file stays and the incoming copy goes to `<review folder>/incoming/engineering/<slug>/...`), and creates
+a new file exclusively (a file that appeared after the plan is kept the same way), owner-only, so nothing is replaced by a race; never touches a
+tracked file. The one exception to "never overwrites" is an unedited enrollment stub (the default `hr-eng.toml`, an empty `CURRENT.md`, the README
+files of handoff, lessons, plans and decisions, the plan template): a new clone that enrolled itself has them, and the incoming file replaces
+them, checked again just before the write. The plan marks them `replaces a stub`, and the result says `replaced a stub` or `kept your file`. After
+a restore run `claude-hr-ctl eng handoff write` in the clone. A clone joins the registry through an import only when a file was written or
+replaced there, or it was registered already. A refused work tree makes `import --apply` finish with exit 1 after the rest was applied; "no
+local clone found" does not. An export from an older version (no `state/engineering`) imports as before; an importer older than 0.7.1 skips
+`state/engineering/` without a word, so install 0.7.1 or newer on the new machine first. A malformed index, a slug that is not 12 lowercase
+hex digits, or a path that is absolute, has `..`, a drive letter or a backslash, names `.git`, or is not `.claude/hr-eng.toml` or below
+`.claude/hr/` refuses the whole import before anything is written. Owner proposals in `lessons/proposals/` travel like any other private text:
+that is transport, not review.
 
 **What it never moves:** session transcripts (`*.jsonl`), `~/.claude/jobs`, credentials (`.credentials.json`, `hosts.yml`, `.ssh`, files named like `*.pem`, `*.key`,
 `id_rsa*`, `.env*`, `*token*`, `*secret*`, `*credential*`), logs, caches, `node_modules`, `.git`, symlinks (never followed), binary files and files over

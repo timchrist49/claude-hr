@@ -295,14 +295,17 @@ is part of the one setup and the first session in a git work tree enrols it priv
   repository you name (`--no-engineering` leaves them out; see [Moving to a new machine](#moving-to-a-new-machine-migrate-050)).
   Owner proposals that `eng lesson promote` writes stay untracked local files in a private project: no review path carries them.
 - **Stricter since 0.7.1.** `eng work finish` also blocks a plan that says `done` with a requirement still open, and a root item
-  that links a plan while an open requirement of it has no criterion on any work item; a tree with no verification recipe still
-  finishes but says so (`locally_checked on criteria only: ...`). `eng review record --verdict approved` clears a blocker only when a
-  reviewer, plan-reviewer or architect dispatch was observed (or `--independent-evidence` says where the review happened); otherwise it
-  is stored as `self_approved`. A lesson counts as approved only with its own promotion record, and a specialist only with a stored
-  qualification. Every Agent or Task call is counted against `max_parallel`, `max_escalations`, `[tools] deny` and the Fable
-  authorization, not only the eight roles. A typed urgent request opens a linked child item by itself (`CLAUDE_HR_ENGINEERING__AUTO_CHILD=0`
-  turns that off). CI, required checks, release and deployment are separate stages (`eng delivery show`), CI is never stored in a tracked
-  file, and `eng bind check` prints what is enforced and what is only advice. The details are in [ENGINEERING.md](docs/ENGINEERING.md),
+  that links a plan while an open requirement of that plan has no criterion on any work item of it; a tree with no verification
+  recipe (or one with no test, build or package check) still finishes but says so (`locally_checked on criteria only: ...`). `eng review
+  record --verdict approved` clears a blocker only when a reviewer, plan-reviewer or architect dispatch was observed (or
+  `--independent-evidence` says where the review happened); otherwise it is stored as `self_approved`. A lesson counts as approved only with
+  its own promotion record (one approved under 0.7.0 is listed as not sealed until you run `eng lesson curate --seal-legacy`), and a
+  specialist only with a stored qualification. Every Agent or Task call is judged: the Fable authorization always, and `max_parallel`,
+  `max_escalations`, `[providers] allow` and `[tools] deny` for agents outside the plugin only when the project set them itself (a value equal
+  to the packaged default counts as not set). An explicit urgent request ("urgent", "hotfix", "drop everything", "production is down") opens
+  a linked child item by itself (`CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` turns that off); its objective is a fixed label, never your text.
+  CI, required checks, release and deployment are separate stages (`eng delivery show`), CI is never stored in a tracked
+  file, and `eng bind check` prints what is enforced and what is only advice. Only GitHub writes pin and check the `gh` account. The details are in [ENGINEERING.md](docs/ENGINEERING.md),
   the decisions in [0002 to 0006](docs/decisions/), and what was checked and what was not in [QUALIFICATION.md](docs/QUALIFICATION.md).
 - **Cost.** In a folder that is not a git work tree, a hook is one small shell and prints nothing (about 0.1 s on Windows). In a git
   work tree that is not enrolled, the SessionStart hook starts Python once to enrol it, or to decline it (in an ordinary clone a
@@ -310,7 +313,8 @@ is part of the one setup and the first session in a git work tree enrols it priv
   starts, so later sessions do not start it; about 0.5 s on the one Windows PC where this was measured). In an enrolled project each prompt and each stop starts Python, and a session start adds at most about 600 tokens (measured on one Windows 11 PC, median of five runs with a warm byte-code cache: a prompt with nothing to say 0.2 s; session end 0.4 s; delegation gate or observe 0.7 s; stop with a claim and blockers 1.1 s; a checkpoint (interrupt, compaction, typed priority switch) 0.9 to 1.2 s; session start 1.3 s, up to about 2.5 s with a cold cache. Python itself starts in 0.06 s here; the rest is git and the tree fingerprint. Not measured on Linux or macOS). A new private project with no plan and no work item stays quiet. Measure the always-on part with `claude-hr-ctl footprint`.
 - **Off switches.** One repository: `claude-hr-ctl eng unenroll --apply --no-auto`. Every repository: `CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0`
   (projects that are already enrolled keep working). The hooks' other knobs are `CLAUDE_HR_ENGINEERING__NUDGE=0`,
-  `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` (a typed urgent request is then only checkpointed),
+  `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` (a typed urgent request is then only checkpointed; `NUDGE=0` also turns off everything a typed
+  priority switch does),
   `CLAUDE_HR_ENGINEERING__STOP_BLOCK=0` and `CLAUDE_HR_ENGINEERING__INJECT_CHARS=800`. The plugin itself:
   `claude plugin disable hr-engineering@claude-hr`, or `claude plugin uninstall hr-engineering@claude-hr` (the next claude-hr
   release adds it again, see [OPERATIONS.md](docs/OPERATIONS.md#keeping-a-plugin-off)).
@@ -332,13 +336,16 @@ skill `claude-migrate` (`/hr-core:claude-migrate OWNER/NAME`); without the skill
   (claude-hr manages them: `claude-hr-ctl setup` writes them on the new machine).
 - **Private plans (0.7.1):** the text files of `.claude/hr/` and `.claude/hr-eng.toml` of every work tree that claude-hr enrolled privately on
   the old machine (found through its registry, `state/eng-worktrees.json`; the folder must still exist and still carry claude-hr's exclude
-  block) travel too, below `state/engineering/` of the export, unless you pass `--no-engineering`. They go through the same secret scan and size
+  block) travel too, **by default and client clones included**, below `state/engineering/` of the export; `--no-engineering` leaves them out. The
+  export summary lists each work tree (name, cleaned origin, file count) before you confirm. They go through the same secret scan and size
   caps as the rest. The import plan lists each one with the local clone it would go to: the registered clone with the same `origin`, or the
-  folder you name with `--engineering-map SLUG=PATH` (the plan prints the slug); a clone that is not found is skipped with
-  `no local clone found for NAME: clone it, run claude-hr once in it, then import again`. `--apply` writes only into a git work tree after git
-  confirms that the private paths are ignored, never overwrites an existing file (a differing one stays; the incoming copy goes to the review
-  folder) and never touches a tracked file. Not carried: the ledger (`eng recover` rebuilds it from the carried handoff `state.json`) and any
-  `.claude/hr` that claude-hr did not create.
+  folder you name with `--engineering-map SLUG=PATH` (the plan prints the slug; several clones or exports for one origin are never guessed); a clone
+  that is not found is skipped with `no local clone found for NAME: clone it and enroll it ...` and the way to name it. `--apply` writes only into
+  a git work tree after git confirms that the private paths are ignored, never overwrites an existing file (a differing one stays; the incoming
+  copy goes to the review folder; the exception is an unedited enrollment stub, such as the empty `CURRENT.md` a new clone wrote for itself, which
+  the incoming file replaces) and never touches a tracked file; afterwards run `claude-hr-ctl eng handoff write` in the clone. The new machine needs
+  claude-hr 0.7.1 or newer (an older importer drops the plans without a word). Not carried: the ledger (`eng recover` rebuilds it from the carried
+  handoff `state.json`) and any `.claude/hr` that claude-hr did not create.
 - **Not moved:** session transcripts, background jobs, logins and credentials, logs, and any file that matches a secret pattern (withheld and listed by pattern name). `REPOS.md` does not list the private plans, because it reads `git status`, which does not show excluded files.
 - **Refuses** to push to a repository that is public, a fork, archived, owned by another account, not empty, or the remote of any git clone on the machine (so never a client repository).
   It shows a summary first (`export --dry-run`) and asks before pushing. Delete the temporary repository yourself afterwards; the tool never does.
