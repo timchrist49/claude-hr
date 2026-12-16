@@ -298,10 +298,28 @@ def test_curate_seals_a_lesson_promoted_by_070_and_says_so(eng, tmp_path):
     assert (
         f"[lesson {lesson_id}]" in eng(top, "lesson", "search", KEYWORD).out
     )  # accepted as it was
-    run = eng(top, "lesson", "curate")
-    assert f"sealed (promoted by 0.7.0, now carries its promotion record): {lesson_id}" in run.out
+    before = path.read_text(encoding="utf-8")
+    run = eng(top, "lesson", "curate")  # B2-2: listing writes nothing
+    assert (
+        "approved under 0.7.0, not sealed (its Log names Ada)" in run.out and lesson_id in run.out
+    )
+    assert "curate --seal-legacy" in run.out and path.read_text(encoding="utf-8") == before
+    assert "approved under 0.7.0, not sealed" in eng(top, "doctor").out  # and the doctor says so
+    open_item(top)
+    brief = session_text(
+        top, "s-legacy"
+    )  # and the SessionStart brief, which still names the lesson
+    assert f"- {lesson_id}:" in brief
+    assert "1 approved under 0.7.0, not sealed: " in brief and "curate --seal-legacy" in brief
+    refused = eng(top, "lesson", "curate", "--seal-legacy", "no-such-lesson")
+    assert refused.code == 2 and path.read_text(encoding="utf-8") == before
+    run = eng(top, "lesson", "curate", "--seal-legacy", lesson_id)
+    assert f"sealed {lesson_id}: its promotion record now names Ada" in run.out
     assert "promotion: " in path.read_text(encoding="utf-8")
-    assert "sealed" not in eng(top, "lesson", "curate").out
+    again = eng(top, "lesson", "curate", "--seal-legacy")
+    assert "sealed " not in again.out and "not sealed" not in again.out
+    assert "not sealed" not in eng(top, "doctor").out
+    assert "not sealed" not in session_text(top, "s-sealed")
 
 
 # ---- E4, E2: specialists and proposals by command --------------------------------------------------------------------------
@@ -395,19 +413,26 @@ def test_a_specialist_goes_from_draft_to_agent_only_through_a_stored_qualificati
         "Claude",
     )
     assert bad_person.code == 2 and not (top / ".claude" / "agents").exists()
-    placed = eng(
-        top,
-        "lesson",
-        "specialist",
-        "activate",
-        "--name",
-        "archive-reviewer",
-        "--to",
-        ".claude/agents",
-        "--by",
-        "Ada",
+    activate = [
+        "lesson", "specialist", "activate", "--name", "archive-reviewer",
+        "--to", ".claude/agents", "--by", "Ada",
+    ]  # fmt: skip
+    unignored = eng(top, *activate)  # B2-4: a private clone's git status must stay empty
+    assert unignored.code == 2 and "is not ignored by git" in unignored.err
+    assert "/.claude/agents/archive-reviewer.md" in unignored.err and "info" in unignored.err
+    assert not (top / ".claude" / "agents").exists()
+    exclude = top / ".git" / "info" / "exclude"
+    exclude.write_text(
+        exclude.read_text(encoding="utf-8") + "/.claude/agents/archive-reviewer.md\n",
+        encoding="utf-8",
+        newline="\n",
     )
+    placed = eng(top, *activate)
     assert placed.code == 0 and ".claude/agents/archive-reviewer.md" in placed.out
+    assert "privately enrolled" in placed.out and "stays untracked" in placed.out
+    assert (
+        git(top, "status", "--porcelain").strip() == ""
+    )  # nothing to commit in the client's clone
     assert (
         (top / ".claude" / "agents" / "archive-reviewer.md")
         .read_text(encoding="utf-8")

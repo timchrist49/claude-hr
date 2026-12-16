@@ -2472,14 +2472,25 @@ def lesson_share(args: Any) -> int:
 def lesson_curate(args: Any) -> int:
     ctx = _ctx(args)
     store = _lesson_store(ctx)
-    findings = store.curate(reseal=True)
-    lines = [f"{f.kind}: {', '.join(f.ids)}: {f.detail}" for f in findings] or [
+    sealed: list[tuple[str, str]] = []
+    if args.seal_legacy is not None:  # the one write here, and only when a person asks for it
+        sealed = store.seal_legacy(args.seal_legacy)
+    findings = store.curate()
+    lines = [
+        f"sealed {i}: its promotion record now names {who} (from its Log line, as it reads now)"
+        for i, who in sealed
+    ]
+    lines += [f"{f.kind}: {', '.join(f.ids)}: {f.detail}" for f in findings] or [
         "no duplicate, contradiction or stale lesson found"
     ]
-    lines += [
-        f"sealed (promoted by 0.7.0, now carries its promotion record): {i}" for i in store.resealed
-    ]
-    _C.emit(ctx, {"findings": [f.to_dict() for f in findings], "sealed": store.resealed}, lines)
+    _C.emit(
+        ctx,
+        {
+            "findings": [f.to_dict() for f in findings],
+            "sealed": [{"id": i, "by": who} for i, who in sealed],
+        },
+        lines,
+    )
     return 0
 
 
@@ -2522,22 +2533,37 @@ def lesson_doctor_items(ctx: Any) -> list[dict]:
     """One `eng doctor` item naming the lessons that are read as candidates because their approval is not backed by a
     promotion record, or the text changed after it (none when all is well)."""
     try:
-        bad = [le for le in _lesson_store(ctx).list() if le.unsealed]
+        from .lessons import LEGACY
+
+        every = _lesson_store(ctx).list()
     except Exception:  # noqa: BLE001
         return []
-    if not bad:
-        return []
-    names = ", ".join(f"{le.id} ({le.unsealed})" for le in bad[:5]) + (
-        " ..." if len(bad) > 5 else ""
-    )
-    return [
-        {
-            "name": "lessons",
-            "status": "warn",
-            "detail": f"{len(bad)} lesson(s) say approved but are read as candidates: {names}; review each, then "
-            "`claude-hr-ctl eng lesson promote ID --approver NAME` (`claude-hr-ctl eng lesson curate` lists them)",
-        }
-    ]
+    bad = [le for le in every if le.unsealed]
+    old = [le for le in every if le.legacy and le.status == "approved"]
+    items = []
+    if bad:
+        names = ", ".join(f"{le.id} ({le.unsealed})" for le in bad[:5]) + (
+            " ..." if len(bad) > 5 else ""
+        )
+        items.append(
+            {
+                "name": "lessons",
+                "status": "warn",
+                "detail": f"{len(bad)} lesson(s) say approved but are read as candidates: {names}; review each, then "
+                "`claude-hr-ctl eng lesson promote ID --approver NAME` (`claude-hr-ctl eng lesson curate` lists them)",
+            }
+        )
+    if old:
+        names = ", ".join(le.id for le in old[:5]) + (" ..." if len(old) > 5 else "")
+        items.append(
+            {
+                "name": "lessons-legacy",
+                "status": "warn",
+                "detail": f"{len(old)} lesson(s) {LEGACY}: {names}; they are still retrieved, but only their Log "
+                "line says a person approved them: review them, then run `claude-hr-ctl eng lesson curate --seal-legacy`",
+            }
+        )
+    return items
 
 
 def lesson_propose(args: Any) -> int:
@@ -2636,15 +2662,45 @@ def lesson_specialist_list(args: Any) -> int:
     return 0
 
 
+def _require_git_ignored(top: Any, rel: str) -> None:
+    """A privately enrolled clone promises a clean `git status`: refuse a target git would show as untracked."""
+    from .. import gitexclude
+
+    ok, why = gitexclude.check_ignored(top, (rel,))
+    if ok is True:
+        return
+    loc, _ = gitexclude.locate(top)
+    where = str(loc.exclude) if loc is not None else "the clone's .git/info/exclude"
+    raise EngError(
+        f"{rel} is not ignored by git, and this clone is privately enrolled: the agent would be an untracked file in "
+        "the client's work tree" + (f" ({why})" if ok is None else ""),
+        code="not-ignored",
+        hint=f"add the line /{rel} to {where} (it stays out of the client's repository), then run this again",
+    )
+
+
 def lesson_specialist_activate(args: Any) -> int:
     ctx = _ctx(args)
+    private = bool(ctx.cfg is not None and ctx.cfg.private)
+    allow = [t for t in (args.allow_tools or "").split(",") if t.strip()]
     where = _lesson_store(ctx).activate_specialist(
-        args.name, agents_dir=args.to, activated_by=args.by, now=_now()
+        args.name,
+        agents_dir=args.to,
+        activated_by=args.by,
+        now=_now(),
+        allow_tools=allow,
+        before_write=(lambda rel: _require_git_ignored(ctx.top, rel)) if private else None,
+    )
+    folder = where.rpartition("/")[0] or "."
+    note = (
+        f"; this clone is privately enrolled and git ignores {where}, so it stays untracked"
+        if private
+        else f"; it is a file in the project's work tree ({folder}/): commit it to share it with the team"
     )
     _C.emit(
         ctx,
-        {"name": args.name, "activated": where},
-        f"{args.name} placed at {where}: it is an agent from the next session",
+        {"name": args.name, "activated": where, "folder": folder, "allow_tools": allow},
+        f"{args.name} placed at {where}: it is an agent from the next session{note}",
     )
     return 0
 
@@ -2737,11 +2793,18 @@ def _register_lesson(sub: Any) -> None:
     p.add_argument("id", metavar="ID")
     p.add_argument("--to", required=True, choices=("client", "shared"))
     p.add_argument("--authorized-by", required=True, dest="authorized_by", metavar="NAME")
-    _leaf(
+    p = _leaf(
         inner,
         "curate",
         lesson_curate,
-        "flag duplicate, contradicting, stale and unpromoted lessons",
+        "flag duplicate, contradicting, stale and unpromoted lessons (writes nothing, except with --seal-legacy)",
+    )
+    p.add_argument(
+        "--seal-legacy",
+        nargs="*",
+        metavar="ID",
+        help="a person's act: give the lessons approved under 0.7.0 (a Log line, no record) their promotion record, "
+        "naming whoever the Log line names; all of them, or only these IDs",
     )
     spec = _group(inner, "specialist", "draft a specialist agent and qualify it on a separate case")
     for name, fn, text in (
@@ -2780,7 +2843,10 @@ def _register_lesson(sub: Any) -> None:
                 "--counter-case", required=True, choices=("passed", "failed"), dest="counter_case"
             )
             p.add_argument(
-                "--by", metavar="NAME", help="the person who ran the cases: stores the record"
+                "--by",
+                metavar="NAME",
+                help="the person who ran the cases: stores the record (self-reported, not a signature: "
+                "`specialist activate` is the person's decision)",
             )
             p.add_argument(
                 "--case-note", dest="case_note", metavar="T", help="the separate case, in words"
@@ -2808,9 +2874,18 @@ def _register_lesson(sub: Any) -> None:
         "--to",
         required=True,
         metavar="DIR",
-        help="the project's agents folder, such as .claude/agents",
+        help="the project's agents folder, such as .claude/agents: the file is written INTO the work tree. In a privately "
+        "enrolled client clone it would be an untracked file there, so activation refuses unless git ignores it "
+        "(add /.claude/agents/NAME.md to the clone's .git/info/exclude first)",
     )
     p.add_argument("--by", required=True, metavar="NAME", help="the person who places it")
+    p.add_argument(
+        "--allow-tools",
+        dest="allow_tools",
+        metavar="NAMES",
+        help="comma separated: tools beyond Read, Grep, Glob and LSP that this person allows the agent to have "
+        "(a builder or tester that needs Bash or Edit); without it activation refuses; the record keeps the choice",
+    )
     p = _leaf(
         inner,
         "propose",
