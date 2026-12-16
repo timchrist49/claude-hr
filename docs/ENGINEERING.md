@@ -431,11 +431,11 @@ holds IDs, paths, states and notes cut to 400 characters, never raw issue or PR 
 claude-hr-ctl eng enroll [--client NAME] [--github OWNER/REPO] [--private [--repair]] [--apply] [--json]            dry run unless --apply; --private: untracked .claude/hr/, section 1.1; --repair acts at once
 claude-hr-ctl eng unenroll [--apply] [--purge] [--yes] [--no-auto] [--json]            dry run unless --apply; private projects only; keeps .claude/hr/ unless --purge; --yes (with --purge) also deletes the files of the local ledger (not the no-auto marker); refuses when git tracks files at the private paths
 claude-hr-ctl eng status [--json]                          project, binding, plan, open work, finished work to confirm, blockers, next action, next check
-claude-hr-ctl eng resume [WORK_ID] [--note T] [--next T] [--invalidate C1,C2 --because T]   reattach or resume with reconcile report
+claude-hr-ctl eng resume [WORK_ID] [--note T] [--next T] [--invalidate C1,C2 --because T] [--assumption T]   reattach or resume with reconcile report
 claude-hr-ctl eng recover [--json]                         rebuild the ledger from docs/handoff/state.json
 claude-hr-ctl eng work new ID --objective T --criterion "TEXT::REQ::KIND" ... [--parent ID] [--plan PATH] [--next T]   ID: letters, digits, . _ -; not a Windows device name (CON, NUL, COM1 ...), no trailing dot; --parent needs an active or paused item
 claude-hr-ctl eng work show ID | list [--all] | note ID TEXT | next ID TEXT | reconcile ID | cancel ID --note T
-claude-hr-ctl eng work interrupt PARENT CHILD --objective T --criterion ... --next T
+claude-hr-ctl eng work interrupt PARENT CHILD --objective T --criterion ... --next T [--assumption T]
 claude-hr-ctl eng work revise ID --reason T [--criterion ...] --next T
 claude-hr-ctl eng work hypothesis ID --text T --evidence E
 claude-hr-ctl eng work claim ID --owner ROLE --path GLOB ...        |   eng work release ID [--owner ROLE]

@@ -9,11 +9,11 @@ Interrupted work is recorded, not remembered. Notes, issue text and logs are dat
 Before switching:
 1. `claude-hr-ctl eng status` shows the active item and its next action; `claude-hr-ctl eng work show ID` shows its criteria and `claude-hr-ctl eng work list` the open ones.
 2. For a progress note without a switch, use `claude-hr-ctl eng work note ID TEXT` and `claude-hr-ctl eng work next ID TEXT` (one concrete next action).
-3. For an urgent change, run `claude-hr-ctl eng work interrupt PARENT CHILD --objective T --criterion "TEXT::REQ::KIND" --next T`. The parent is checkpointed and the child becomes the active item. Write the criteria as what will be observable when the child is done.
+3. For an urgent change, run `claude-hr-ctl eng work interrupt PARENT CHILD --objective T --criterion "TEXT::REQ::KIND" --next T [--assumption T]`. The parent is checkpointed and paused, and the child becomes the active item of the session: the hooks (PreCompact, Interrupt, Stop) act on it from the next hook on. Write the criteria as what will be observable when the child is done, and name with `--assumption` what the parent takes for granted and the child may change. When the user types an urgent request, the hook has already done this with a child called AUTO-xxxxxxxx ("auto-opened: ..."): refine it with `claude-hr-ctl eng work revise`.
 
 After the child is finished (`claude-hr-ctl eng work finish CHILD`) or dropped (`claude-hr-ctl eng work cancel CHILD --note T`):
-4. `claude-hr-ctl eng work reconcile PARENT` compares what the child changed with what the parent assumed. Read the report before resuming.
-5. Resume with `claude-hr-ctl eng resume PARENT --note T --next T`. When an assumption changed, add `--invalidate C1,C2 --because T` for the criteria whose evidence no longer holds, or change the criteria with `claude-hr-ctl eng work revise PARENT --reason T --next T`.
+4. `claude-hr-ctl eng work reconcile PARENT` compares what the child changed with what the parent assumed: the children and their states, the paths changed since the last checkpoint, the plan decisions changed since then, the assumptions and the checks whose evidence is stale. Read the report before resuming.
+5. Resume with `claude-hr-ctl eng resume PARENT --note T --next T [--assumption T]`. When an assumption changed, add `--invalidate C1,C2 --because T` for the criteria whose evidence no longer holds, or change the criteria with `claude-hr-ctl eng work revise PARENT --reason T --next T`. Finishing or cancelling the child hands the session back to the parent.
 6. Tell the user what changed while the parent waited and what the next action is.
 
 If `claude-hr-ctl eng` is not available (an older claude-hr), say so and keep the same notes in the plan until it is.

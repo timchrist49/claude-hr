@@ -59,6 +59,10 @@ TAIL_LIMIT = 600
 DATA_LIMIT = 16 * 1024
 PAYLOAD_LIMIT = 64 * 1024
 CHANGED_LIMIT = 200
+DECISIONS_KEPT = 20  # plan decisions kept in a checkpoint event, and listed by a reconcile
+PENDING_TTL = (
+    1800  # seconds a pending session attachment (set_pending_attach) waits for the next hook
+)
 _KIND = re.compile(r"[a-z][a-z0-9_.-]{0,39}\Z")
 _CRIT_KEY = re.compile(r"C[1-9][0-9]{0,3}\Z")
 _RUN_ID = re.compile(r"[0-9]{14}-[0-9a-f]{6}\Z")
@@ -130,6 +134,16 @@ CREATE TABLE IF NOT EXISTS sessions(
 # version -> statements that bring a ledger of version-1 up to it (forward only)
 _MIGRATIONS: dict[int, list[str]] = {}
 SYNC_STATES = ("pending", "done", "failed", "conflict")
+
+
+def pending_path(common: Path | str, tree_label: str) -> Path:
+    """The note file of a pending session attachment for one work tree of one clone (no folder is made here)."""
+    import hashlib
+
+    from .. import paths
+
+    key = f"{os.path.normcase(os.path.realpath(common))}|{tree_label}".encode()
+    return paths.state_dir() / "eng-pending" / (hashlib.sha256(key).hexdigest()[:32] + ".json")
 
 
 # ---- pure helpers -----------------------------------------------------------------------------------------------------
@@ -802,6 +816,7 @@ class Ledger:
             self._require_no_open_child(work_id)
             self._x("UPDATE work SET state='cancelled', updated=? WHERE id=?", (_now(), work_id))
             self._event(work_id, "cancelled", note)
+            self._sessions_to_parent(row)
 
     def mark_locally_checked(self, work_id: str, fingerprint: str) -> None:
         with self.tx():
@@ -812,6 +827,7 @@ class Ledger:
                 "UPDATE work SET state='locally_checked', updated=? WHERE id=?", (_now(), work_id)
             )
             self._event(work_id, "locally_checked", str(fingerprint)[:64])
+            self._sessions_to_parent(row)
 
     def parent_chain(self, work_id: str) -> list[dict]:
         """The ancestors of `work_id`, nearest first (not the item itself)."""
@@ -920,8 +936,56 @@ class Ledger:
             "next_step": next_step,
             "available": snap is not None,
         }
+        decisions = self._decisions_of(self._row(work_id))
+        if decisions is not None:
+            # what a later reconcile compares the plan's Decisions section with: short hashes, never the text (a decision
+            # may name a path, and an event is exported into state.json, which refuses such text)
+            data["decisions_sha"] = _sha256("\n".join(decisions).encode("utf-8"))
+            data["decision_ids"] = [
+                _sha256(d.encode("utf-8"))[:8] for d in decisions[:DECISIONS_KEPT]
+            ]
         data.update(extra or {})
         return self._event(work_id, kind, note, data)
+
+    def _decisions_of(self, row) -> list[str] | None:
+        """The lines of the Decisions section of the item's plan; None when it has no plan or none can be read."""
+        rel = str(row["plan"] or "")
+        top = self.tree_path(row["tree"])
+        if not rel or top is None:
+            return None
+        try:
+            from . import plan as P
+
+            loaded = P.load_plan(
+                top, rel
+            )  # refuses a path outside the repository, a link, a non-file
+        except Exception:  # noqa: BLE001 - no readable plan: nothing to compare
+            return None
+        return [short(d, 160) for d in loaded.decisions if str(d).strip()]
+
+    def _decisions_changed(self, row) -> list[dict]:
+        """The decisions added to or removed from the plan since the last checkpoint that recorded them."""
+        seen = None
+        for ev in reversed(self.events(row["id"], limit=60)):
+            data = ev.get("data")
+            if ev["kind"] in ("checkpoint", "interrupted") and isinstance(data, dict):
+                if "decisions_sha" in data:
+                    seen = data
+                    break
+        now = self._decisions_of(row)
+        if seen is None or now is None:
+            return []
+        if _sha256("\n".join(now).encode("utf-8")) == seen["decisions_sha"]:
+            return []
+        before = {str(i) for i in seen.get("decision_ids") or []}
+        current = {_sha256(d.encode("utf-8"))[:8]: d for d in now[:DECISIONS_KEPT]}
+        out = [{"change": "added", "text": d} for i, d in current.items() if i not in before]
+        gone = len(before - set(current))
+        if gone:
+            out.append(
+                {"change": "removed", "text": f"{gone} earlier decision(s) removed or reworded"}
+            )
+        return out or [{"change": "reordered", "text": "the Decisions section changed"}]
 
     def checkpoint(self, work_id: str, *, note: str, snapshot: fp.Snapshot | None = None) -> int:
         """A durable checkpoint (head, compact manifest, fingerprint, next step) of the item's work tree; returns the
@@ -1008,10 +1072,17 @@ class Ledger:
         *,
         next_step: str,
         child_tree: Path | str | None = None,
+        assumptions=(),
+        session_id: str = "",
     ) -> dict:
         """Pause active `parent` with `next_step` and a durable checkpoint, and open `child` linked to it (optionally in
-        another work tree of the same clone). Returns the child. All or nothing."""
+        another work tree of the same clone). Returns the child. All or nothing. `assumptions` (what the parent took
+        for granted and the child may change) travel in the checkpoint event and come back in every reconcile report;
+        `session_id` attaches that session to the child in the same transaction, so the session-scoped hooks act on it."""
         _checked_id(parent)
+        notes = [short(a, NOTE_LIMIT) for a in assumptions or () if str(a).strip()][:10]
+        if session_id and not _TOKEN.match(str(session_id)):
+            raise EngError("a session id is 1-128 plain characters", code="bad-state")
         _usable_id(child)
         if parent == child:
             raise EngError("the child needs its own work ID", code="duplicate-id")
@@ -1053,8 +1124,14 @@ class Ledger:
                 nxt,
                 f"interrupted by {child}",
                 "interrupted",
-                {"child": child, "child_objective": short(objective, 160)},
+                {
+                    "child": child,
+                    "child_objective": short(objective, 160),
+                    **({"assumptions": notes} if notes else {}),
+                },
             )
+            if session_id:
+                self._attach(session_id, child, "interrupt")
         return self.get(child)
 
     def resume(
@@ -1171,12 +1248,25 @@ class Ledger:
         for key, why in sorted(explicit.items()):
             if key not in listed:
                 invalid.append({"criterion": key, "reason": "invalidated: " + why})
+        children = self.children(work_id)
+        recorded: list[str] = []
+        for ev in reversed(self.events(work_id, limit=60)):
+            if ev["kind"] == "interrupted" and isinstance(ev.get("data"), dict):
+                recorded = [str(a) for a in ev["data"].get("assumptions") or []]
+                break
         return {
             "parent": work_id,
-            "children": self.children(work_id),
+            "children": children,
             "changed_paths": changed,
             "invalidated_checks": invalid,
-            "assumptions": list(assumptions),
+            # the assumptions named when the item was interrupted come first, then the ones given now
+            "assumptions": [*recorded, *(a for a in assumptions if a not in recorded)],
+            # no work item names its dependencies: the children it waits for are its dependencies
+            "dependencies": [
+                {"id": c["id"], "state": c["state"], "settled": c["state"] not in OPEN_STATES}
+                for c in children
+            ],
+            "decisions": self._decisions_changed(row),
             "next_step": next_step,
             "next_check": _next_check(json.loads(row["criteria"]), latest),
         }
@@ -1386,6 +1476,10 @@ class Ledger:
             sql += " AND name=?"
             params.append(name)
         return [self._check_dict(r) for r in self._x(sql + " ORDER BY seq", params).fetchall()]
+
+    def top_check_seq(self) -> int:
+        """The highest check number in the ledger (0 when there is none)."""
+        return int(self._x("SELECT max(seq) FROM checks").fetchone()[0] or 0)
 
     def _invalidate(self, work_id: str, keys, reason: str) -> int:
         total = 0
@@ -1746,22 +1840,84 @@ class Ledger:
             )
 
     # -- sessions -----------------------------------------------------------------------------------------------------
+    def _attach(self, session_id: str, work_id: str, source: str) -> None:
+        self._x(
+            "INSERT OR REPLACE INTO sessions(session_id, work, source, at) VALUES(?, ?, ?, ?)",
+            (session_id, work_id, _short_str(source, 40), _now()),
+        )
+
     def attach_session(self, session_id: str, work_id: str, source: str) -> None:
         if not _TOKEN.match(str(session_id or "")):
             raise EngError("a session id is 1-128 plain characters", code="bad-state")
         with self.tx():
             self._row(work_id)
-            self._x(
-                "INSERT OR REPLACE INTO sessions(session_id, work, source, at) VALUES(?, ?, ?, ?)",
-                (session_id, work_id, _short_str(source, 40), _now()),
-            )
+            self._attach(session_id, work_id, source)
 
     def sessions(self, work_id: str) -> list[dict]:
+        """The sessions attached to `work_id`, oldest first; `seq` orders two attachments made in the same second (a
+        re-attachment gets a higher one)."""
         rows = self._x(
-            "SELECT session_id, work, source, at FROM sessions WHERE work=? ORDER BY at, session_id",
+            "SELECT session_id, work, source, at, rowid AS seq FROM sessions WHERE work=?"
+            " ORDER BY at, rowid",
             (_checked_id(work_id),),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def session_works(self, session_id: str) -> list[str]:
+        """The IDs of the items this session was ever attached to."""
+        rows = self._x(
+            "SELECT work FROM sessions WHERE session_id=?", (str(session_id),)
+        ).fetchall()
+        return [r["work"] for r in rows]
+
+    def _sessions_to_parent(self, row) -> None:
+        """A child that is finished or cancelled hands the sessions attached to it back to its parent (when that is still
+        open), so the next prompt, checkpoint and Stop of those sessions act on the parent again."""
+        parent = row["parent"]
+        if not parent:
+            return
+        prow = self._x("SELECT state FROM work WHERE id=?", (parent,)).fetchone()
+        if prow is None or prow["state"] not in OPEN_STATES:
+            return
+        for s in self._x("SELECT session_id FROM sessions WHERE work=?", (row["id"],)).fetchall():
+            self._attach(s["session_id"], parent, "child-done")
+
+    def set_pending_attach(self, work_id: str) -> None:
+        """Remember that the session of the person who just picked `work_id` (or opened it as a hotfix) is not known here
+        (the command line has no session id): the next hook of this work tree attaches its session to it
+        (take_pending_attach). The note is a small file in claude-hr's state folder, not a ledger row: `eng resume ID`
+        stays read-only towards the ledger."""
+        self._row(work_id)
+        path = pending_path(self.common, self.tree_label)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(_dumps({"work": work_id, "at": _now()}), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def take_pending_attach(self, session_id: str, *, ttl: int = PENDING_TTL) -> str:
+        """Attach `session_id` to the item set_pending_attach recorded for this work tree and delete the note; returns the
+        item's ID, or "" when there is no note, it is older than `ttl` seconds, or the item is no longer open here. A note
+        that is a link, is not plain JSON or names anything but an open item of this work tree attaches nothing."""
+        path = pending_path(self.common, self.tree_label)
+        if not os.path.lexists(path) or not _TOKEN.match(str(session_id or "")):
+            return ""
+        try:
+            if _is_link(path):
+                return ""
+            with open(path, encoding="utf-8") as handle:
+                note = json.loads(handle.read(4096))
+            os.unlink(path)  # whoever deletes it first wins: a second hook finds nothing
+            work_id, at = str(note["work"]), int(note["at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return ""
+        if not 0 <= _now() - at <= ttl or not WORK_ID.match(work_id):
+            return ""
+        with self.tx():
+            row = self._x("SELECT state, tree FROM work WHERE id=?", (work_id,)).fetchone()
+            if row is None or row["state"] not in OPEN_STATES or row["tree"] != self.tree_label:
+                return ""
+            self._attach(session_id, work_id, "picked")
+        return work_id
 
     # -- raw access for state.hydrate -----------------------------------------------------------------------------------
     def _import_work(self, item: dict, tree: str) -> None:

@@ -575,6 +575,9 @@ def test_a_typed_priority_switch_checkpoints_the_open_item_and_adds_one_line(tmp
         "prompt",
         {"prompt": "urgent: production is down, look at the login", "session_id": "s1"},
         top,
+        {
+            "CLAUDE_HR_ENGINEERING__AUTO_CHILD": "0"
+        },  # the off switch: tests/test_eng_interrupt.py covers the child
     )
     line = context(out)
     assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
