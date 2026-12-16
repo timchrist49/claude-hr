@@ -1405,7 +1405,7 @@ def cmd_work_release(args) -> int:
     return common.EXIT_OK
 
 
-_PLAN_TRIGGERS = ("scope-change", "requirements-intake")
+_PLAN_TRIGGERS = ("scope-change", "requirements-intake", "plan-review-due")
 
 
 def _finish_triggers(

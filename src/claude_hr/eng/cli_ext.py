@@ -470,8 +470,9 @@ def _sync_open(args: Any, *, ledger_required: bool = True) -> _Sync:
 
         remote = GhRemote(repo, required=cfg.github_required_checks)
     origin = gitx.github_repo(ctx.top)
-    sync.check_binding(remote, repo, origin)
-    check_account(ctx, remote)
+    sync.check_binding(
+        remote, repo, origin
+    )  # the account is checked by _need_write: only a write pins or refuses on it
     led = _C.open_ledger(ctx) if ledger_required else _ledger_if_any(ctx)
     store = LedgerSyncStore(led) if led is not None else None
     return _Sync(ctx, cfg, led, store, remote, repo, origin)
@@ -495,7 +496,8 @@ def _milestone(args: Any) -> str:
 
 def _need_write(s: _Sync) -> None:
     """Refuse a write to GitHub when the project says `[github] write = false` (a read, `ci`, `sync status` and `pull`, is
-    always allowed)."""
+    always allowed), then when the gh account is not the one this clone is pinned to (check_account: only writes pin or check
+    the account)."""
     if not s.cfg.github_write:
         raise EngError(
             "writing to GitHub is switched off for this project: [github] write = false",
@@ -503,6 +505,9 @@ def _need_write(s: _Sync) -> None:
             hint="`sync status`, `sync pull` and `ci` still read; set write = true under [github] in "
             ".claude/hr-eng.toml (an edit reviewed like code) to let `sync push`, `replay`, `resolve` and `discover` write",
         )
+    check_account(
+        s.ctx, s.remote, s.led
+    )  # after the cheap check above: a switched-off project never starts `gh`
 
 
 _WROTE = re.compile(r":(?:create|update|overwrite) #")
@@ -1353,6 +1358,48 @@ def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
     return oversight.plan_scope_facts(loaded, since)
 
 
+def _plan_review_reason(ctx: Any, led: Any, item: dict | None) -> str:
+    """Why `item`'s own plan needs a plan review now, or "". Only a plan this item links, and only one CREATED or REVISED
+    after the revision that an independent plan review (a plan-reviewer dispatch or an approving `plan` review, either names
+    the revision it read) or the item's start covered: a plan that did not change since is never a standing condition of the
+    item. Due: a plan of at least PLAN_REVIEW_REQUIREMENTS requirements no review has read, or revisions that changed at least
+    two requirement IDs since. The revisions dated before the day the item was opened are the start (a date that cannot be read
+    counts as before it: no review is demanded on a guess)."""
+    rel = str((item or {}).get("plan") or "")
+    if not rel or led is None or item is None:
+        return ""
+    import datetime
+
+    from . import checks as checksmod
+    from . import oversight
+    from . import plan as planmod
+
+    try:
+        loaded = planmod.load_plan(ctx.top, rel)
+    except EngError:
+        return ""
+    opened = datetime.date.fromtimestamp(int(item.get("created") or 0))
+    start = 0
+    for row in loaded.revisions:
+        text = str(row.get("rev", "")).strip()
+        try:
+            when = datetime.date.fromisoformat(str(row.get("date", "")).strip()[:10])
+        except ValueError:
+            when = None
+        if text.isdigit() and (when is None or when < opened):
+            start = max(start, int(text))
+    since = max(start, checksmod.plan_reviewed_revision(led, item["id"]))
+    if loaded.revision <= since:
+        return ""
+    total = len(loaded.requirements)
+    changed = oversight.plan_scope_facts(loaded, since)["requirements_changed"]
+    if since == 0 and total >= oversight.PLAN_REVIEW_REQUIREMENTS:
+        return f"the plan has {total} requirements and no plan review has read it"
+    if changed >= 2:
+        return f"{changed} requirement IDs changed after plan revision {since}"
+    return ""
+
+
 def due_triggers(
     ctx: Any,
     led: Any,
@@ -1374,6 +1421,7 @@ def due_triggers(
     facts = _review_facts(ctx, led, item, milestone or "")
     facts.update(_scope_facts(ctx, item, scope_since))
     facts["root_item"] = not (item or {}).get("parent")
+    facts["plan_review"] = _plan_review_reason(ctx, led, item)
     if item is not None and led is not None:
         facts["failed_hypotheses"] = len(led.hypotheses(item["id"]))
         if check_definition:
@@ -1461,7 +1509,7 @@ def review_record(args: Any) -> int:
         raise EngError(
             f"not a review subject: {_short(args.subject, 40)!r}",
             code="bad-subject",
-            hint="check-definition, milestone or plan (or the name of a trigger)",
+            hint="check-definition, milestone, plan, failed-hypotheses or conflicting-evidence (or the name of a trigger)",
         )
     if (args.verdict or "").strip().lower() not in _VERDICTS:
         raise EngError(
@@ -1487,6 +1535,18 @@ def review_record(args: Any) -> int:
             # no reviewer, plan-reviewer or architect was dispatched here since the last change: stored, but it clears nothing
             extra["claimed_verdict"] = args.verdict
             args.verdict = checksmod.SELF_APPROVED
+        if (
+            args.subject == "plan"
+        ):  # the plan revision this review covers (plan-review-due is answered per revision)
+            from . import plan as planmod
+
+            try:
+                rel = led.get(args.id).get("plan") or planmod.authoritative_plan(
+                    ctx.top, _layout(ctx)
+                )
+                extra["plan_revision"] = planmod.load_plan(ctx.top, rel).revision if rel else 0
+            except (EngError, OSError):
+                extra["plan_revision"] = 0
         seq = checksmod.record_review(
             led,
             args.id,
@@ -1595,7 +1655,10 @@ def _register_review(sub: Any) -> None:
     )
     p.add_argument("id", metavar="ID", help="the work item")
     p.add_argument(
-        "--subject", required=True, metavar="S", help="check-definition, milestone or plan"
+        "--subject",
+        required=True,
+        metavar="S",
+        help="the subject the trigger names: check-definition, milestone, plan, failed-hypotheses or conflicting-evidence",
     )
     p.add_argument(
         "--verdict", required=True, metavar="V", help="approved, changes-requested or rejected"
@@ -2106,14 +2169,27 @@ def bind_check(args: Any) -> int:
     pol = policy.Policy.from_dict(cfg.policy_dict())
     facts = _session_facts(ctx, account=True)
     bound: dict = {}
-    led = _C.open_ledger(ctx) if args.work else _ledger_if_any(ctx)
+    if args.pin_account and not facts.gh_account:
+        raise EngError(
+            "cannot pin the GitHub account: gh does not say who it is signed in as",
+            code="no-account",
+            hint="sign in with `gh auth login` (or `gh auth switch`), then run `claude-hr-ctl eng bind check --pin-account` again",
+        )
+    led = _C.open_ledger(ctx) if args.work or args.pin_account else _ledger_if_any(ctx)
     pinned = ""
+    pinned_now = False
     if led is not None:
         with led:
             if args.work:
                 where = led.tree_path(led.get(args.work)["tree_label"])
                 bound = {"repo_root": str(where or ""), "worktree": str(where or "")}
-            pinned = pin_account(led, facts.gh_account, replace=args.pin_account)
+            # a plain `bind check` only reads the pin: it is written by `--pin-account` and by the first GitHub write
+            pinned = (
+                pin_account(led, facts.gh_account, replace=True)
+                if args.pin_account
+                else (led.get_meta(ACCOUNT_META) or "").strip()
+            )
+            pinned_now = bool(args.pin_account)
     bound["gh_account"] = pinned
     problems = policy.check_binding(pol, facts, bound=bound)
     info = policy.classify_provider(facts.env, headroom_port=facts.headroom_port)
@@ -2132,14 +2208,22 @@ def bind_check(args: Any) -> int:
         )
         return 1 if problems else 0
     code = _C.blocked(problems) if problems else 0
+    if pinned_now:
+        print(f"pinned this clone's GitHub writes to account {pinned}", flush=True)
     if not problems:
+        if not facts.gh_account:
+            account = "; GitHub account unknown (gh not signed in)" + (
+                f", and writes are pinned to {pinned}: they refuse until it can be read"
+                if pinned
+                else ""
+            )
+        elif not pinned:
+            account = f"; GitHub account {facts.gh_account} is active, none pinned yet (the first GitHub write pins it, or `bind check --pin-account`)"
+        else:
+            account = f"; GitHub account {facts.gh_account} is the pinned one"
         print(
             f"binding ok: origin, worktree and provider ({info.kind}) match .claude/hr-eng.toml"
-            + (
-                f"; GitHub account {facts.gh_account} is the pinned one"
-                if facts.gh_account
-                else "; GitHub account unknown (gh not signed in)"
-            ),
+            + account,
             flush=True,
         )
     print("what is enforced and what is advice:\n" + "\n".join(table), flush=True)
@@ -2148,7 +2232,8 @@ def bind_check(args: Any) -> int:
 
 def pin_account(led: Any, active: str, *, replace: bool = False) -> str:
     """The GitHub account the clone is pinned to: the first one seen (or `active` again with `replace`), kept in the ledger's
-    meta. "" when none is known yet. A mismatch with it is a BINDING_MISMATCH for `bind check` and for GitHub writes."""
+    meta. "" when none is known yet. A mismatch with it is a BINDING_MISMATCH for `bind check` and for GitHub writes. Only
+    GitHub writes (check_account) and `bind check --pin-account` call this with an account to pin."""
     kept = (led.get_meta(ACCOUNT_META) or "").strip()
     if active and (replace or not kept):
         led.set_meta(ACCOUNT_META, active)
@@ -2156,22 +2241,41 @@ def pin_account(led: Any, active: str, *, replace: bool = False) -> str:
     return kept
 
 
-def check_account(ctx: Any, remote: Any) -> None:
+def check_account(ctx: Any, remote: Any, led: Any = None) -> None:
     """Refuse (BINDING_MISMATCH) a GitHub write while `gh` is signed in as another account than the one this clone is pinned
-    to. The first write pins the account. Only the real GitHub transport is checked (the fixture has no account)."""
+    to, or while the account cannot be read and one is pinned (fail closed). The first write that can read the account pins
+    it and says so in one line. Only writes call this (`_need_write`); only the real GitHub transport is checked (the fixture
+    has no account). `led`: the open ledger of the command (else the clone's, if it has one)."""
     from .remote import GhRemote
 
     if not isinstance(remote, GhRemote):
         return
-    active = gh_account()
-    if not active:
-        return
-    led = _ledger_if_any(ctx)
+    own = led is None
+    led = _ledger_if_any(ctx) if own else led
     if led is None:
         return
-    with led:
-        pinned = pin_account(led, active)
-    if pinned and pinned.lower() != active.lower():
+    try:
+        pinned = (led.get_meta(ACCOUNT_META) or "").strip()
+        active = gh_account()
+        if not active and pinned:
+            raise EngError(
+                f"this clone's GitHub writes are pinned to {pinned} but gh does not say which account it is signed in as",
+                code="BINDING_MISMATCH",
+                hint="fix the gh login (`gh auth status`), then check with `claude-hr-ctl eng bind check`; to pin the account "
+                "gh now uses, run `claude-hr-ctl eng bind check --pin-account`",
+            )
+        if active and not pinned:
+            pin_account(led, active)
+            print(
+                f"pinned this clone's GitHub writes to account {active} (change it with `bind check --pin-account`)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+    finally:
+        if own:
+            led.close()
+    if active and pinned.lower() != active.lower():
         raise EngError(
             f"gh is signed in as {active} but this clone's GitHub writes are pinned to {pinned}",
             code="BINDING_MISMATCH",

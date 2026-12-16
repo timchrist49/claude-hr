@@ -905,49 +905,77 @@ def independent_dispatch_seen(ledger, work_id: str) -> bool:
     """Was an independent reviewer (reviewer, plan-reviewer or architect) dispatched since the item's last material change?
 
     The PreToolUse dispatch hook records every Agent/Task call of those roles as a `dispatch` event of the session's item (or in
-    the ledger's flight meta when the session had none). Related items (parent, children) count: the session may have worked
-    on a child. Same item: the event follows the item's last opened/revised/resumed event; others and the meta: the same second
-    or later."""
-    import json
+    the ledger's flight meta when the session had none). Only the item itself and its ancestors count (a sibling or child
+    item, and the meta entries of a session attached to some other item, do not). Same item: the event follows the item's last
+    opened/revised/resumed event; ancestors and the meta: the same second or later. A dispatch the hook asked about counts
+    only when an observe of the same call shows it ran."""
+    since_seq, since_at = _last_change(ledger, work_id)
+    return any(
+        (d["seq"] > since_seq) if d["own"] else d["ts"] >= since_at
+        for d in _role_dispatches(ledger, work_id, INDEPENDENT_ROLES)
+    )
 
-    rows = ledger.list_work(here_only=False)
-    parent = {r["id"]: r.get("parent") for r in rows}
-    related, grew = {work_id}, True
-    while (
-        grew
-    ):  # the whole family of items the review may concern: ancestors, then everything below them
-        before = len(related)
-        related |= {p for p in (parent.get(i) for i in related) if p}
-        related |= {i for i, p in parent.items() if p in related}
-        grew = len(related) > before
+
+def _last_change(ledger, work_id: str) -> tuple[int, int]:
+    """(seq, at) of the item's last opened/revised/resumed event."""
     since_seq = since_at = 0
-    own = ledger.events(work_id, _EVENT_SCAN)
-    for ev in own:
+    for ev in ledger.events(work_id, _EVENT_SCAN):
         if ev["kind"] in _REVISION_EVENTS and ev["seq"] > since_seq:
             since_seq, since_at = ev["seq"], int(ev.get("at") or 0)
-    for item_id in sorted(related):
-        for ev in own if item_id == work_id else ledger.events(item_id, _EVENT_SCAN):
+    return since_seq, since_at
+
+
+def _role_dispatches(ledger, work_id: str, roles) -> list[dict]:
+    """The dispatches of `roles` that count for `work_id` (see independent_dispatch_seen), each as {own, seq, ts,
+    plan_revision}."""
+    import json
+
+    parent = {r["id"]: r.get("parent") for r in ledger.list_work(here_only=False)}
+    lineage = [work_id]
+    while parent.get(lineage[-1]) and parent[lineage[-1]] not in lineage:
+        lineage.append(parent[lineage[-1]])
+    mine = {s["session_id"] for i in lineage for s in ledger.sessions(i)}
+    others = {s["session_id"] for i in parent if i not in lineage for s in ledger.sessions(i)}
+    sent, observed = [], set()
+    for item_id in lineage:
+        for ev in ledger.events(item_id, _EVENT_SCAN):
             data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-            if ev["kind"] != "dispatch" or data.get("role") not in INDEPENDENT_ROLES:
-                continue
-            if (
-                (ev["seq"] > since_seq)
-                if item_id == work_id
-                else int(ev.get("at") or 0) >= since_at
-            ):
-                return True
+            if ev["kind"] == "observe" and data.get("id"):
+                observed.add(data["id"])
+            elif ev["kind"] == "dispatch" and data.get("role") in roles:
+                sent.append((item_id == work_id, ev["seq"], int(ev.get("at") or 0), data))
     try:
         kept = json.loads(ledger.get_meta("hooks.flight") or "[]")
     except ValueError:
         kept = []
-    return any(
-        isinstance(e, dict)
-        and e.get("kind") == "dispatch"
-        and e.get("role") in INDEPENDENT_ROLES
-        and isinstance(e.get("ts"), (int, float))
-        and e["ts"] >= since_at
-        for e in kept
-    )
+    for e in kept if isinstance(kept, list) else ():
+        if not isinstance(e, dict) or not isinstance(e.get("ts"), (int, float)):
+            continue
+        session = str(e.get("session") or "")
+        if session in others and session not in mine:
+            continue  # another session's item: its reviewer is not this item's
+        if e.get("kind") == "observe" and e.get("id"):
+            observed.add(e["id"])
+        elif e.get("kind") == "dispatch" and e.get("role") in roles:
+            sent.append((False, 0, int(e["ts"]), e))
+    return [
+        {"own": own, "seq": seq, "ts": ts, "plan_revision": int(data.get("plan_revision") or 0)}
+        for own, seq, ts, data in sent
+        if not data.get("asked") or data.get("id") in observed
+    ]
+
+
+def plan_reviewed_revision(ledger, work_id: str) -> int:
+    """The newest plan revision an independent plan review of `work_id` covered: the plan revision stored on its approving
+    `plan` reviews and on the plan-reviewer dispatches that count for it (0: none). A review or dispatch made before the item's
+    last opened/revised/resumed event is not left out: the revision it names is what it read."""
+    found = [d["plan_revision"] for d in _role_dispatches(ledger, work_id, ("plan-reviewer",))]
+    found += [
+        int(r["data"].get("plan_revision") or 0)
+        for r in _reviews(ledger, work_id)
+        if r["subject"] == "plan"
+    ]
+    return max(found, default=0)
 
 
 def _reviews(ledger, work_id: str) -> list[dict]:
