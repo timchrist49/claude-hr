@@ -10,9 +10,12 @@ profile, and nothing calls git except the one test that wants a real repository.
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import os
 import re
 import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -302,6 +305,12 @@ def test_share_scans_a_hand_edited_lesson_before_it_leaves_the_repository(tmp_pa
     data = own.read_bytes()
     assert PROCEDURE.encode() in data
     own.write_bytes(data.replace(PROCEDURE.encode(), (PROCEDURE + " " + leaked).encode()))
+    with pytest.raises(
+        EngError
+    ) as err:  # the edit un-approves it (E11); a person promotes the edited text again
+        acme.share(lid, to="shared", authorized_by="alice", now=at(5))
+    assert err.value.code == "bad-status"
+    assert acme.promote(lid, approver="alice", now=at(5.5)).ok
     for to in ("client", "shared"):
         with pytest.raises(EngError) as err:
             acme.share(lid, to=to, authorized_by="alice", now=at(5))
@@ -483,6 +492,307 @@ def test_a_specialist_draft_is_saved_only_inside_the_lessons_folder(store, tmp_p
         LessonStore(tmp_path / "proj", client="acme", lessons_dir=".claude/agents")
 
 
+def _saved_draft(store, name="archive-reviewer", **over):
+    draft = L.draft_specialist(name, **{**SPECIALIST, **over})
+    store.save_specialist(draft, now=at(1))
+    return draft
+
+
+def _qualify(store, draft, *, passed=True, by="alice", now=2):
+    return store.record_qualification(
+        draft,
+        separate_case="a second packaging change that lost its entry point",
+        counter_case="a README edit",
+        separate_passed=passed,
+        counter_passed=True,
+        by=by,
+        now=at(now),
+    )
+
+
+def test_a_qualified_unchanged_draft_is_placed_by_activation_and_nothing_else_places_it(
+    store, tmp_path
+):
+    """E4: the draft, its qualification record and the placement are tied by the draft's digest."""
+    proj = tmp_path / "proj"
+    draft = _saved_draft(store)
+    assert [r["state"] for r in store.specialists()] == ["not qualified"]
+    with pytest.raises(EngError) as err:  # no record at all
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=".claude/agents", activated_by="alice", now=at(3)
+        )
+    assert err.value.code == "not-qualified" and not (proj / ".claude").exists()
+
+    record = _qualify(store, draft)
+    assert record["result"] == "pass" and record["by"] == "alice" and record["at"] == at(2)
+    assert (
+        record["case"].startswith("a second packaging")
+        and record["counterexample"] == "a README edit"
+    )
+    assert len(record["digest"]) == 64
+    assert [(r["state"], r["by"]) for r in store.specialists()] == [("qualified", "alice")]
+
+    rel = store.activate_specialist(
+        "archive-reviewer", agents_dir=".claude/agents", activated_by="Ada", now=at(3)
+    )
+    assert rel == ".claude/agents/archive-reviewer.md"
+    placed = (proj / rel).read_text(encoding="utf-8")
+    assert (
+        placed == L.render_agent_md(draft) and "draft" not in placed.splitlines()[0]
+    )  # the comment is not copied
+    rows = store.specialists()
+    assert (rows[0]["state"], rows[0]["active"]) == ("active", rel)
+    with pytest.raises(EngError) as err:  # never over a file
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=".claude/agents", activated_by="Ada", now=at(4)
+        )
+    assert err.value.code == "exists"
+
+
+def test_activation_refuses_a_failed_qualification_a_changed_draft_and_a_machine(store, tmp_path):
+    draft = _saved_draft(store)
+    _qualify(store, draft, passed=False)
+    assert store.specialists()[0]["state"] == "failed qualification"
+    with pytest.raises(EngError) as err:
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=".claude/agents", activated_by="alice", now=at(3)
+        )
+    assert err.value.code == "not-qualified"
+
+    _qualify(store, draft)  # a later pass replaces the failure
+    saved = store.lessons_dir / "specialists" / "archive-reviewer.md"
+    text = saved.read_text(encoding="utf-8")
+    saved.write_text(
+        text.replace("tools: Read, Grep, Glob", "tools: Read, Grep, Glob, Bash"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert store.specialists()[0]["state"] == "changed after qualification"
+    with pytest.raises(EngError) as err:
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=".claude/agents", activated_by="alice", now=at(3)
+        )
+    assert err.value.code == "draft-changed"
+    saved.write_text(text, encoding="utf-8", newline="\n")  # put it back: the digest matches again
+    for who in ("claude", "", "Claude Code"):
+        with pytest.raises(EngError) as err:
+            store.activate_specialist(
+                "archive-reviewer", agents_dir=".claude/agents", activated_by=who, now=at(3)
+            )
+        assert err.value.code == "unauthorized"
+    assert not (tmp_path / "proj" / ".claude").exists()
+
+
+def test_a_forged_record_cannot_place_a_draft_whose_tools_the_role_may_not_have(store):
+    """The record is only as honest as whoever wrote it, so activation re-checks the tools against the role itself."""
+    draft = _saved_draft(store)
+    saved = store.lessons_dir / "specialists" / "archive-reviewer.md"
+    text = saved.read_text(encoding="utf-8").replace("tools: Read, Grep, Glob", "tools: Read, Bash")
+    saved.write_text(text, encoding="utf-8", newline="\n")
+    body = text.split("\n", 1)[1]
+    record = store.lessons_dir / "specialists" / "archive-reviewer.qualification.json"
+    record.write_text(
+        json.dumps(
+            {
+                "name": draft.name,
+                "result": "pass",
+                "by": "alice",
+                "at": at(2),
+                "digest": hashlib.sha256(body.encode()).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(EngError) as err:
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=".claude/agents", activated_by="alice", now=at(3)
+        )
+    assert err.value.code == "bad-specialist"
+
+
+def test_qualification_needs_the_saved_draft_a_person_and_the_same_text(store):
+    draft = L.draft_specialist("archive-reviewer", **SPECIALIST)
+    with pytest.raises(EngError) as err:  # nothing saved yet
+        _qualify(store, draft)
+    assert err.value.code == "not-found"
+    _saved_draft(store)
+    other = L.draft_specialist("archive-reviewer", **{**SPECIALIST, "example": "A different case."})
+    with pytest.raises(EngError) as err:  # not the draft that was saved
+        _qualify(store, other)
+    assert err.value.code == "draft-changed"
+    with pytest.raises(EngError) as err:
+        _qualify(store, draft, by="claude")
+    assert err.value.code == "unauthorized"
+    with pytest.raises(EngError):  # both cases must be described
+        store.record_qualification(
+            draft,
+            separate_case="",
+            counter_case="x",
+            separate_passed=True,
+            counter_passed=True,
+            by="alice",
+            now=at(2),
+        )
+    assert not list((store.lessons_dir / "specialists").glob("*.json"))
+
+
+@pytest.mark.parametrize(
+    "where", ["src", "docs/lessons/agents", "../outside/agents", "elsewhere", "sub/agents-not"]
+)
+def test_activation_writes_only_into_an_agents_folder_inside_the_project(store, tmp_path, where):
+    draft = _saved_draft(store)
+    _qualify(store, draft)
+    with pytest.raises(EngError) as err:
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=where, activated_by="alice", now=at(3)
+        )
+    assert err.value.code == "unsafe-store"
+    assert not (tmp_path / "outside").exists() and not (tmp_path / "proj" / "src").exists()
+
+
+def test_activation_refuses_a_linked_agents_folder(store, tmp_path):
+    draft = _saved_draft(store)
+    _qualify(store, draft)
+    target = tmp_path / "elsewhere" / "agents"
+    target.mkdir(parents=True)
+    link = tmp_path / "proj" / ".claude"
+    link.parent.mkdir(exist_ok=True)
+    try:
+        os.symlink(tmp_path / "elsewhere", link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        junction = subprocess.run(  # no privilege for symbolic links: a Windows junction is a link all the same
+            ["cmd", "/c", "mklink", "/J", str(link), str(tmp_path / "elsewhere")],
+            capture_output=True,
+        )
+        if os.name != "nt" or junction.returncode != 0:
+            pytest.skip("this account can create neither symbolic links nor junctions")
+    with pytest.raises(EngError) as err:
+        store.activate_specialist(
+            "archive-reviewer", agents_dir=".claude/agents", activated_by="alice", now=at(3)
+        )
+    assert err.value.code == "unsafe-store" and list(target.iterdir()) == []
+
+
+# ---- E2: prefer updating an existing skill ----------------------------------------------------------------------------
+def _skill(base: Path, name: str, description: str, *, kind: str = "skills") -> None:
+    if kind == "skills":
+        path = base / "skills" / name / "SKILL.md"
+    else:
+        path = base / "agents" / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"---\nname: {name}\ndescription: {description}\n---\nBody that is never read.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _skill_lesson(store, title="Run the packaged archive before finishing a packaging change"):
+    return cap(
+        store,
+        title,
+        kind="verification",
+        procedure="Run the archive with --name Ada and expect Hello, Ada!",
+    ).lesson
+
+
+def test_a_close_existing_skill_turns_the_proposal_into_a_patch(store, tmp_path):
+    proj, config = tmp_path / "proj", tmp_path / "config"
+    _skill(
+        proj / ".claude",
+        "packaged-archive-check",
+        "Run the packaged archive and verify it before finishing a packaging change",
+    )
+    _skill(proj / ".claude", "release-notes", "Write release notes from merged pull requests")
+    lesson = _skill_lesson(store)
+    before = {p: p.read_bytes() for p in proj.rglob("*") if p.is_file()}
+    skills = L.existing_skills(proj, config)
+    assert {(s.kind, s.name, s.where) for s in skills} == {
+        ("skill", "packaged-archive-check", "project"),
+        ("skill", "release-notes", "project"),
+    }
+    close = L.match_skill(lesson, skills)
+    assert close is not None and close.name == "packaged-archive-check"
+    text = L.proposal_text(lesson, "skill-proposal", skills=skills)
+    assert text.startswith("# Patch proposal for the existing skill `packaged-archive-check`")
+    assert "## Draft SKILL.md" not in text and "Hello, Ada!" in text and "owner" in text
+    assert "Body that is never read" not in text  # names and descriptions only
+    assert {p: p.read_bytes() for p in proj.rglob("*") if p.is_file()} == before  # read-only
+
+
+def test_with_no_close_match_the_proposal_is_a_new_skill_as_before(store, tmp_path):
+    proj = tmp_path / "proj"
+    _skill(proj / ".claude", "release-notes", "Write release notes from merged pull requests")
+    lesson = _skill_lesson(store)
+    skills = L.existing_skills(proj, tmp_path / "config")
+    assert L.match_skill(lesson, skills) is None
+    text = L.proposal_text(lesson, "skill-proposal", skills=skills)
+    assert text.startswith("# Skill proposal:") and "## Draft SKILL.md" in text
+    assert L.proposal_text(lesson, "skill-proposal") == text  # the old call is unchanged
+    assert L.proposal_text(lesson, "regression-test", skills=skills) == L.proposal_text(
+        lesson, "regression-test"
+    )
+
+
+def test_an_enabled_plugins_skills_and_a_project_agent_are_searched_but_a_disabled_one_is_not(
+    store, tmp_path
+):
+    proj, config = tmp_path / "proj", tmp_path / "config"
+    on = config / "plugins" / "cache" / "market" / "packer" / "1.0.0"
+    off = config / "plugins" / "cache" / "market" / "unused" / "1.0.0"
+    _skill(
+        on,
+        "archive-launch",
+        "Run the packaged archive and verify it before finishing a packaging change",
+    )
+    _skill(
+        off,
+        "packaged-archive-check",
+        "Run the packaged archive and verify it before finishing a packaging change",
+    )
+    _skill(proj / ".claude", "archive-agent", "Reviews things", kind="agents")
+    (config).mkdir(exist_ok=True)
+    (config / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"packer@market": True, "unused@market": False}}),
+        encoding="utf-8",
+    )
+    skills = L.existing_skills(proj, config)
+    assert {(s.name, s.where) for s in skills} == {
+        ("archive-launch", "packer@market"),
+        ("archive-agent", "project"),
+    }
+    assert L.match_skill(_skill_lesson(store), skills).name == "archive-launch"
+    assert L.proposal_text(_skill_lesson(store), "skill-proposal", skills=skills).startswith(
+        "# Patch proposal for the existing skill `archive-launch`"
+    )
+
+
+def test_a_plugin_path_outside_the_config_folder_is_never_read(store, tmp_path):
+    proj, config, outside = tmp_path / "proj", tmp_path / "config", tmp_path / "outside"
+    _skill(
+        outside,
+        "secret-skill",
+        "Run the packaged archive and verify it before finishing a packaging change",
+    )
+    config.mkdir()
+    (config / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"evil@market": True}}), encoding="utf-8"
+    )
+    (config / "plugins").mkdir()
+    (config / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {"evil@market": [{"scope": "user", "installPath": str(outside)}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert L.existing_skills(proj, config) == []
+    (config / "settings.json").write_text("{not json", encoding="utf-8")  # never raises
+    assert L.existing_skills(proj, config) == []
+
+
 # ---- the file ----------------------------------------------------------------------------------------------------------
 def test_the_file_format_round_trips_is_lf_and_keeps_what_it_does_not_know(store):
     res = cap(store, procedure="1. Build.\n2. Run it.\n\n    indented code\n3. Compare.")
@@ -606,6 +916,7 @@ def test_module_imports_no_network_subprocess_or_model_code():
         "dataclasses",
         "datetime",
         "functools",
+        "hashlib",  # the promotion digest (E11): a content hash, no network or process
         "json",
         "os",
         "pathlib",
@@ -615,7 +926,7 @@ def test_module_imports_no_network_subprocess_or_model_code():
     }
     assert relative == {"errors", "model"}  # only the shared vocabulary of the workflow
     banned = {"socket", "ssl", "http", "urllib", "requests", "subprocess", "asyncio", "multiprocessing", "ctypes", "importlib",
-              "anthropic", "openai", "pickle", "sqlite3", "tomllib", "hashlib"}  # fmt: skip
+              "anthropic", "openai", "pickle", "sqlite3", "tomllib"}  # fmt: skip
     assert not imported & banned
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):

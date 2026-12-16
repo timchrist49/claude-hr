@@ -386,7 +386,7 @@ changed paths and keywords with no model call, bounded in count and size, and a 
 (client and shared scopes live in a per-client folder of the claude-hr state directory, outside the repository). Reuse and outcome
 are recorded; curation flags duplicates, contradictions and stale lessons; archiving is reversible. A recurring gap that calls for
 a new specialist produces a draft (trigger, role, model, tools, exclusions, example, test) that is qualified on a separate case
-before anyone activates it; nothing here writes into an agents folder.
+before anyone activates it; only `eng lesson specialist activate` writes into an agents folder, and only a qualified, unchanged draft.
 
 ## 8. Hooks (plugin `hr-engineering`)
 
@@ -455,8 +455,8 @@ claude-hr-ctl eng review trigger [--milestone M] | packet | record ID --subject 
 claude-hr-ctl eng route KIND [--cross-component] [--json]
 claude-hr-ctl eng model observe [--source claude-code|gateway --upstream NAME] | report | qualify | compare BEFORE AFTER | exact EXPECTED RESULT
 claude-hr-ctl eng bind show | check [--json]
-claude-hr-ctl eng lesson capture | list | show | search | trial | promote | use | correct | archive | restore [--authorized-by NAME] | revert | share | curate
-claude-hr-ctl eng lesson specialist draft | qualify
+claude-hr-ctl eng lesson capture | list | show | search | trial | promote | use | correct | archive | restore [--authorized-by NAME] | revert | share | curate | propose
+claude-hr-ctl eng lesson specialist draft | qualify | list | activate
 claude-hr-ctl eng doctor [--json]  |  eng doctor prune
 claude-hr-ctl eng pilot build | preview | apply | health | rollback
 claude-hr-hook eng start | prompt | checkpoint | dispatch | observe | stop        (hook payload on stdin)

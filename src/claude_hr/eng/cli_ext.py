@@ -1280,7 +1280,9 @@ def review_trigger(args: Any) -> int:
                 "record the result with `claude-hr-ctl eng review record "
                 f"{(item or {}).get('id') or 'ID'} --subject SUBJECT --verdict V`"
             )
-        _C.emit(ctx, {"triggers": rows}, lines)
+        flags = lesson_flag_lines(ctx)  # lesson flags for the milestone: shown, never a blocker
+        lines += flags
+        _C.emit(ctx, {"triggers": rows, **({"lesson_flags": flags} if flags else {})}, lines)
         return 0
 
 
@@ -2066,11 +2068,90 @@ def lesson_share(args: Any) -> int:
 
 def lesson_curate(args: Any) -> int:
     ctx = _ctx(args)
-    findings = _lesson_store(ctx).curate()
+    store = _lesson_store(ctx)
+    findings = store.curate(reseal=True)
     lines = [f"{f.kind}: {', '.join(f.ids)}: {f.detail}" for f in findings] or [
         "no duplicate, contradiction or stale lesson found"
     ]
-    _C.emit(ctx, {"findings": [f.to_dict() for f in findings]}, lines)
+    lines += [
+        f"sealed (promoted by 0.7.0, now carries its promotion record): {i}" for i in store.resealed
+    ]
+    _C.emit(ctx, {"findings": [f.to_dict() for f in findings], "sealed": store.resealed}, lines)
+    return 0
+
+
+def lesson_flag_lines(ctx: Any, limit: int = 5) -> list[str]:
+    """The lesson findings for a milestone as printable lines (never blocks, never raises, writes nothing)."""
+    try:
+        from .lessons import milestone_flags
+
+        cfg = ctx.cfg
+        if cfg is None:
+            return []
+        found = milestone_flags(
+            ctx.top,
+            client=cfg.client,
+            user_dir=_C.lessons_dir(ctx, cfg.client, "client"),
+            lessons_dir=cfg.layout.lessons,
+        )
+        lines = [f"lesson {f.kind}: {', '.join(f.ids)}: {f.detail}" for f in found[:limit]]
+        if len(found) > limit:
+            lines.append(
+                f"{len(found) - limit} more lesson flag(s): claude-hr-ctl eng lesson curate"
+            )
+        return lines
+    except Exception:  # noqa: BLE001 - a flag is a help at a milestone, never a reason to fail it
+        return []
+
+
+def lesson_hint_lines(ctx: Any, text: str) -> list[str]:
+    """At most three approved lessons for these words, bounded, framed as data (no model call; never raises)."""
+    try:
+        from .lessons import render_matches
+
+        matches = _lesson_store(ctx).search(text=text, limit=3, max_chars=1200)
+        return [_FRAME, render_matches(matches)] if matches else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def lesson_doctor_items(ctx: Any) -> list[dict]:
+    """One `eng doctor` item naming the lessons that are read as candidates because their approval is not backed by a
+    promotion record, or the text changed after it (none when all is well)."""
+    try:
+        bad = [le for le in _lesson_store(ctx).list() if le.unsealed]
+    except Exception:  # noqa: BLE001
+        return []
+    if not bad:
+        return []
+    names = ", ".join(f"{le.id} ({le.unsealed})" for le in bad[:5]) + (
+        " ..." if len(bad) > 5 else ""
+    )
+    return [
+        {
+            "name": "lessons",
+            "status": "warn",
+            "detail": f"{len(bad)} lesson(s) say approved but are read as candidates: {names}; review each, then "
+            "`claude-hr-ctl eng lesson promote ID --approver NAME` (`claude-hr-ctl eng lesson curate` lists them)",
+        }
+    ]
+
+
+def lesson_propose(args: Any) -> int:
+    from .. import paths
+    from .lessons import existing_skills, lesson_form, match_skill, proposal_text
+
+    ctx = _ctx(args)
+    lesson = _lesson_store(ctx).get(args.id)
+    form = args.form or lesson_form(lesson)
+    skills = existing_skills(ctx.top, paths.claude_home()) if form == "skill-proposal" else []
+    text = proposal_text(lesson, form, skills=skills)
+    close = match_skill(lesson, skills) if skills else None
+    _C.emit(
+        ctx,
+        {"form": form, "patches": close.name if close else "", "text": text},
+        [_FRAME, text.rstrip("\n"), "nothing was written: the proposal is for its owner to review"],
+    )
     return 0
 
 
@@ -2113,19 +2194,56 @@ def lesson_specialist_qualify(args: Any) -> int:
     ctx = _ctx(args)
     _C.require_enrolled(ctx)
     draft = _draft_from(args)
-    ok = qualify_specialist(
-        draft,
-        separate_case_passed=args.separate_case == "passed",
-        counter_case_passed=args.counter_case == "passed",
-    )
+    separate, counter = args.separate_case == "passed", args.counter_case == "passed"
+    ok = qualify_specialist(draft, separate_case_passed=separate, counter_case_passed=counter)
     line = (
         f"{draft.name} qualifies: it passed a separate case and stayed out of the counter case; "
-        "placing it in an agents folder is still a person's act"
+        f"placing it needs `claude-hr-ctl eng lesson specialist activate`, a person's act"
         if ok
         else f"{draft.name} does not qualify: it needs a passed separate case and a counter case it stayed out of"
     )
-    _C.emit(ctx, {"name": draft.name, "qualified": ok}, line)
+    record = None
+    if args.by:  # the result is stored next to the saved draft: activation checks it against the draft's digest
+        record = _lesson_store(ctx).record_qualification(
+            draft,
+            separate_case=args.case_note or "",
+            counter_case=args.counter_note or "",
+            separate_passed=separate,
+            counter_passed=counter,
+            by=args.by,
+            now=_now(),
+        )
+        line += f"; recorded ({record['result']}) for the saved draft"
+    else:
+        line += "; not recorded (add --by NAME --case-note T --counter-note T to store it for the saved draft)"
+    _C.emit(ctx, {"name": draft.name, "qualified": ok, "record": record}, line)
     return 0 if ok else 1
+
+
+def lesson_specialist_list(args: Any) -> int:
+    ctx = _ctx(args)
+    rows = _lesson_store(ctx).specialists()
+    lines = [
+        f"{r['name']}  {r['state']}"
+        + (f" (by {r['by']}, {r['at']})" if r["by"] else "")
+        + (f" at {r['active']}" if r["active"] else "")
+        for r in rows
+    ] or ["no saved specialist drafts"]
+    _C.emit(ctx, {"specialists": rows}, lines)
+    return 0
+
+
+def lesson_specialist_activate(args: Any) -> int:
+    ctx = _ctx(args)
+    where = _lesson_store(ctx).activate_specialist(
+        args.name, agents_dir=args.to, activated_by=args.by, now=_now()
+    )
+    _C.emit(
+        ctx,
+        {"name": args.name, "activated": where},
+        f"{args.name} placed at {where}: it is an agent from the next session",
+    )
+    return 0
 
 
 def _register_lesson(sub: Any) -> None:
@@ -2216,7 +2334,12 @@ def _register_lesson(sub: Any) -> None:
     p.add_argument("id", metavar="ID")
     p.add_argument("--to", required=True, choices=("client", "shared"))
     p.add_argument("--authorized-by", required=True, dest="authorized_by", metavar="NAME")
-    _leaf(inner, "curate", lesson_curate, "flag duplicate, contradicting and stale lessons")
+    _leaf(
+        inner,
+        "curate",
+        lesson_curate,
+        "flag duplicate, contradicting, stale and unpromoted lessons",
+    )
     spec = _group(inner, "specialist", "draft a specialist agent and qualify it on a separate case")
     for name, fn, text in (
         ("draft", lesson_specialist_draft, "validate a specialist draft (nothing is activated)"),
@@ -2253,6 +2376,48 @@ def _register_lesson(sub: Any) -> None:
             p.add_argument(
                 "--counter-case", required=True, choices=("passed", "failed"), dest="counter_case"
             )
+            p.add_argument(
+                "--by", metavar="NAME", help="the person who ran the cases: stores the record"
+            )
+            p.add_argument(
+                "--case-note", dest="case_note", metavar="T", help="the separate case, in words"
+            )
+            p.add_argument(
+                "--counter-note",
+                dest="counter_note",
+                metavar="T",
+                help="the counter case, in words",
+            )
+    _leaf(
+        spec,
+        "list",
+        lesson_specialist_list,
+        "the saved drafts and whether each is qualified or active",
+    )
+    p = _leaf(
+        spec,
+        "activate",
+        lesson_specialist_activate,
+        "copy a qualified, unchanged draft into an agents folder",
+    )
+    p.add_argument("--name", required=True, metavar="NAME")
+    p.add_argument(
+        "--to",
+        required=True,
+        metavar="DIR",
+        help="the project's agents folder, such as .claude/agents",
+    )
+    p.add_argument("--by", required=True, metavar="NAME", help="the person who places it")
+    p = _leaf(
+        inner,
+        "propose",
+        lesson_propose,
+        "draft a lesson's proposal (a patch for a close existing skill, else a new one)",
+    )
+    p.add_argument("id", metavar="ID")
+    p.add_argument(
+        "--form", choices=("regression-test", "decision-record", "lesson", "skill-proposal")
+    )
 
 
 # ---- pilot ----------------------------------------------------------------------------------------------------------------
