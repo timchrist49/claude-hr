@@ -160,6 +160,25 @@ class Policy:
             )
         )
 
+    def explicit_bounds(self) -> frozenset[str]:
+        """The bounds the project set itself, as counter or table names (parallel, escalations, providers, tools).
+
+        Only those apply to agents that are not the plugin's own roles (Explore, general-purpose, other plugins' agents) and
+        to the provider ask: a project that keeps the packaged value, which `eng enroll` and auto-enrolment write out in full,
+        must never see ordinary agents refused or asked about. shortcut: a value equal to the packaged default counts as not
+        set (the file written by enrolment cannot be told from a deliberate choice), so bound them with another number."""
+        base = Budget()
+        found = set()
+        if self.budget.max_parallel != base.max_parallel:
+            found.add("parallel")
+        if self.budget.max_escalations != base.max_escalations:
+            found.add("escalations")
+        if set(self.providers_allow) != set(DEFAULT_PROVIDERS_ALLOW):
+            found.add("providers")
+        if self.tools_deny:
+            found.add("tools")
+        return frozenset(found)
+
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready, for `eng bind show --json`."""
         return {
@@ -749,22 +768,26 @@ ENFORCEMENT = (
     (
         "repository and worktree",
         "reported at session start",
-        "SessionStart names a mismatch with the bound work in one line; nothing stops the session",
+        "SessionStart names an origin or provider mismatch in one line (it does not compare the worktree: `eng bind check --work ID` "
+        "does); nothing stops the session",
     ),
     (
         "provider",
         "asked at agent dispatch",
-        "an Agent/Task call on a route outside [providers] allow asks a person first; the lead's own requests are not gated",
+        "when [providers] allow differs from the default (anthropic, headroom), an Agent/Task call on a route outside it asks a "
+        "person first; the lead's own requests are not gated",
     ),
     (
         "tools deny",
         "only for delegated agents",
-        "[tools] deny refuses a delegated agent that carries a denied tool; the lead's own tools are governed by Claude Code permission rules",
+        "any [tools] deny entry refuses every delegated agent whose tools are unknown (every agent that is not an hr-engineering "
+        "role or a read-only hr-core agent); the lead's own tools are governed by Claude Code permission rules",
     ),
     (
         "GitHub destination and account",
         "enforced for GitHub writes",
-        "`eng sync` refuses a write when [github] repo, origin or the pinned gh account disagree",
+        "`eng sync` refuses a write when [github] repo, origin or the pinned gh account disagree, or the account cannot be read "
+        "while one is pinned; the account is neither pinned nor checked by reads (status, pull, ci)",
     ),
     (
         "credentials, OS isolation, CI policy",
@@ -793,17 +816,32 @@ def is_escalation_model(model: Any) -> bool:
     return family_of(model) in _PAID_FAMILIES
 
 
+# the read-only agents of hr-core (plugins/hr-core/agents/*.md `tools:` lines): their tools are known, so a [tools] deny entry
+# that none of them carries must not take the security reviewer away from the project
+_KNOWN_AGENT_TOOLS = {
+    f"hr-core:{name}": "Read, Grep, Glob"
+    for name in ("explorer", "log-triage", "security-reviewer")
+}
+
+
 def check_agent_dispatch(
-    policy: Policy | None, *, model: Any = "", counts: Mapping[str, Any] | None = None
+    policy: Policy | None,
+    *,
+    model: Any = "",
+    counts: Mapping[str, Any] | None = None,
+    agent: Any = "",
 ) -> tuple[str, str]:
     """(code, reason) of the refusal of an Agent/Task call whose agent is not one of the plugin's roles, else ("", "").
 
     The project bounds apply to every delegate: parallelism, paid escalation (a requested opus or fable model), Fable
     authorization, and [tools] deny. What tools such an agent carries is not visible to the hook, so with a deny list it is
-    treated as carrying every tool (the plugin's own roles list theirs). `counts` has the keys of BUDGET_KEYS.
+    treated as carrying every tool (the plugin's own roles list theirs). The two counted budgets bind these agents only when
+    the project set them itself (Policy.explicit_bounds): the packaged default never refuses an ordinary agent.
+    `counts` has the keys of BUDGET_KEYS.
     """
     pol = policy if policy is not None else Policy()
-    if pol.tools_deny:
+    known = _KNOWN_AGENT_TOOLS.get(str(agent or "").strip().casefold())
+    if pol.tools_deny and not (known and role_tools_ok(known, pol)[0]):
         return (
             "tool-denied",
             f"this agent's tools are not known to the hook and the project denies tools ([tools] deny: "
@@ -818,13 +856,14 @@ def check_agent_dispatch(
             "(reviewed like code)",
         )
     state = budget_state(counts, pol)
-    if "parallel" in state.exhausted:
+    explicit = pol.explicit_bounds()
+    if "parallel" in state.exhausted and "parallel" in explicit:
         return (
             "budget-parallel",
             f"{_count((counts or {}).get('parallel'))} delegates are in flight and the project allows "
             f"{pol.budget.max_parallel} at once: wait for one to report back before dispatching another",
         )
-    if paid and "escalations" in state.exhausted:
+    if paid and "escalations" in state.exhausted and "escalations" in explicit:
         return (
             "budget-escalations",
             f"{_count((counts or {}).get('escalations'))} paid escalations are used and the budget allows "

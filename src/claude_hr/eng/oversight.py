@@ -169,11 +169,16 @@ def triggers(facts: Any) -> list[Trigger]:
                 "review",
             )
         )
+    # `plan_review` (set by the commands that know the ledger): why a plan was created or revised since its last review, "" when
+    # it was not. Without that fact the sizes above decide (the pure comparison of the plan alone).
+    since = _get(facts, "plan_review", None)
     if _flag(_get(facts, "root_item", True)) and (
-        total >= PLAN_REVIEW_REQUIREMENTS or changed >= 2
+        bool(since) if since is not None else (total >= PLAN_REVIEW_REQUIREMENTS or changed >= 2)
     ):
         why = (
-            f"the plan has {total} requirements"
+            str(since)
+            if since is not None
+            else f"the plan has {total} requirements"
             if total >= PLAN_REVIEW_REQUIREMENTS
             else f"{changed} requirement IDs changed"
         )

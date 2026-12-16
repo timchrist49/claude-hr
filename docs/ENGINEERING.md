@@ -451,7 +451,7 @@ claude-hr-ctl eng handoff write [--json]  |  eng handoff check [--json]
 claude-hr-ctl eng tidy audit [--changed] [--json]  |  plan [--out FILE]  |  apply FILE --approve SHA  |  undo MAP_ID
 claude-hr-ctl eng sync status | push [--work ID] [--create-pr] | pull | replay | resolve ID --take local|remote | discover ID --title T --body T
 claude-hr-ctl eng ci [--work ID] [--json]                  read the remote CI state of HEAD
-claude-hr-ctl eng review trigger [--milestone M] | packet | record ID --subject check-definition|milestone|plan --verdict approved|changes-requested|rejected [--finding ID:SEVERITY:TEXT ...]
+claude-hr-ctl eng review trigger [--milestone M] | packet | record ID --subject check-definition|milestone|plan|failed-hypotheses|conflicting-evidence --verdict approved|changes-requested|rejected [--finding ID:SEVERITY:TEXT ...] [--independent-evidence TEXT]
 claude-hr-ctl eng route KIND [--cross-component] [--json]
 claude-hr-ctl eng model observe [--source claude-code|gateway --upstream NAME] | report | qualify | compare BEFORE AFTER | exact EXPECTED RESULT
 claude-hr-ctl eng bind show | check [--json]
