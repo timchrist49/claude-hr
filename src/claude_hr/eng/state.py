@@ -546,7 +546,11 @@ def _hydrate_one(ledger, item: dict, label: str, report: HydrateReport) -> None:
     for entry in (
         item.get("hypotheses") or []
     ):  # failed approaches beyond the imported events: shown, never evidence
-        text, why = str(entry.get("text") or ""), str(entry.get("evidence") or "")
+        # the ledger stores the words with their whitespace collapsed: compare and insert the same way, and skip an entry
+        # with nothing left (state.json is untrusted: one empty entry must not undo the import of every work item)
+        text = " ".join(str(entry.get("text") or "").split())
+        why = " ".join(str(entry.get("evidence") or "").split())
         if text and why and (short(text, 400), short(why, 400)) not in have:
             ledger.hypothesis(work_id, text, why)
+            have.add((short(text, 400), short(why, 400)))
     report.created.append(work_id)

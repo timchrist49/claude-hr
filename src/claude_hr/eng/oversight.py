@@ -234,7 +234,8 @@ _ID_TOKEN = re.compile(r"[A-Z]{1,3}[0-9]{1,4}")
 
 def plan_scope_facts(loaded: Any, since: int = 0) -> dict[str, int]:
     """requirements_changed/_total, plan_revisions and new_deliverables as a loaded plan's own revision log says them.
-    `since`: count only the requirement changes of revisions after that plan revision; the number of revisions counts whole."""
+    `since`: count only the requirement changes of revisions after that plan revision, and the revisions after it (plus
+    the one it stands for)."""
     changed: set[str] = set()
     for row in list(_get(loaded, "revisions", None) or [])[
         1:
@@ -245,10 +246,12 @@ def plan_scope_facts(loaded: Any, since: int = 0) -> dict[str, int]:
         for key in ("added", "superseded", "deferred"):
             changed |= set(_ID_TOKEN.findall(str(row.get(key, ""))))
     revision = _int(_get(loaded, "revision", 0))
+    # with `since`, only the revisions after it count (the plan the work started from is one revision, as a fresh draft is)
+    counted = revision - since + 1 if 0 < since <= revision else revision
     return {
         "requirements_changed": len(changed),
         "requirements_total": len(_get(loaded, "requirements", None) or []),
-        "plan_revisions": revision,
+        "plan_revisions": counted,
         "new_deliverables": len(_get(loaded, "deliverables", None) or []) if revision <= 1 else 0,
     }
 

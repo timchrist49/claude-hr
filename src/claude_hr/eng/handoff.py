@@ -302,9 +302,20 @@ def _criteria_only(state: Any) -> list[str]:
     return sorted(out)
 
 
-def _failed_approaches(state: Any) -> list[str]:
-    out = []
+FAILED_DAYS = 14  # a finished or cancelled item's failed approaches stay in the brief this long
+FAILED_MAX = 8
+
+
+def _failed_approaches(state: Any, now: float | None = None) -> list[str]:
+    """The failed hypotheses of the open work items and of the ones finished or cancelled in the last FAILED_DAYS days,
+    newest first, at most FAILED_MAX, each capped. Old closed work does not stay in every session brief for good."""
+    import time
+
+    horizon = (time.time() if now is None else now) - FAILED_DAYS * 86400
+    found: list[tuple[float, str]] = []
     for item in _work_items(state):
+        if item.get("state") not in OPEN_STATES and _num(item.get("updated")) < horizon:
+            continue
         for row in _list(item, "hypotheses"):
             if isinstance(row, dict) and row.get("text"):
                 why = (
@@ -312,8 +323,10 @@ def _failed_approaches(state: Any) -> list[str]:
                     if row.get("evidence")
                     else ""
                 )
-                out.append(f"{item['id']}: {short(str(row['text']), 120)}{why}")
-    return out
+                at = _num(row.get("at")) or _num(item.get("updated"))
+                found.append((at, f"{item['id']}: {short(str(row['text']), 120)}{why}"))
+    found.sort(key=lambda f: f[0], reverse=True)  # stable: equal times keep the state order
+    return [text for _, text in found[:FAILED_MAX]]
 
 
 def _plan_objective(plan: Any, fallback: str = "") -> str:
@@ -585,6 +598,10 @@ def stale_reasons(
         if item.get("state") in OPEN_STATES:
             continue
         work_id = str(item["id"])
+        if (
+            work_id.isalpha() and work_id.islower()
+        ):  # a plain word ("release", "docs") is prose more often than a reference
+            continue
         if re.search(
             rf"(?<![A-Za-z0-9._-]){re.escape(work_id)}(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])", text
         ):
@@ -1005,7 +1022,8 @@ def resume_brief(
         lines.append((40, "Blockers: " + short("; ".join(problems), 300)))
     stale = stale_reasons(state, plan)
     if stale:
-        lines.append((75, "Stale handoff: " + short(stale[0], 220)))
+        # a heuristic (a sentence may name finished work in passing): it ranks below the Work line, never above it
+        lines.append((66, "Stale handoff: " + short(stale[0], 220)))
     failed = _failed_approaches(state)
     if failed:
         lines.append(
