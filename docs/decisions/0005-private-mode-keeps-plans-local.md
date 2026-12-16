@@ -20,8 +20,10 @@ because the entry file is untouched; the SessionStart hook names the private han
 ## Decision outcome
 Chosen: the third. In a private project the plans, decisions, handoff and lessons are untracked text under `.claude/hr/`, and
 they are never committed by claude-hr. Release 0.7.1 adds the transport: `migrate export` carries them into the private
-repository the person names (`--no-engineering` leaves them out) and `migrate import` puts them into a clone of the same
-repository, found by the registry of work trees (`state/eng-worktrees.json`) or named with `--engineering-map`. The tracked mode
+repository the person names, by default and for every registered work tree, client clones included (the summary lists each one
+before the confirmation, and `--no-engineering` leaves them out), and `migrate import` puts them into a clone of the same
+repository, found by the registry of work trees (`state/eng-worktrees.json`) or named with `--engineering-map`; an existing file is
+kept, except an unedited enrollment stub. The tracked mode
 stays for a repository whose plans are meant to be committed (`claude-hr-ctl eng enroll --apply`); it meets A10 and A22 and
 still passes through `docs/handoff/state.json`.
 

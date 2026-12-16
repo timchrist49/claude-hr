@@ -20,7 +20,7 @@
 | Update supply chain | 5-day cooldown on Headroom releases; Claude Code releases publish per-platform SHA-256 checksums and a detached signature (the installer verifies them); `uv` resolves from PyPI | A compromised release older than the cooldown still installs. Pin versions in regulated environments |
 | Network exposure | The proxy binds `127.0.0.1` by default; any other `headroom.host` is your explicit choice and needs Headroom's `HEADROOM_PROXY_TOKEN`. Health checks ignore `HTTP(S)_PROXY` for loopback | — |
 | Skills that pre-approve commands | `hr-status` pre-approves only an explicit list of read-only `claude-hr-ctl` verbs (a test enforces that no skill grants a wildcard over `claude-hr-ctl`, `config`, `setup`, `verify trust` or anything that writes). `claude-migrate` pre-approves nothing: its two real steps push to GitHub or write into your home folder, so each is a normal permission prompt | Pre-approval applies while the skill is active |
-| Claude state copied to a GitHub repository (`migrate`, opt-in) | Only to a repository you name, and only when it is private, not a fork, not archived, owned by the logged-in account (or an owner you allowed), empty or made by claude-migrate, and not the remote of any clone on the machine; text state only, every file scanned. See [Moving the Claude text state](#moving-the-claude-text-state-migrate) | The scanner knows common secret shapes only; notes and memory can hold private text that no scanner recognises |
+| Claude state copied to a GitHub repository (`migrate`, opt-in) | Only to a repository you name, and only when it is private, not a fork, not archived, owned by the logged-in account (or an owner you allowed), empty or made by claude-migrate, and not the remote of any clone on the machine; text state only, every file scanned; since 0.7.1 that includes the private engineering plans of every work tree claude-hr enrolled privately on this machine, client clones too, unless `--no-engineering` is passed. See [Moving the Claude text state](#moving-the-claude-text-state-migrate) | The scanner knows common secret shapes only; notes and memory can hold private text that no scanner recognises |
 | claude-hr itself (unattended self-update) | The daily job checks out the newest `vX.Y.Z` tag of the origin repository (or a branch, if `self.update_ref` names one) and reinstalls it with uv: no cooldown, no tag-signature check, no smoke test, no rollback | A compromised maintainer account, or a fork you point `CLAUDE_HR_REPO_URL` at, runs code as you within a day. Mitigate: `updates.enabled = false` or `claude-hr-ctl update --only claude headroom plugins`, install a pinned `--ref`, review any fork before using it |
 | Telemetry | claude-hr sends nothing. Headroom beacon off; Claude error reporting off; `claude.privacy = "strict"` also disables telemetry and non-essential traffic | `strict` removes flag-gated features |
 
@@ -100,7 +100,7 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   repositories, or a repository that has its own `docs/handoff/CURRENT.md`; `CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0` turns it off.
   Every later session asks git again and says so when the folder has become visible. **Limits:** `info/exclude` is a seat belt, not a lock
   (`git add -f` adds the folder, `git clean -fdx` deletes it, a fresh clone lacks it); the folder belongs to one work tree; the plans are
-  not backed up, and carried by `migrate export` only when a person runs it (0.7.1, see below); the claude-hr hook starts Python once in a git work tree it has not seen (and Python on every
+  not backed up, and carried by `migrate export` (0.7.1, on by default, only when a person runs it; see below); the claude-hr hook starts Python once in a git work tree it has not seen (and Python on every
   prompt in an enrolled one); `eng unenroll` (with or without `--purge`) deletes `.claude/hr-eng.toml` and `.claude/hr/` only after a path check (no link or junction on the way, refused in a dry run too) and only when git tracks nothing there (git that cannot answer counts as a no), leaves the exclude block alone while another work tree of the clone still has a private workspace, and deletes the ledger files only with `--purge --yes` (the `no-auto` marker stays); the recursive delete never changes the mode of what a link points at on POSIX; the ignore check is made at SessionStart and by `eng doctor`, not per prompt, so a `!` rule that reaches the repository's `.gitignore` during a session leaves the folder visible to `git add -A` until the next session starts; a refusal that may pass (git slow or missing, a locked exclude file) writes no `no-auto` marker and the next session tries again. A repository that commits `.claude/hr-eng.toml` itself is treated as a tracked project (nothing is
   excluded or enrolled by itself).
 - **Untrusted input.** The repository (state.json, plans, lessons, `.claude/hr-eng.toml`, `.git` files), GitHub issue and pull request
@@ -121,17 +121,33 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   absolute path on this machine, scanned before any truncation. A pull request or issue is adopted only when its author is the
   logged-in user or has OWNER, MEMBER or COLLABORATOR rights, and a branch recorded in state.json counts only when it is a local branch.
   The test seam `CLAUDE_HR_ENG_FIXTURE_REMOTE` (a JSON file instead of `gh`) is honoured only for a file in the system temp folder and
-  says so on stderr every time.
+  says so on stderr every time. Only GitHub **writes** (`sync push`, `replay`, `resolve`, `discover`, after the `[github] write` check)
+  pin and check the `gh` account: the first write that can read it pins it (trust on first use, one line on stderr, before the write
+  runs), and with a pin a write refuses with `BINDING_MISMATCH` when `gh` is signed in as another account or cannot say which; the way out is
+  `bind check --pin-account`, which asks first. `sync status`, `pull` and `ci` never pin, check or start `gh` for this, and a plain `bind check`
+  only reads the pin. The record is found through one repository label, `claude-hr-work`, which the tool creates (dropped without a
+  word when the token may not create labels). Release and deploy facts come only through the item's own pull request.
+  A committed `.claude/hr-eng.toml` that sets any `[tools] deny` entry refuses every delegated agent except the hr-engineering roles and
+  the read-only hr-core agents `explorer`, `log-triage` and `security-reviewer`: review that file like code. `[budget]` limits and
+  `[providers] allow` reach agents outside the plugin only when the project set them itself, and a value equal to the packaged default
+  counts as not set.
 - **Self-approval.** The baseline's `ask` rules stop a broad `Bash(claude-hr-ctl *)` allow rule from pre-approving `eng lesson
   promote`, `lesson trial` (0.7.1), `lesson share`, `lesson specialist activate`, `tidy apply`, `review record`, `pilot apply`, `pilot rollback` and
-  `check record`, and, since 0.7.1, they ask before Claude edits or writes `.claude/hr-eng.toml` (the boundary: `[providers]`, `[tools]`,
-  budgets, Fable, `[github]`), `.claude/hr/lessons/**` and `docs/lessons/**` (a tracked project whose `[layout]` moved its lessons folder is
-  not covered). Only `approved` clears a review blocker, and the newest review of a subject decides; since 0.7.1 an approval counts only when a
+  `check record`, and, since 0.7.1, `lesson specialist qualify`, `lesson curate ... --seal-legacy` and `bind check ... --pin-account` (the
+  last two as globs, so the order of the flags does not matter; a plain `lesson curate` is read-only and has no rule), and they ask before
+  Claude edits or writes `.claude/hr-eng.toml` (the boundary: `[providers]`, `[tools]`, budgets, Fable, `[github]`) and
+  `.claude/hr/lessons/**`. There is **no** rule for `docs/lessons/**`: the baseline applies to every project on the machine, and a tracked
+  lesson is reviewed as a diff in a pull request; a tracked project whose `[layout]` moved its lessons folder is not covered either. Only
+  `approved` clears a review blocker, and the newest review of a subject decides; since 0.7.1 an approval counts only when a
   reviewer, plan-reviewer or architect dispatch was observed after the item last opened, revised or resumed, or when the person gave
   `--independent-evidence`, otherwise it is stored as `self_approved` and clears nothing. A lesson is approved only with its own promotion
   record (who, when, trials and a SHA-256 of its content): the digest is a consistency check, not a signature, and whoever can both edit the
-  file and recompute the digest can forge it, so the permission prompt on those edits is what protects it. A specialist is activated only
-  from a stored qualification, which the person who ran the cases reports. `eng sync push`, `replay`, `discover` and `resolve` have no
+  file and recompute the digest can forge it, so the permission prompt on those edits is what protects it. A lesson approved under 0.7.0
+  has no digest: until a person seals it with `lesson curate --seal-legacy`, its approval is only as strong as its Log line and trials, and
+  it is listed as `approved under 0.7.0, not sealed`. A specialist is activated only
+  from a stored qualification, which the person who ran the cases reports (self-reported, not a signature); activation re-validates the whole
+  draft file (only `name`, `description`, `model` and `tools` in the front matter; tools beyond Read, Grep, Glob and LSP need
+  `--allow-tools`) and, in a privately enrolled clone, refuses unless git ignores the target. `eng sync push`, `replay`, `discover` and `resolve` have no
   managed `ask` rule, so a broad allow rule or bypass mode can pre-approve a GitHub write; `[github] write = false` refuses them. The
   precedence of the rules (deny, ask, allow) has not been run against a live Claude Code. `verify trust` and `verify enable` stay with the
   person; `eng` has no route to them. The pilot package digest is always passed out of band and checked before and again after unpacking.
@@ -150,7 +166,7 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   (3) The environment deny-list for check commands is a speed bump, not a sandbox. (4) A CI check run posted by any GitHub App with
   `checks:write` under a required name counts as that check: pin the app in branch protection. (5) A repository is bound by name, not by
   numeric ID: a renamed or transferred repository can be taken over. (6) Lesson approval lives in the lesson file (`status: approved` plus
-  a promotion record whose digest anyone who can edit the file can recompute): protect that folder with review and with the `ask` rules above. (7) E-mail addresses in objectives are not refused. (8) With a GitHub App token only
+  a promotion record whose digest anyone who can edit the file can recompute): protect that folder with review (a tracked `docs/lessons/` is reviewed as a pull request diff; the `ask` rules above cover the private folder). (7) E-mail addresses in objectives are not refused. (8) With a GitHub App token only
   `author_association` vouches for existing records. (9) A tidy journal that an agent wrote cannot be fully authenticated: undo is limited to
   tracked, unprotected, link-free files it can re-derive. (10) Markdown below a layout folder (plans, handoff, lessons, decisions) is not part of the
   fingerprint; if a build executes such Markdown (doctests, `include_str!`), changing it does not make evidence stale. (11) Edits that restore
@@ -172,17 +188,20 @@ nothing is scheduled, and the repository is never guessed. The procedure is in [
   files over `migrate.max_file_kb`, and any file named like a key, token, secret, credential, `.env*`, `.ssh` or `hosts.yml`. Every file is scanned; one that matches a secret pattern is
   withheld and listed by pattern name, never by value, and the run prints a summary before anything is pushed. Of two files whose names differ only by case or accents (Linux can hold both `Foo.md` and `foo.md`; `import` refuses such a pair on every system)
   only the first one in sorted order is exported: the other is skipped and listed as "its name differs only by case or accents from another file". The same goes for a file and a folder (a file `skills/Foo` next to a folder `skills/foo/`: a disk that ignores case cannot hold both): the files of the later one are skipped and listed.
-- **Private plans (0.7.1).** `migrate export` also reads the text files of `.claude/hr/` and `.claude/hr-eng.toml` of the work trees that
-  claude-hr itself enrolled privately on this machine (its registry `state/eng-worktrees.json`; the folder must still exist and carry the exclude
-  block), so a plan that names a client can leave the machine: only into the private repository the person named, with the same scan, caps and
-  withholding as the rest, and `--no-engineering` leaves it out. The registry keeps `origin` with credentials, query and fragment removed.
-  `migrate import` writes the plans only into a git work tree that claude-hr enrolled or the person named with `--engineering-map`, only after
-  git confirms that the private paths are ignored (it refuses when git cannot confirm, or tracks files there), never over an existing file (a
-  differing file stays, the incoming copy goes to the review folder), never through a link, and refuses a malformed index, a slug that is not 12
-  lowercase hex digits and any path that is absolute, has `..`, a drive letter, a backslash or `.git`, or is not `.claude/hr-eng.toml` or below
-  `.claude/hr/`, before it writes anything. Imported plans are text that Claude later reads as project data (the hooks label it so):
-  import only a repository you made yourself, as for the rest of `migrate`. Proposals in
-  `lessons/proposals/` travel as transport; no review path carries them to the owner in a private project.
+- **Private plans (0.7.1), on by default.** `migrate export` also reads the text files of `.claude/hr/` and `.claude/hr-eng.toml` of **every**
+  work tree that claude-hr itself enrolled privately on this machine, client clones included (its registry `state/eng-worktrees.json`; the folder
+  must still exist and carry the exclude block), so a plan that names a client can leave the machine: only into the private repository the person
+  named, with the same scan, caps and withholding as the rest. It is not opt-in: the export summary lists each work tree (name, cleaned origin,
+  file count) before the confirmation, so the person sees which plans go, and `--no-engineering` leaves them all out. The registry keeps `origin`
+  with credentials, query and fragment removed. `migrate import` writes the plans only into a git work tree that claude-hr enrolled or the person
+  named with `--engineering-map`, only after git confirms that the private paths are ignored (it refuses when git cannot confirm, or tracks files
+  there), never through a link, and refuses a malformed index, a slug that is not 12 lowercase hex digits and any path that is absolute, has `..`,
+  a drive letter, a backslash or `.git`, or is not `.claude/hr-eng.toml` or below `.claude/hr/`, before it writes anything. It creates a new file
+  exclusively and never overwrites an existing one: a differing file stays and the incoming copy goes to the review folder. The exception is an
+  unedited enrollment stub (the default `hr-eng.toml`, an empty `CURRENT.md`, the README templates), which the incoming file replaces. Imported
+  plans are text that Claude later reads as project data (the hooks label it so): import only a repository you made yourself, as for the rest of
+  `migrate`. Proposals in `lessons/proposals/` travel as transport; no review path carries them to the owner in a private project.
+  An importer older than 0.7.1 drops the plans without a word.
 - **The refusals of export**, in the order they are checked and each before anything remote changes: not a plain GitHub `OWNER/NAME`; `gh` not logged in; owner is neither the
   logged-in account nor allowed (`--allow-owner`, `migrate.allowed_owners`), or the repository is in `migrate.deny_repos`; the repository is not private (a missing field counts as not private),
   is archived, is a fork, or cannot be pushed to; the repository is the remote of any git clone found under `migrate.repo_scan_roots` (so a client repository is never chosen by
@@ -190,8 +209,8 @@ nothing is scheduled, and the repository is never guessed. The procedure is in [
   An export over `migrate.max_total_mb` is refused too. The push goes only to the named repository, from a fresh shallow clone in a temporary folder that is always deleted; the commit is
   made with a fixed identity, with hooks, signing and line-ending conversion off.
 - **Credentials and git.** git runs with the global and system configuration files ignored, without prompts, and with `gh auth git-credential` (named by the absolute path of `gh`, not looked up on `PATH`) as the only credential helper.
-  It never runs in the folder the command was started in: every git call runs in the tool's own temporary folder (or a clone inside it) with `GIT_CEILING_DIRECTORIES` set below it, so the `.git/config` of the repository you happened to start the
-  command in (a hostile `url.X.insteadOf`, `protocol.ext.allow` or `http.proxy` in an unpacked archive, say) and of a home folder kept in git is never read. The only protocol is HTTPS to the named repository
+  It never runs in the folder the command was started in: every git call of the push runs in the tool's own temporary folder (or a clone inside it) with `GIT_CEILING_DIRECTORIES` set below it, so the `.git/config` of the repository you happened to start the
+  command in (a hostile `url.X.insteadOf`, `protocol.ext.allow` or `http.proxy` in an unpacked archive, say) and of a home folder kept in git is never read. The one exception is the private plans (0.7.1): `migrate export` runs `git rev-parse` in each registered work tree, and `migrate import` runs `git rev-parse`, `git check-ignore` and `git ls-files` in an import target. These calls run in that work tree itself, so its own `.git/config` is read; they use the scrubbed environment of the engineering workflow's git helper (`gitexclude.py`, `eng/gitx.py`) with `core.fsmonitor=false`, and none of them fetches or runs repository code on purpose, but git can run a filter or driver from that clone's own configuration, as it does for any git command there. The only protocol is HTTPS to the named repository
   (`protocol.allow=never`, `protocol.https.allow=always`) and its certificate is checked (`http.sslVerify=true`, which beats a `http.sslVerify=false` in a configuration file). It does **not** beat the environment: git reads `GIT_SSL_NO_VERIFY` after its configuration and the variable wins, so the control for TLS
   verification is the strip list: the environment variables that would weaken it (`GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO` and the other `GIT_SSL_*`, `GIT_ASKPASS`,
   `SSH_ASKPASS`, `GIT_CURLOPT_*`, `GIT_ALLOW_PROTOCOL`, `GIT_TEMPLATE_DIR`, `GIT_REDIRECT_STDERR` ...) are removed from git's environment, so a machine that needs a private CA for GitHub cannot use `migrate` through these variables. The token is never printed, put in a URL, logged or written to the
