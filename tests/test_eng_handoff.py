@@ -556,7 +556,9 @@ def _two_clones(tmp_path):
     commit_all(first, "enroll")
     origin = bare_remote(tmp_path / "origin.git")
     git(first, "remote", "add", "origin", str(origin))
-    new = ctl("eng", "work", "new", "W1", "--objective", "greet", "--criterion", "it works", cwd=first)
+    new = ctl(
+        "eng", "work", "new", "W1", "--objective", "greet", "--criterion", "it works", cwd=first
+    )
     assert new.returncode == 0, new.stderr
     assert ctl("eng", "handoff", "write", cwd=first).returncode == 0
     commit_all(first, "handoff")
@@ -565,7 +567,9 @@ def _two_clones(tmp_path):
 
 
 def _listed(repo: Path) -> list[str]:
-    return [w["id"] for w in json.loads((repo / "docs/handoff/state.json").read_text("utf-8"))["work"]]
+    return [
+        w["id"] for w in json.loads((repo / "docs/handoff/state.json").read_text("utf-8"))["work"]
+    ]
 
 
 def test_handoff_write_in_a_clone_with_an_empty_ledger_keeps_the_committed_items(tmp_path):
@@ -583,7 +587,10 @@ def test_handoff_write_in_a_clone_with_an_empty_ledger_keeps_the_committed_items
     assert _listed(second) == ["W1"]
     assert "W1" in (second / "docs/handoff/CURRENT.md").read_text("utf-8")
     assert json.loads(before)["work"][0]["id"] == "W1"
-    assert [w["id"] for w in json.loads(ctl("eng", "work", "list", "--all", "--json", cwd=second).stdout)] == ["W1"]
+    assert [
+        w["id"]
+        for w in json.loads(ctl("eng", "work", "list", "--all", "--json", cwd=second).stdout)
+    ] == ["W1"]
 
 
 def test_handoff_write_refuses_to_drop_items_a_non_empty_ledger_lacks(tmp_path):
@@ -591,7 +598,9 @@ def test_handoff_write_refuses_to_drop_items_a_non_empty_ledger_lacks(tmp_path):
 
     _, second = _two_clones(tmp_path)
     other = ctl("eng", "work", "new", "W9", "--objective", "other", "--criterion", "c", cwd=second)
-    assert other.returncode == 0, other.stderr  # the ledger has work, but not W1 of the committed state.json
+    assert other.returncode == 0, (
+        other.stderr
+    )  # the ledger has work, but not W1 of the committed state.json
     before = (second / "docs/handoff/state.json").read_bytes()
     run = ctl("eng", "handoff", "write", cwd=second)
     assert run.returncode == 2 and "W1" in run.stderr and "eng recover" in run.stderr

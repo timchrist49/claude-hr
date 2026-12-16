@@ -1944,7 +1944,11 @@ def _hydrate_before_write(ctx, led) -> list[str]:
 
     shared = handoff.read_state(ctx.top, ctx.cfg.layout) or {}
     work = shared.get("work")
-    listed = [w["id"] for w in work if isinstance(w, dict) and isinstance(w.get("id"), str)] if isinstance(work, list) else []
+    listed = (
+        [w["id"] for w in work if isinstance(w, dict) and isinstance(w.get("id"), str)]
+        if isinstance(work, list)
+        else []
+    )
     if listed and not led.list_work(here_only=False):
         try:
             state.hydrate(led, shared)

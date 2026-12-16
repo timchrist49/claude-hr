@@ -1210,7 +1210,10 @@ def test_a_070_client_copy_keeps_working_through_its_promoted_by_line(tmp_path, 
     )
     lone = LessonStore(tmp_path / "lone", client="acme", user_dir=user_dir)
     got = lone.get(lid)
-    assert (got.unsealed, got.legacy) == ("", True)  # 0.7.0 wrote the promoted-by line and the share line
+    assert (got.unsealed, got.legacy) == (
+        "",
+        True,
+    )  # 0.7.0 wrote the promoted-by line and the share line
     assert lone.seal_legacy() == [(lid, "alice")]  # the promoter, not the sharer
 
 
