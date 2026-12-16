@@ -1633,6 +1633,17 @@ def review_record(args: Any) -> int:
         )
     elif "independent_evidence" in extra:
         lines.append(f"independent evidence recorded: {evidence}")
+    if (
+        args.verdict in checksmod.APPROVING
+        and extra.get("plan")
+        and not extra.get("plan_revision")
+        and "independent_evidence" not in extra
+    ):
+        lines.append(
+            f"no plan-reviewer dispatch for {extra['plan']} was seen since the last change, so this review covers no revision "
+            "of it (plan-review-due stays due): send hr-engineering:plan-reviewer to the plan and record again, or record "
+            "again with --independent-evidence TEXT"
+        )
     lines += [f"  finding {f}" for f in findings]
     if args.subject == "check-definition":
         lines.append(

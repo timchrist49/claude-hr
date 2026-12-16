@@ -1042,7 +1042,8 @@ def test_a_dispatch_for_another_plan_covers_nothing_and_neither_does_an_item_les
     with Ledger.open(top) as led:
         led.set_meta(H.FLIGHT_META, json.dumps(flight))
     assert "4 requirements" in plan_reason(top, ctx)
-    assert record(eng, top, "plan", "approved").code == 0  # independent (a dispatch was seen) ...
+    run = record(eng, top, "plan", "approved")  # independent (a dispatch was seen) ...
+    assert run.code == 0 and "no plan-reviewer dispatch for docs/plans/p.md was seen" in run.out
     assert last_review(top)["verdict"] == "approved" and last_review(top)["plan_revision"] == 0
     assert "4 requirements" in plan_reason(top, ctx)  # ... but it read none of THIS plan
     # an item-less dispatch for THIS plan at its revision 3 is what the next approval covers
@@ -1529,6 +1530,9 @@ def test_an_asked_dispatch_that_failed_counts_as_nothing(tmp_path):
 def test_a_failed_observe_in_the_flight_meta_keeps_its_flag_and_counts_nothing(tmp_path):
     top = enrolled(tmp_path / "repo", fable="authorized")
     with Ledger.open(top, create=True) as led:
+        led.new_work(
+            "W1", "ship", ["it ships"]
+        )  # before the dispatch: a meta entry counts from the item's last change on
         asked = {"role": "architect", "id": "a1", "session": "s1", "asked": True}
         H._record_flight(led, None, "dispatch", "x", asked)
         H._record_flight(led, None, "observe", "y", {"id": "a1", "failed": True, "session": "s1"})
@@ -1537,7 +1541,6 @@ def test_a_failed_observe_in_the_flight_meta_keeps_its_flag_and_counts_nothing(t
         assert (
             H.dispatch_counts(led, session_id="s1")["parallel"] == 0
         )  # a failed observe still ends the flight
-        led.new_work("W1", "ship", ["it ships"])
         assert checks.independent_dispatch_seen(led, "W1") is False
         H._record_flight(
             led, None, "observe", "z", {"id": "a1", "session": "s1"}
