@@ -26,7 +26,7 @@ they never decide.
 
 Approval is proved by the lesson's own file: `promote` writes a `promotion` record (who, when, trials, a digest of the
 procedure) and a Log line, and a file that says `status: approved` without a consistent record, or whose text changed
-after promotion, is read as a candidate (see `approval_problem`; `curate` lists it and seals lessons promoted by 0.7.0).
+after promotion, is read as a candidate (see `approval_problem`; `curate` lists it; `seal_legacy` seals lessons promoted by 0.7.0).
 A saved specialist draft is qualified by a stored record and placed only by `activate_specialist`.
 
 Hook-safe: `search` and `find_lessons` never raise. Everything else raises `EngError` with a code (`unsafe-store`,
@@ -66,7 +66,10 @@ UNPROMOTED = (
     "unpromoted approval"  # the file says approved but carries no promotion record of its own
 )
 CHANGED = "changed after promotion"  # it has one, but the procedure was edited after it was written
-FINDING_KINDS = ("duplicate", "contradiction", "stale", UNPROMOTED, CHANGED)
+LEGACY = (
+    "approved under 0.7.0, not sealed"  # still retrieved; `curate --seal-legacy` writes its record
+)
+FINDING_KINDS = ("duplicate", "contradiction", "stale", UNPROMOTED, CHANGED, LEGACY)
 SECTIONS = (
     "Symptom",
     "Failed approach",
@@ -598,6 +601,7 @@ class Lesson:
             "sections": dict(self.sections),
             "path": str(self.path) if self.path else "",
             **({"unsealed": self.unsealed} if self.unsealed else {}),
+            **({"legacy": True} if self.legacy else {}),
         }
 
 
@@ -874,6 +878,10 @@ _PROMOTER = re.compile(
 _DEMOTED = re.compile(
     r"^- \S+ (?:back to candidate|reverted to candidate|rejected:|restored from archive/)"
 )
+_STATE_LINE = re.compile(
+    r"^- \S+ (?:back to candidate|reverted to candidate|rejected:|restored from archive/"
+    r"|promoted by |shared \((?:client|shared)\) authorized by )"
+)
 
 
 def content_digest(lesson: Lesson) -> str:
@@ -893,13 +901,29 @@ def promotion_record(lesson: Lesson, who: str, stamp: str) -> dict[str, Any]:
     return {"by": who, "at": stamp, "trials": passed, "digest": content_digest(lesson)}
 
 
+def demotion_record(lesson: Lesson, stamp: str) -> dict[str, Any] | None:
+    """What an approved lesson keeps in its own file when it is demoted: the demotion and the digest of the state that was
+    demoted. Without it a hand-flipped `status: approved` would revive an old Log line once the Log had trimmed the
+    demotion line. A lesson that was never approved keeps nothing."""
+    if lesson.status != "approved" and lesson.promotion is None:
+        return None
+    return {"demoted": stamp, "digest": content_digest(lesson)}
+
+
 def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
-    """(person, stamp) of the newest Log line a 0.7.0 promote (or a share) wrote, when the person is a person."""
+    """(person, stamp) of the newest Log line a 0.7.0 promote (or a share) wrote, when the person is a person.
+
+    A line in the 0.7.1 form (`(trials passed: ...)`) is no 0.7.0 approval: 0.7.1 also writes a record, so a lesson
+    that has the line and no record had its record taken out by hand."""
     for line in reversed(lesson.sections["Log"].split("\n")):
         if _DEMOTED.match(line):
             return None  # demoted after it was promoted: the promotion no longer stands
         m = _PROMOTER.match(line)
         if m:
+            if line[m.end() :].startswith(" (trials passed"):
+                return None
+            if line.split(" ", 2)[2].startswith("promoted by") and LessonStore._gate(lesson):
+                return None  # 0.7.0 promoted only after both trials: a file whose trials say otherwise was not
             try:
                 return _person(m.group(2), "approver", "self-approval"), m.group(1)
             except EngError:
@@ -910,7 +934,9 @@ def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
 def approval_problem(lesson: Lesson) -> str:
     """ "" when the lesson may be treated as approved; else UNPROMOTED or CHANGED (it is then a candidate).
 
-    A lesson promoted by 0.7.0 has only the Log line: it is accepted (`lesson.legacy`) until `curate` seals it.
+    A lesson promoted by 0.7.0 has only the Log line: it is accepted (`lesson.legacy`) until `curate --seal-legacy` seals
+    it, and is listed meanwhile. That is the one weaker case: such a file has no digest, so its approval is only as
+    strong as that line. A record-less lesson with no such line, or with the 0.7.1 form of it, is UNPROMOTED.
     """
     if lesson.status != "approved":
         return ""
@@ -928,8 +954,8 @@ def approval_problem(lesson: Lesson) -> str:
     named = re.compile(
         r"^- \S+ (?:promoted by|shared \(\w+\) authorized by) " + re.escape(who) + r"(?: |\Z)"
     )
-    if len(log) < MAX_LOG_LINES and not any(named.match(line) for line in log):
-        return UNPROMOTED  # the record and the Log must agree (a trimmed Log, at its cap, is not held against it)
+    if not any(named.match(line) for line in log):
+        return UNPROMOTED  # the record and the Log must agree; `_log` never trims the newest promotion/demotion line
     return "" if rec.get("digest") == content_digest(lesson) else CHANGED
 
 
@@ -1490,7 +1516,6 @@ class LessonStore:
             str
         ] = []  # files the last read could not use, with the reason: a corrupt lesson never hides
         self._prefix = self.project_dir.as_posix().casefold().rstrip("/") + "/"
-        self.resealed: list[str] = []  # lessons the last curate(reseal=True) sealed
 
     # ---- reading ---------------------------------------------------------------------------------------------------
     def _root(self, where: str) -> Path | None:
@@ -1665,7 +1690,14 @@ class LessonStore:
 
     @staticmethod
     def _log(lesson: Lesson, stamp: str, text: str) -> None:
+        # The newest promotion or demotion line is the Log's proof of who approved: trimming never drops it.
+        pinned = next(
+            (ln for ln in reversed(lesson.sections["Log"].split("\n")) if _STATE_LINE.match(ln)),
+            None,
+        )
         _append(lesson, "Log", f"- {stamp} {text}", MAX_LOG_LINES)
+        if pinned and pinned not in lesson.sections["Log"].split("\n"):
+            lesson.sections["Log"] = pinned + "\n" + lesson.sections["Log"]
 
     # ---- capture ---------------------------------------------------------------------------------------------------
     def capture(
@@ -1816,7 +1848,7 @@ class LessonStore:
                 MAX_LIST_LINES,
             )
             if lesson.status == "approved":
-                lesson.status, lesson.promotion = "candidate", None
+                lesson.status, lesson.promotion = "candidate", demotion_record(lesson, stamp)
                 self._log(
                     lesson,
                     stamp,
@@ -1850,8 +1882,8 @@ class LessonStore:
         if not passed and lesson.status == "approved":
             lesson.status, lesson.promotion = (
                 "candidate",
-                None,
-            )  # a demoted lesson keeps no record to flip back on
+                demotion_record(lesson, stamp),
+            )  # a demoted lesson keeps no record to flip back on, only the fact that it was demoted
             self._log(lesson, stamp, f"back to candidate: a {case} trial failed")
         self._save(lesson)
         return lesson
@@ -1893,6 +1925,11 @@ class LessonStore:
         stamp = _stamp(now)
         lesson = self._own(id, states=("candidate", "approved"))
         if lesson.status == "approved":
+            if lesson.legacy:
+                return PromotionResult(
+                    True,
+                    f"already {LEGACY}: `claude-hr-ctl eng lesson curate --seal-legacy {lesson.id}` seals it",
+                )
             return PromotionResult(True, "already approved")
         blocked = self._gate(lesson)
         if blocked:
@@ -1955,7 +1992,7 @@ class LessonStore:
         stamp = _stamp(now)
         text = _one_line(reason, MAX_NOTE, "reason", required=True)
         lesson = self._own(id, states=("candidate", "approved"))
-        lesson.status, lesson.promotion = "rejected", None
+        lesson.status, lesson.promotion = "rejected", demotion_record(lesson, stamp)
         lesson.updated = stamp
         self._log(lesson, stamp, f"rejected: {text}")
         self._save(lesson)
@@ -2198,7 +2235,7 @@ class LessonStore:
         stamp = _stamp(now)
         text = _one_line(reason, MAX_NOTE, "reason")
         lesson = self._own(id, states=("approved",))
-        lesson.status, lesson.promotion = "candidate", None
+        lesson.status, lesson.promotion = "candidate", demotion_record(lesson, stamp)
         lesson.updated = stamp
         _append(lesson, "Trials", f"- {stamp} reset: reverted", MAX_LIST_LINES)
         self._log(lesson, stamp, "reverted to candidate" + (f": {text}" if text else ""))
@@ -2258,14 +2295,13 @@ class LessonStore:
         return copy
 
     # ---- curation --------------------------------------------------------------------------------------------------
-    def curate(self, *, now: Any = None, reseal: bool = False) -> list[Finding]:
+    def curate(self, *, now: Any = None) -> list[Finding]:
         """Flag, for a person to act on: duplicates (similar titles or the same triggers), contradictions (overlapping
         triggers with opposite directives: use and avoid, do and do not), approved lessons unused for 90 days, and
         approvals that are not backed by their own promotion record (UNPROMOTED) or were edited after it (CHANGED).
-        Nothing is changed, except with `reseal=True`: a lesson promoted by 0.7.0 (a Log line, no record) gets its record
-        from that line, sealing the content as it reads now (`self.resealed` names them). `now` defaults to the clock."""
+        A lesson promoted by 0.7.0 (a Log line, no record) is listed as LEGACY until `seal_legacy` gives it its record.
+        Writes nothing. `now` defaults to the clock."""
         when = _to_datetime(now) if now is not None else datetime.now(UTC)
-        self.resealed = self._reseal(when) if reseal else []
         live = [
             le
             for le in self._visible(include_archived=False)
@@ -2307,25 +2343,60 @@ class LessonStore:
                 )
                 findings.append(Finding("stale", [lesson.id], detail))
         for lesson in live:
-            if lesson.unsealed:
+            if lesson.legacy:
+                found = _log_promoter(lesson)
+                who = f" (its Log names {found[0]})" if found else ""
+                detail = (
+                    f"{LEGACY}{who}: it is still retrieved, but nothing but its Log line proves a person approved it; "
+                    "review it, then `claude-hr-ctl eng lesson curate --seal-legacy` (a person's act)"
+                )
+                findings.append(Finding(LEGACY, [lesson.id], detail))
+            elif lesson.unsealed:
                 fix = (
                     f"it is read as a candidate: review it, record both trials if they changed, then "
                     f"`claude-hr-ctl eng lesson promote {lesson.id} --approver NAME`"
                 )
-                what = (
-                    "its file says approved but carries no promotion record"
-                    if lesson.unsealed == UNPROMOTED
-                    else "its text was edited after it was promoted"
-                )
+                if lesson.unsealed == UNPROMOTED:
+                    what = (
+                        "its file says approved but carries no promotion record"
+                        if lesson.promotion is None
+                        else "its file says approved, but its promotion record does not hold"
+                    )
+                    if lesson.promotion is None and not _log_promoter(lesson):
+                        what += (
+                            " and its Log has no 0.7.0 'promoted by' line (approved but unprovable: a lesson promoted "
+                            "under 0.7.0 whose Log line was trimmed away looks the same, and promoting it again "
+                            "is enough, its trials are kept)"
+                        )
+                else:
+                    what = "its text was edited after it was promoted"
                 findings.append(Finding(lesson.unsealed, [lesson.id], f"{what}; {fix}"))
         order = {kind: n for n, kind in enumerate(FINDING_KINDS)}
         findings.sort(key=lambda f: (order[f.kind], f.ids))
         return findings
 
-    def _reseal(self, when: datetime) -> list[str]:
-        sealed: list[str] = []
-        for lesson in self._visible(include_archived=False):
-            if lesson.status != "approved" or not lesson.legacy or lesson.path is None:
+    def seal_legacy(self, ids: Iterable[str] = (), *, now: Any = None) -> list[tuple[str, str]]:
+        """Give the lessons approved under 0.7.0 their promotion record, written from the Log line (who and when) and
+        sealing the content as it reads now. All of them, or only `ids`. Returns (id, person the record names); a named id
+        that is not such a lesson refuses the whole call before anything is written. The caller shows who was named:
+        this is a person's decision, not housekeeping."""
+        when = _to_datetime(now) if now is not None else datetime.now(UTC)
+        legacy = [
+            le
+            for le in self._visible(include_archived=False)
+            if le.status == "approved" and le.legacy and le.path is not None
+        ]
+        wanted = list(dict.fromkeys(ids))
+        missing = [i for i in wanted if i not in {le.id for le in legacy}]
+        if missing:
+            raise EngError(
+                f"not approved under 0.7.0 and unsealed: {', '.join(missing)}",
+                code="bad-status",
+                hint="`claude-hr-ctl eng lesson curate` lists the ones that are",
+            )
+        sealed: list[tuple[str, str]] = []
+        for lesson in legacy:
+            if wanted and lesson.id not in wanted:
                 continue
             found = _log_promoter(lesson)
             if found is None:
@@ -2338,7 +2409,7 @@ class LessonStore:
                 f"sealed from the promotion by {found[0]} logged on {found[1]}",
             )
             self._save(lesson)
-            sealed.append(lesson.id)
+            sealed.append((lesson.id, found[0]))
         return sealed
 
     # ---- specialists -----------------------------------------------------------------------------------------------
@@ -2436,6 +2507,13 @@ class LessonStore:
         record["digest"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
         target = self._record_path(path)
         self._check_target(target)
+        before = self._qualification(path) or {}
+        for key in (
+            "activated",
+            "activations",
+        ):  # qualifying again never forgets where the agent was placed
+            if key in before:
+                record[key] = before[key]
         _write_bytes(
             target,
             json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
@@ -2477,9 +2555,15 @@ class LessonStore:
                     row["state"] = "changed after qualification"
                 else:
                     row["state"] = "qualified"
-                    act = rec.get("activated")
-                    if isinstance(act, dict) and act.get("to"):
-                        row["state"], row["active"] = "active", str(act["to"])
+                act = rec.get("activated")
+                if isinstance(act, dict) and act.get("to"):
+                    now_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                    row["active"] = str(act["to"])
+                    if act.get("digest", now_digest) != now_digest:
+                        # the placed agent is the text that was activated; this draft has moved on since
+                        row["state"] = "active, draft changed since activation"
+                    elif row["state"] == "qualified":
+                        row["state"] = "active"
             out.append(row)
         return out
 
@@ -2503,13 +2587,24 @@ class LessonStore:
         return literal
 
     def activate_specialist(
-        self, name: str, *, agents_dir: Any, activated_by: str, now: Any
+        self,
+        name: str,
+        *,
+        agents_dir: Any,
+        activated_by: str,
+        now: Any,
+        allow_tools: Iterable[str] = (),
+        before_write: Any = None,
     ) -> str:
         """Copy a qualified, unchanged draft into the agents folder the caller names, as `<name>.md`.
 
         Refuses unless a passing qualification record exists whose digest matches the draft as it is now, a person
-        (never Claude) is named, the tools are still ones the role may have, and the folder is a real `agents` folder
-        inside the project. Never overwrites a file. Returns the project-relative path written.
+        (never Claude) is named, the WHOLE front matter is the four keys of `render_agent_md` (a forged draft cannot
+        carry `hooks`, `permissionMode`, a second `tools` line or a second role line), the tools are still ones the role
+        may have and are read-only (Read, Grep, Glob, LSP) unless `allow_tools` names the others (the record keeps what
+        was allowed), and the folder is a real `agents` folder inside the project. `before_write(rel)` is called with
+        the target just before anything is written: the CLI uses it to refuse a target git does not ignore in a privately
+        enrolled clone (this module runs no subprocess). Never overwrites a file. Returns the project-relative path written.
         """
         stamp = _stamp(now)
         who = _person(activated_by, "activated_by", "unauthorized")
@@ -2527,16 +2622,34 @@ class LessonStore:
                 code="draft-changed",
                 hint="qualify it again as it is now",
             )
-        fields = dict(re.findall(r"^(name|model|tools): (.*)$", body.split("\n---", 1)[0], re.M))
-        role = re.search(r"^You are the (.+?) specialist\.", body, re.M)
-        if fields.get("name") != path.stem or fields.get("model") not in MODEL_FAMILIES or not role:
+        fields, role = _parse_agent_md(body, path.stem)
+        if fields["name"] != path.stem or fields["model"] not in MODEL_FAMILIES:
             raise EngError(
                 f"the draft {path.stem} is not a valid agent definition", code="bad-specialist"
             )
-        _specialist_tools(
-            fields.get("tools", "").split(", "), role.group(1)
+        tools = _specialist_tools(
+            fields["tools"].split(", "), role
         )  # not split on spaces: Bash(git status)
+        allowed = {t.strip().casefold() for t in allow_tools if t.strip()}
+        known = {t.casefold(): t for t in (*_READ_ONLY_TOOLS, *_WRITE_TOOLS)}
+        if allowed - known.keys():
+            raise EngError(
+                f"--allow-tools names {', '.join(sorted(allowed - known.keys()))}, which is not a tool a specialist may be given",
+                code="bad-specialist",
+                hint=f"one of {', '.join(known.values())}",
+            )
+        beyond = sorted({t.partition("(")[0].strip() for t in tools} - set(_READ_ONLY_TOOLS))
+        if [t for t in beyond if t.casefold() not in allowed]:
+            raise EngError(
+                f"specialist {path.stem} asks for {', '.join(beyond)}, which is more than read-only ({', '.join(_READ_ONLY_TOOLS)})",
+                code="bad-specialist",
+                hint=f"if a person means it to have them, pass --allow-tools {','.join(beyond)}; the record keeps the choice",
+            )
         dest = self._agents_folder(agents_dir) / f"{path.stem}.md"
+        if before_write is not None:
+            before_write(
+                _rel(dest, self.project_dir)
+            )  # the caller's last word: it raises to refuse
         try:
             _write_bytes(dest, body, exclusive=True)
         except FileExistsError:
@@ -2546,13 +2659,76 @@ class LessonStore:
                 hint="nothing was overwritten",
             ) from None
         rel = _rel(dest, self.project_dir)
-        rec["activated"] = {"to": rel, "by": who, "at": stamp}
+        entry = {
+            "to": rel,
+            "by": who,
+            "at": stamp,
+            "digest": rec["digest"],
+            "allow_tools": [t for t in beyond if t.casefold() in allowed],
+        }
+        earlier = rec.get("activations")
+        if not isinstance(
+            earlier, list
+        ):  # a record from before the list: its one entry is the first
+            earlier = [rec["activated"]] if isinstance(rec.get("activated"), dict) else []
+        rec["activations"] = [*earlier, entry][-20:]  # appended, never replaced
+        rec["activated"] = entry
         _write_bytes(
             self._record_path(path),
             json.dumps(rec, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
             exclusive=False,
         )
         return rel
+
+
+_AGENT_KEYS = ("name", "description", "model", "tools")
+_AGENT_LINE = re.compile(r"([^\s:][^:]*):(?: (.*))?\Z")
+_ROLE_SENTENCE = re.compile(r"\s*You are the (.+?) specialist\.", re.I)
+
+
+def _parse_agent_md(body: str, name: str) -> tuple[dict[str, str], str]:
+    """The front matter fields and the role of an agent definition, or `bad-specialist` naming what is wrong. Strict on
+    purpose: the file is copied byte for byte, so anything `render_agent_md` would not write is refused (another key, a
+    key twice, in any case, a value over several lines, a missing or second role line, a role line that is not the first
+    thing in the body)."""
+
+    def refuse(why: str) -> EngError:
+        return EngError(
+            f"the draft {name} is not a valid agent definition: {why}",
+            code="bad-specialist",
+            hint=f"only {', '.join(_AGENT_KEYS)} are allowed, one line each; save the draft again with `specialist draft --save`",
+        )
+
+    lines = body.split("\n")
+    if lines[0] != "---" or "---" not in lines[1:]:
+        raise refuse("the front matter is not between two '---' lines at the top")
+    end = lines.index("---", 1)
+    fields: dict[str, str] = {}
+    for line in lines[1:end]:
+        m = _AGENT_LINE.match(line)
+        if not m:
+            raise refuse(
+                f"{short(line, 40)!r} is not a one-line 'key: value' (a value over several lines)"
+            )
+        key = m.group(1)
+        if key.casefold() in {k.casefold() for k in fields}:
+            raise refuse(f"the key {short(key, 40)!r} appears twice")
+        if key not in _AGENT_KEYS:
+            raise refuse(f"the key {short(key, 40)!r} is not allowed")
+        fields[key] = m.group(2) or ""
+    absent = [k for k in _AGENT_KEYS if k not in fields]
+    if absent:
+        raise refuse(f"the key {', '.join(absent)} is missing")
+    rest = lines[end + 1 :]
+    roles = [ln for ln in rest if _ROLE_SENTENCE.match(ln)]
+    first = next((ln for ln in rest if ln.strip()), "")
+    if len(roles) != 1 or not _ROLE_SENTENCE.match(first):
+        raise refuse(
+            "'You are the X specialist.' must be the first line of the body, and appear once"
+        )
+    role = _ROLE_SENTENCE.match(first)
+    assert role is not None  # `first` is one of `roles`
+    return fields, role.group(1)
 
 
 def _rel(path: Path, root: Path) -> str:
