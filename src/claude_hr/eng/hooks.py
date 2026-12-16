@@ -136,13 +136,21 @@ _QUOTED = re.compile(
     r"```.*?```|`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]*’", re.S
 )
 _LEADING = re.compile(
-    r"(?:urgent|asap|hotfix|stop|wait|hold on|drop that|drop everything|before that|new priority|switch to|pause this)\b"
+    r"(?:(?:urgent|asap|hotfix|stop|wait|hold on|drop that|before that|new priority|switch to|pause this)\b"
+    r"|drop everything(?:\s+(?:and|now|else)\b|\s*:))"
 )
 # the high-precision rule that may open a child item (strict_priority_switch): one of these opens the prompt or a sentence
+# (a full stop counts only when white space follows and it is not "e.g." or "i.e."; urgent and drop everything count only
+# with a continuation that makes them a stop-work request; "switch to ... now" only when now ends the clause)
 _STRICT_LEADING = re.compile(
-    r"(?:^|[.!;\n])\s*(?:urgent\b|hotfix(?:\s*[:!,.\-–—]|\s+(?:needed|required|please|now)\b|\s*$)"
-    r"|emergency\s*(?:[:!,.\-–—]|$)|drop everything\b|stop what you(?:['’]re| are) doing\b"
-    r"|(?:production|prod)\s+(?:is\s+)?(?:down|broken)\b|switch to\b[^.!?\n]{0,80}\bnow\b)"
+    r"(?:^|(?<!e\.g)(?<!i\.e)[.!;]\s+|\n)\s*(?:"
+    r"urgent(?=[ \t]*[:!,]|\s+[-–—]+\s|\.(?:\s|$)|\s+(?:fix|issue|bug|outage|incident|please)\b)"
+    r"|hotfix(?:\s*[:!,.\-–—]|\s+(?:needed|required|please|now)\b|\s*$)"
+    r"|emergency\s*(?:[:!,.\-–—]|$)|drop everything(?:\s+(?:and|now|else)\b|\s*:)"
+    r"|stop what you(?:['’]re| are) doing\b"
+    r"|(?:production|prod)\s+(?:is\s+)?(?:down|broken)\b"
+    r"|switch to\b[^.!?\n]{0,80}\b(?:right now|now(?=[ \t]*(?:[.!;,:]|\n|$)))"
+    r")"
 )
 AUTO_CHILD_COOLDOWN = 600  # seconds between two children opened for one session
 STRICT_MAX_LINES = 3  # a longer prompt is a paste, not a request
@@ -218,13 +226,14 @@ def priority_switch(prompt: Any) -> bool:
 
 
 def strict_priority_switch(prompt: Any) -> bool:
-    """The only prompts that may open a child item: priority_switch holds, and the prompt is an explicit urgent request
-    (urgent, hotfix, emergency, drop everything, production is down, stop what you are doing, switch to ... now) at its
-    start or at the start of a sentence, is not a question (it does not end with "?"), holds no fenced code, and is short
-    (at most 3 lines and 2000 characters: a longer prompt is a paste). Quoted text never counts."""
+    """The only prompts that may open a child item: an explicit urgent request (urgent followed by a colon, comma, dash or
+    an incident word, hotfix, emergency, drop everything and/now/else, production is down, stop what you are doing,
+    switch to ... now) at the start of the prompt or of a sentence, not a slash command, not a question (it does not end
+    with "?"), no fenced code, and short (at most 3 lines and 2000 characters: a longer prompt is a paste). Quoted text
+    never counts. It does not need priority_switch to hold: a phrase after "OK." counts too."""
     if not isinstance(prompt, str) or len(prompt) > STRICT_MAX_CHARS or "```" in prompt:
         return False
-    if prompt.rstrip().endswith("?") or not priority_switch(prompt):
+    if prompt.rstrip().endswith("?") or prompt.lstrip().startswith("/"):
         return False
     if sum(1 for line in prompt.splitlines() if line.strip()) > STRICT_MAX_LINES:
         return False
@@ -399,6 +408,9 @@ _LESSON_NUDGE = (
 )
 LESSON_NUDGE_SECONDS = 3600
 _AUTO_CHILD_AT = "autochild:"  # meta key prefix: when a session last had a child opened for it
+_AUTO_CHILD_KEY = (
+    "auto_child_key"  # meta key: the random secret that keys the auto child's ID (never exported)
+)
 AUTO_CHILD_DEPTH = 3  # no automatic child below this many ancestors
 
 
@@ -440,7 +452,18 @@ def _auto_child(led, item: dict, prompt: str, session_id: str) -> tuple[str, boo
     line = _first_line(prompt)
     if item["state"] != "active" or len(led.parent_chain(item["id"])) >= AUTO_CHILD_DEPTH:
         return "", False
-    base = "AUTO-" + hashlib.sha256(" ".join(line.lower().split()).encode("utf-8")).hexdigest()[:8]
+    # keyed with a random secret of this ledger (meta, never exported): an ID published in state.json cannot confirm a
+    # guessed prompt line, and the same line in this ledger still gives the same ID in every session
+    secret = led.get_meta(_AUTO_CHILD_KEY)
+    if not secret:
+        import secrets
+
+        led.set_meta(_AUTO_CHILD_KEY, secrets.token_hex(16))
+        secret = led.get_meta(_AUTO_CHILD_KEY)
+    digest = hashlib.sha256(
+        (secret + "\0" + " ".join(line.lower().split())).encode("utf-8")
+    ).hexdigest()
+    base = "AUTO-" + digest[:8]
     if item["id"] == base or item["id"].startswith(base + "-"):
         return item["id"], False  # this very item was opened for this very request
     key = _AUTO_CHILD_AT + session_id[:128]
@@ -470,7 +493,10 @@ def _auto_child(led, item: dict, prompt: str, session_id: str) -> tuple[str, boo
         next_step=item["next_step"],
         session_id=session_id,
     )
-    led.set_meta(key, str(int(time.time())))
+    try:
+        led.set_meta(key, str(int(time.time())))
+    except Exception:  # noqa: BLE001 - the child is open: the line must say so even when the cooldown could not be kept
+        pass
     return child, True
 
 
@@ -998,10 +1024,9 @@ def _handle_prompt(payload: dict, env) -> dict | None:
     session_id = _s(payload, "session_id")
     conf = settings(env)
     on = bool(conf["nudge"])  # CLAUDE_HR_ENGINEERING__NUDGE=0 silences every reaction of this hook
-    switch = on and priority_switch(prompt)
-    strict = (
-        switch and bool(conf["auto_child"]) and bool(session_id) and strict_priority_switch(prompt)
-    )
+    hit = on and strict_priority_switch(prompt)  # an explicit request after "OK." is a switch too
+    switch = hit or (on and priority_switch(prompt))
+    strict = hit and bool(conf["auto_child"]) and bool(session_id)
     nudge = on and session_id and substantial_without_work(prompt)
     capture = on and session_id and correction_phrase(prompt)
     if not switch and not nudge and not capture:
@@ -1010,8 +1035,8 @@ def _handle_prompt(payload: dict, env) -> dict | None:
     if not switch:
         # a nudge or a capture needs the ledger read, never git (Ledger.open runs three `git rev-parse`) and never a new ledger
         led = _open_without_git(top_dir)
-        if led is None:  # no ledger yet: no item, so only the substantial-work line can apply
-            if nudge and _nudge_once_without_ledger(session_id):
+        if led is None:  # "no item" only when the ledger is proven absent
+            if nudge and _ledger_proven_absent(top_dir) and _nudge_once_without_ledger(session_id):
                 return _context("UserPromptSubmit", _NUDGE_LINE)
             return None
         with led:
@@ -1105,8 +1130,8 @@ def _child_line(parent: dict, child: str, opened: bool) -> str:
     return (
         f"claude-hr engineering: a priority switch was detected; {parent['id']} is paused with its next action kept and "
         f"{child} (auto-opened, a child of {parent['id']}) is the active item of this session. Refine it with {CTL} eng "
-        f"work revise {child}; when it is finished: {CTL} eng work finish {child}, then {CTL} eng resume {parent['id']} "
-        "--note T --next T."
+        f"work revise {child}; when it is finished or cancelled ({CTL} eng work finish {child}), {parent['id']} is "
+        f"resumed automatically with its next action kept (read {CTL} eng work reconcile {parent['id']})."
     )
 
 
@@ -1173,6 +1198,21 @@ def _linked_git_dirs(current: Path, dot: Path) -> tuple[Path, Path, str] | None:
         return current, Path(os.path.normpath(common)), gitdir.name
     except (OSError, ValueError):
         return None
+
+
+def _ledger_proven_absent(top_dir: Path) -> bool:
+    """True only when `.git` was resolved without git and the ledger file is not there; every other reason for a missing
+    ledger (an unresolvable layout, a link, a schema mismatch) is not a proof that no item is open."""
+    from .ledger import LEDGER_DIR, LEDGER_FILE, _is_link
+
+    try:
+        found = _git_dirs_without_git(top_dir)
+        if found is None:
+            return False
+        folder = found[1] / LEDGER_DIR
+        return not (_is_link(folder) or os.path.lexists(folder / LEDGER_FILE))
+    except (OSError, ValueError):
+        return False
 
 
 def _open_without_git(top_dir: Path):

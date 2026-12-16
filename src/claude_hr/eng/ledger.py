@@ -808,7 +808,9 @@ class Ledger:
             self._require_no_open_child(work_id)
             self._x("UPDATE work SET state='cancelled', updated=? WHERE id=?", (_now(), work_id))
             self._event(work_id, "cancelled", note)
-            self._sessions_to_parent(row)
+            auto = self._sessions_to_parent(row)
+        if auto:  # after the commit: the snapshot is taken outside the write lock and a failure leaves no half resume
+            self._resume_after_auto_child(*auto)
 
     def mark_locally_checked(self, work_id: str, fingerprint: str) -> None:
         with self.tx():
@@ -819,7 +821,9 @@ class Ledger:
                 "UPDATE work SET state='locally_checked', updated=? WHERE id=?", (_now(), work_id)
             )
             self._event(work_id, "locally_checked", str(fingerprint)[:64])
-            self._sessions_to_parent(row)
+            auto = self._sessions_to_parent(row)
+        if auto:
+            self._resume_after_auto_child(*auto)
 
     def parent_chain(self, work_id: str) -> list[dict]:
         """The ancestors of `work_id`, nearest first (not the item itself)."""
@@ -1862,19 +1866,21 @@ class Ledger:
         ).fetchall()
         return [r["work"] for r in rows]
 
-    def _sessions_to_parent(self, row) -> None:
+    def _sessions_to_parent(self, row) -> tuple[str, str] | None:
         """A child that is finished or cancelled hands the sessions attached to it back to its parent (when that is still
-        open), so the next prompt, checkpoint and Stop of those sessions act on the parent again."""
+        open), so the next prompt, checkpoint and Stop of those sessions act on the parent again. Returns (parent, child)
+        when the parent is paused and the child was auto-opened: the caller resumes it after its own commit."""
         parent = row["parent"]
         if not parent:
-            return
+            return None
         prow = self._x("SELECT state FROM work WHERE id=?", (parent,)).fetchone()
         if prow is None or prow["state"] not in OPEN_STATES:
-            return
+            return None
         for s in self._x("SELECT session_id FROM sessions WHERE work=?", (row["id"],)).fetchall():
             self._attach(s["session_id"], parent, "child-done")
         if prow["state"] == "paused" and row["objective"] == AUTO_OBJECTIVE:
-            self._resume_after_auto_child(parent, row["id"])
+            return parent, row["id"]
+        return None
 
     def _resume_after_auto_child(self, parent: str, child: str) -> None:
         """The hand-back of an auto-opened child: when the parent was paused only by that child's automatic opening (its
@@ -1898,7 +1904,7 @@ class Ledger:
                 note=f"{child} (auto-opened) is settled",
                 next_step=self._row(parent)["next_step"],
             )
-        except EngError:
+        except Exception:  # noqa: BLE001 - the child is settled either way; resume has its own transaction (no half resume)
             pass
 
     def set_pending_attach(self, work_id: str) -> bool:
@@ -1927,43 +1933,60 @@ class Ledger:
         """Attach `session_id` to the item set_pending_attach recorded for this work tree and delete the note; returns the
         item's ID, or "" when there is no note, it is older than `ttl` seconds, or the item is no longer open here. A note
         that is a link, is not plain JSON or names anything but an open item of this work tree attaches nothing. The note
-        is deleted only once it cannot be used (stale, unusable, closed item) or after the attach was written: a busy
-        ledger (EngError) leaves it for the next hook. The first hook of the work tree takes it, whichever session."""
+        is claimed first (renamed to <note>.claimed, which only one hook can do), deleted once it cannot be used (stale,
+        unusable, closed item) or after the attach was committed, and put back when the attach fails (a busy ledger
+        raises EngError and loses nothing). The first hook of the work tree takes it, whichever session."""
         path = pending_path(self.common, self.tree_label)
-        if not os.path.lexists(path) or not _TOKEN.match(str(session_id or "")):
+        if not os.path.lexists(path) or not _TOKEN.match(str(session_id or "")) or _is_link(path):
+            return ""
+        claim = path.with_name(path.name + ".claimed")
+        try:
+            os.replace(path, claim)  # atomic: a second hook finds no note and attaches nothing
+        except OSError:
             return ""
 
         def drop() -> None:
             try:
-                os.unlink(path)
+                os.unlink(claim)
+            except OSError:
+                pass
+
+        def restore() -> None:
+            try:
+                if os.path.lexists(path):  # a newer pick was written meanwhile: it wins
+                    drop()
+                else:
+                    os.replace(claim, path)
             except OSError:
                 pass
 
         try:
-            if _is_link(path):
+            if _is_link(claim):
+                drop()
                 return ""
-            with open(path, encoding="utf-8") as handle:
+            with open(claim, encoding="utf-8") as handle:
                 note = json.loads(handle.read(4096))
             work_id, at = str(note["work"]), int(note["at"])
         except (ValueError, KeyError, TypeError):
             drop()  # not a note: it would send every later prompt to the ledger for nothing
             return ""
         except OSError:
+            restore()
             return ""
         if not 0 <= _now() - at <= ttl or not WORK_ID.match(work_id):
             drop()
             return ""
-        with self.tx():
-            if not os.path.lexists(
-                path
-            ):  # another hook took it while this one waited for the write lock
-                return ""
-            row = self._x("SELECT state, tree FROM work WHERE id=?", (work_id,)).fetchone()
-            if row is None or row["state"] not in OPEN_STATES or row["tree"] != self.tree_label:
-                drop()
-                return ""
-            self._attach(session_id, work_id, "picked")
-        drop()  # after the commit: a failed attach leaves the note for the next hook
+        try:
+            with self.tx():
+                row = self._x("SELECT state, tree FROM work WHERE id=?", (work_id,)).fetchone()
+                if row is None or row["state"] not in OPEN_STATES or row["tree"] != self.tree_label:
+                    drop()
+                    return ""
+                self._attach(session_id, work_id, "picked")
+        except BaseException:
+            restore()  # a busy ledger or a failed commit: the next hook gets the note
+            raise
+        drop()
         return work_id
 
     # -- raw access for state.hydrate -----------------------------------------------------------------------------------
