@@ -9,8 +9,8 @@ blockers are printed), 2 refused (`eng: <reason>` on stderr).
 This module owns the core workflow: enroll, unenroll, status, resume, recover, work, check, plan, handoff and doctor. Every
 other module is imported inside the function that needs it, so `--help` is fast and works outside a repository.
 Read-only verbs (status, resume without --note, work show|list|reconcile, check status, plan show|check|authoritative,
-handoff check, doctor) open the ledger with create=False and write no file (`resume ID` only notes the pick in the
-ledger's meta table, for the session hooks).
+handoff check, doctor) open the ledger with create=False and write no file in the repository (`resume ID` writes a small
+pick note under claude-hr's state folder, eng-pending/<hash>.json, never into the ledger, for the session hooks).
 
 Readings of the contract (recorded as deviations): every verb but `enroll` and `unenroll` needs an enrolled project; `handoff write` in
 a clone without a ledger keeps the committed state.json instead of replacing it with an empty one; plan IDs ever seen
@@ -1112,7 +1112,10 @@ def _remember_pick(led, work_id: str) -> None:
         open_child = any(c["state"] in ("active", "paused") for c in led.children(work_id))
         if item["here"] and item["state"] in ("active", "paused") and not open_child:
             led.set_pending_attach(work_id)
-    except EngError:
+    except (
+        EngError,
+        OSError,
+    ):  # the pick is advice: it never fails a command that already did its work
         pass
 
 
@@ -1333,9 +1336,22 @@ def cmd_work_cancel(args) -> int:
     ctx = _ctx(args)
     with _need_ledger(ctx) as led:
         led.cancel(args.work_id, note=args.note)
+        hint = _paused_parent_hint(led, args.work_id)
     obj = {"work": args.work_id, "state": "cancelled"}
-    common.emit(args.json, obj, f"{args.work_id} cancelled")
+    common.emit(args.json, obj, [f"{args.work_id} cancelled", *hint])
     return common.EXIT_OK
+
+
+def _paused_parent_hint(led, work_id: str) -> list[str]:
+    """The one command that resumes the parent of a child that was just finished or cancelled, when the parent is still
+    paused (a person paused it with `work interrupt`: only an auto-opened child resumes it by itself); else []."""
+    try:
+        parent = led.get(work_id)["parent"]
+        if parent and led.get(parent)["state"] == "paused":
+            return [f"{parent} is still paused: {CTL} eng resume {parent} --note T --next T"]
+    except EngError:
+        pass
+    return []
 
 
 @common.guarded
@@ -1353,7 +1369,7 @@ def cmd_work_interrupt(args) -> int:
         )
         try:  # the child is the item of the session that asked: its next hook attaches it (the CLI has no session id)
             led.set_pending_attach(args.child)
-        except EngError:
+        except (EngError, OSError):  # advice only: the interruption is already committed
             pass
     lines = [
         f"{args.parent} paused (checkpoint written); its next step on resume: {args.next_step}",
@@ -1469,7 +1485,9 @@ def cmd_work_finish(args) -> int:
         result = checks.finish(
             led, args.work_id, project=ctx.cfg, triggers=triggers, findings=blocking
         )
+        hint = _paused_parent_hint(led, args.work_id) if result.ok else []
     result.warnings.extend(advice)
+    result.warnings.extend(hint)
     if note:
         result.warnings.append(note)
     # duplicate, contradicting, stale and unpromoted lessons: flags to look at, never a blocker

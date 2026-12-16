@@ -610,7 +610,8 @@ def test_the_nudge_fires_once_per_session_and_never_while_an_item_is_open(tmp_pa
     monkeypatch.setenv("CLAUDE_HR_ENGINEERING__NUDGE", "false")
     assert handle("prompt", top, prompt=prompt, session_id="s4") is None
     monkeypatch.delenv("CLAUDE_HR_ENGINEERING__NUDGE")
-    with Ledger.open(top) as led:
+    assert not list((top / ".git").glob("claude-hr-eng/*"))  # a prompt does not make a ledger (no git process)
+    with Ledger.open(top, create=True) as led:
         led.new_work("W1", "ship it", ["it ships"])
     assert handle("prompt", top, prompt=prompt, session_id="s5") is None
 

@@ -38,6 +38,7 @@ from . import fingerprint as fp
 from . import gitx
 from .errors import EngError
 from .model import (
+    AUTO_OBJECTIVE,
     CHECK_KINDS,
     DELIVERY_STAGES,
     OPEN_STATES,
@@ -50,6 +51,7 @@ from .model import (
     Criterion,
     short,
 )
+from .pending import pending_path
 
 LEDGER_DIR = "claude-hr-eng"
 LEDGER_FILE = "ledger.sqlite3"
@@ -134,16 +136,6 @@ CREATE TABLE IF NOT EXISTS sessions(
 # version -> statements that bring a ledger of version-1 up to it (forward only)
 _MIGRATIONS: dict[int, list[str]] = {}
 SYNC_STATES = ("pending", "done", "failed", "conflict")
-
-
-def pending_path(common: Path | str, tree_label: str) -> Path:
-    """The note file of a pending session attachment for one work tree of one clone (no folder is made here)."""
-    import hashlib
-
-    from .. import paths
-
-    key = f"{os.path.normcase(os.path.realpath(common))}|{tree_label}".encode()
-    return paths.state_dir() / "eng-pending" / (hashlib.sha256(key).hexdigest()[:32] + ".json")
 
 
 # ---- pure helpers -----------------------------------------------------------------------------------------------------
@@ -1881,42 +1873,97 @@ class Ledger:
             return
         for s in self._x("SELECT session_id FROM sessions WHERE work=?", (row["id"],)).fetchall():
             self._attach(s["session_id"], parent, "child-done")
+        if prow["state"] == "paused" and row["objective"] == AUTO_OBJECTIVE:
+            self._resume_after_auto_child(parent, row["id"])
 
-    def set_pending_attach(self, work_id: str) -> None:
+    def _resume_after_auto_child(self, parent: str, child: str) -> None:
+        """The hand-back of an auto-opened child: when the parent was paused only by that child's automatic opening (its
+        newest 'interrupted' event names the child) and has no other open child, it is resumed with its kept next action,
+        so the session that was handed back is not left on a paused item. A parent that a person paused (an interrupt
+        by name) stays paused: the caller prints the resume command. Never raises."""
+        try:
+            last = next(
+                (e for e in reversed(self.events(parent, limit=200)) if e["kind"] == "interrupted"),
+                None,
+            )
+            data = last["data"] if last else None
+            if (
+                not isinstance(data, dict)
+                or data.get("child") != child
+                or self._open_children(parent)
+            ):
+                return
+            self.resume(
+                parent,
+                note=f"{child} (auto-opened) is settled",
+                next_step=self._row(parent)["next_step"],
+            )
+        except EngError:
+            pass
+
+    def set_pending_attach(self, work_id: str) -> bool:
         """Remember that the session of the person who just picked `work_id` (or opened it as a hotfix) is not known here
         (the command line has no session id): the next hook of this work tree attaches its session to it
         (take_pending_attach). The note is a small file in claude-hr's state folder, not a ledger row: `eng resume ID`
-        stays read-only towards the ledger."""
+        stays read-only towards the ledger. The pick is only advice: a state folder that cannot be written (a read-only
+        CLAUDE_HR_HOME, a sandbox, a file another process holds) returns False instead of raising. An unknown ID is still
+        an EngError."""
         self._row(work_id)
         path = pending_path(self.common, self.tree_label)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(_dumps({"work": work_id, "at": _now()}), encoding="utf-8")
-        os.replace(tmp, path)
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp.write_text(_dumps({"work": work_id, "at": _now()}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+        return True
 
     def take_pending_attach(self, session_id: str, *, ttl: int = PENDING_TTL) -> str:
         """Attach `session_id` to the item set_pending_attach recorded for this work tree and delete the note; returns the
         item's ID, or "" when there is no note, it is older than `ttl` seconds, or the item is no longer open here. A note
-        that is a link, is not plain JSON or names anything but an open item of this work tree attaches nothing."""
+        that is a link, is not plain JSON or names anything but an open item of this work tree attaches nothing. The note
+        is deleted only once it cannot be used (stale, unusable, closed item) or after the attach was written: a busy
+        ledger (EngError) leaves it for the next hook. The first hook of the work tree takes it, whichever session."""
         path = pending_path(self.common, self.tree_label)
         if not os.path.lexists(path) or not _TOKEN.match(str(session_id or "")):
             return ""
+
+        def drop() -> None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
         try:
             if _is_link(path):
                 return ""
             with open(path, encoding="utf-8") as handle:
                 note = json.loads(handle.read(4096))
-            os.unlink(path)  # whoever deletes it first wins: a second hook finds nothing
             work_id, at = str(note["work"]), int(note["at"])
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
+            drop()  # not a note: it would send every later prompt to the ledger for nothing
+            return ""
+        except OSError:
             return ""
         if not 0 <= _now() - at <= ttl or not WORK_ID.match(work_id):
+            drop()
             return ""
         with self.tx():
+            if not os.path.lexists(
+                path
+            ):  # another hook took it while this one waited for the write lock
+                return ""
             row = self._x("SELECT state, tree FROM work WHERE id=?", (work_id,)).fetchone()
             if row is None or row["state"] not in OPEN_STATES or row["tree"] != self.tree_label:
+                drop()
                 return ""
             self._attach(session_id, work_id, "picked")
+        drop()  # after the commit: a failed attach leaves the note for the next hook
         return work_id
 
     # -- raw access for state.hydrate -----------------------------------------------------------------------------------
