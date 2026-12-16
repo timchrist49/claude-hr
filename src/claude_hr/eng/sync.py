@@ -18,8 +18,16 @@ How it stays correct:
   offline, it stays queued and `replay` retries the queue in order, stopping at the first `Offline`. A later operation
   for the same work item and record supersedes an earlier queued one, so a backlog writes once.
 * **Delivery facts.** The candidate commit, CI, merge, release and deployment stay five separate facts; CI and merge are
-  read from the remote (the checks of the candidate commit, the pull request), release and deploy only come from the
-  caller. Nothing is invented: no checks means `unknown`.
+  read from the remote (the checks of the candidate commit, the pull request), the release from a tag on the merge or
+  candidate commit that the base branch contains (plus the GitHub release of that tag when there is one) and the
+  deployment from the GitHub Deployments of the commit; either one falls back to what the caller already recorded and is
+  absent when nothing says. CI follows the REQUIRED checks (`required_checks_for`: the project's list, else the base
+  branch's protection): a missing, queued or running one is `pending`, a failed, cancelled, skipped or neutral one is
+  `failure`. Nothing is invented: no checks means `unknown`, and without a required list a skipped or neutral check keeps
+  CI `unknown` (it is `success` only when every reported check passed, and then says no required list was known).
+* **Finding the record.** The record is found by its marker through the search API, then by its label
+  `claude-hr-work:<id>` (put on it when it is created), then by the issue list; so a repository with thousands of issues
+  and a retry after a lost create response both find it instead of opening a second one.
 
 * **Only a maintainer's record is adopted.** A record found by marker or head branch is used only when the remote says
   a maintainer (or the account `gh` is logged in as) opened it; anyone can file an issue that carries a guessable
@@ -30,8 +38,8 @@ implements it, `MemoryStore` is the in-memory one for tests. None of this is hoo
 `claude-hr-ctl eng sync` and may raise `EngError`.
 
 Public entry points: `MARKER`, `BEGIN`, `END`, `split_managed`, `replace_managed`, `render_record`, `SyncStore`,
-`MemoryStore`, `SyncResult`, `check_binding`, `idempotency_key`, `delivery_facts`, `sync_work`, `discover`, `replay`,
-`resolve_conflict`.
+`MemoryStore`, `SyncResult`, `check_binding`, `idempotency_key`, `delivery_facts`, `required_checks_for`,
+`git_release_tags`, `work_label`, `sync_work`, `discover`, `replay`, `resolve_conflict`.
 """
 
 from __future__ import annotations
@@ -237,7 +245,9 @@ def _latest_checks(checks: Iterable[dict]) -> list[tuple[str, str, str]]:
     return rows
 
 
-def _render(work, plan, req_rows, check_rows, delivery, revision, cap_req, cap_chk) -> str:
+def _render(
+    work, plan, req_rows, check_rows, delivery, revision, cap_req, cap_chk, milestone=""
+) -> str:
     work_id = str(work.get("id"))
     lines = [
         f"**claude-hr engineering record** for work item `{_cell(work_id, 64)}` "
@@ -249,6 +259,8 @@ def _render(work, plan, req_rows, check_rows, delivery, revision, cap_req, cap_c
         f"- Objective: {_cell(work.get('objective'), 300)}",
         f"- Next action: {_cell(work.get('next_step') or work.get('next_action'), 300)}",
     ]
+    if milestone:
+        lines.append(f"- Milestone: {_cell(milestone, 60)}")
     if plan and plan.get("path"):
         rev = plan.get("revision") or plan.get("plan_revision")
         lines.append(
@@ -279,23 +291,32 @@ def _render(work, plan, req_rows, check_rows, delivery, revision, cap_req, cap_c
 
 
 def render_record(
-    work: dict, plan: dict | None, checks: list[dict], delivery: dict, revision: int
+    work: dict,
+    plan: dict | None,
+    checks: list[dict],
+    delivery: dict,
+    revision: int,
+    milestone: str = "",
 ) -> str:
     """The managed-section text for a work item: at most RECORD_LIMIT characters, deterministic, no command output.
 
-    It names the last synchronized revision, the requirement IDs with their dispositions, the latest check per criterion
-    (its name and outcome) and the delivery stages. Raises EngError `SECRET_IN_RECORD` when a value has a secret shape
+    It names the last synchronized revision, the milestone the write was authorized for (when given), the requirement IDs
+    with their dispositions, the latest check per criterion (its name and outcome) and the delivery stages. Raises EngError `SECRET_IN_RECORD` when a value has a secret shape
     (state.SECRET_PATTERNS) and `PATH_IN_RECORD` when one holds an absolute path on this machine.
     """
     _need_work_id(str(work.get("id") or ""))
     # the whole objective is scanned BEFORE any cell cuts it: a token that straddles the cut would no longer match a pattern
     _refuse_secrets(str(work.get("objective") or ""))
     _refuse_machine_paths(str(work.get("objective") or ""))
+    _refuse_secrets(milestone)
+    _refuse_machine_paths(milestone)
     req_rows = _requirements(plan)
     check_rows = _latest_checks(checks)
     text = ""
     for cap_req, cap_chk in ((80, 60), (40, 30), (15, 10), (5, 3), (0, 0)):
-        text = _render(work, plan, req_rows, check_rows, delivery, revision, cap_req, cap_chk)
+        text = _render(
+            work, plan, req_rows, check_rows, delivery, revision, cap_req, cap_chk, milestone
+        )
         if len(text) <= RECORD_LIMIT:
             break
     if (
@@ -454,6 +475,13 @@ def _payload_hash(payload: dict) -> str:
     return _sha(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
+def work_label(work_id: str) -> str:
+    """The label every record of a work item carries (`claude-hr-work:<id>`), a second way to find it. GitHub allows 50
+    characters: a longer work ID gets a digest instead (`claude-hr-work:` + 16 hex digits of the ID's sha256)."""
+    label = f"claude-hr-work:{work_id}"
+    return label if len(label) <= 50 else "claude-hr-work:" + _sha(work_id)[:16]
+
+
 def _need_branch(name: str, what: str) -> str:
     if not _BRANCH.match(name or "") or ".." in name:
         raise EngError(
@@ -567,7 +595,7 @@ def _upsert(remote: Remote, store: SyncStore, entry: dict, result: SyncResult):
     record = _get_linked(ops, link.get(target))
     if record is None:
         if target == "issue":
-            record = remote.find_issue(MARKER.format(id=work_id))
+            record = remote.find_issue(MARKER.format(id=work_id), work_label(work_id))
             _report_untrusted(remote, result, work_id, target, "carries our marker")
         elif payload.get("head"):
             record = remote.find_pr(payload["head"])
@@ -575,7 +603,7 @@ def _upsert(remote: Remote, store: SyncStore, entry: dict, result: SyncResult):
     if record is None:
         body = replace_managed("", work_id, section)
         if target == "issue":
-            record = remote.create_issue(payload["title"], body)
+            record = remote.create_issue(payload["title"], body, [work_label(work_id)])
         elif payload.get("create_pr") and payload.get("head"):
             record = remote.create_pr(
                 payload["title"], body, payload["head"], payload.get("base") or "main", True
@@ -689,12 +717,108 @@ def _drain(remote: Remote, store: SyncStore, result: SyncResult, work_id: str | 
 
 # ---- delivery -------------------------------------------------------------------------------------------------------------
 
-_DONE_OK = ("success", "skipped", "neutral")
-_BAD = ("failure", "cancelled")
+_RUNNING = ("queued", "in_progress")
 
 
 def _fact(state: str, ref: str = "", detail: str = "") -> dict[str, str]:
     return {"state": state, "ref": ref, "detail": short(detail, 200) if detail else ""}
+
+
+def required_checks_for(
+    remote: Remote, configured: Sequence[str] = (), base: str = ""
+) -> tuple[tuple[str, ...], str]:
+    """(names, source) of the checks a commit needs before CI is `success`: the project's `[github] required_checks`
+    (source "configured"), else what protection or the rulesets of `base` (the default branch when empty) require
+    (source "protection"; read through the optional `required_checks` of the remote, any failure is "unknown"), else
+    ((), "none"): then no list is known and CI cannot say a missing check is missing."""
+    names = tuple(dict.fromkeys(str(n) for n in configured if str(n)))
+    if names:
+        return names, "configured"
+    read = getattr(remote, "required_checks", None)
+    if read is not None:
+        try:
+            found = read(base)
+        except (Offline, RemoteError, ValueError):
+            found = None
+        names = tuple(dict.fromkeys(str(n) for n in found or () if str(n)))
+        if names:
+            return names, "protection"
+    return (), "none"
+
+
+def git_release_tags(top: Any, sha: str, base: str = "") -> list[str]:
+    """The tags that point at commit `sha` and are reachable from the base branch (newest version first). The base is
+    `base`, else origin's HEAD, main or master; a remote-tracking branch is preferred over the local one. [] when git
+    cannot say: a tag that the base branch does not contain is not a release of this work."""
+    from . import gitx
+
+    if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
+        return []
+    rc, out, _ = gitx.run_git(top, "tag", "--points-at", sha, "--sort=-version:refname")
+    tags = [t for t in out.decode("utf-8", "replace").splitlines() if t.strip()] if rc == 0 else []
+    if not tags:
+        return []
+    names = [base] if _BRANCH.match(base or "") else []
+    rc, out, _ = gitx.run_git(top, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0:
+        names.append(out.decode("utf-8", "replace").strip().split("/", 1)[-1])
+    names += ["main", "master"]
+    for name in names:
+        if not _BRANCH.match(name or "") or ".." in name:
+            continue
+        for ref in (f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
+            if gitx.run_git(top, "rev-parse", "--verify", "-q", ref + "^{commit}")[0] != 0:
+                continue
+            reach = gitx.run_git(top, "merge-base", "--is-ancestor", sha, ref)[0]
+            return tags if reach == 0 else []
+    return []
+
+
+def _release_fact(remote: Remote, shas: Sequence[str], tags_for: Any) -> dict[str, str] | None:
+    """The release stage: a tag on the merge or candidate commit that the base branch contains (`tagged`), and `published`
+    (or `draft`) when GitHub also has a release for it. None when there is no such tag."""
+    for sha in dict.fromkeys(s for s in shas if s):
+        try:
+            tags = tags_for(sha)
+        except Exception:  # noqa: BLE001 - git trouble means "unknown", never a failure of the sync
+            tags = []
+        if not tags:
+            continue
+        tag = tags[0]
+        detail = f"tag {tag} on {sha[:12]}"
+        read = getattr(remote, "release", None)
+        if read is None:
+            return _fact("tagged", tag, detail)
+        try:
+            found = read(tag)
+        except Offline:
+            return _fact("tagged", tag, detail + "; the GitHub release could not be checked")
+        except (RemoteError, ValueError):
+            return _fact("tagged", tag, detail)
+        if not found:
+            return _fact("tagged", tag, detail + "; no GitHub release for it")
+        state = "draft" if found.get("draft") else "published"
+        return _fact(state, str(found.get("url") or tag), detail)
+    return None
+
+
+def _deploy_fact(remote: Remote, shas: Sequence[str]) -> dict[str, str] | None:
+    """The deploy stage: the latest GitHub deployment status of the merge or candidate commit; None when unknown."""
+    read = getattr(remote, "deployment", None)
+    if read is None:
+        return None
+    for sha in dict.fromkeys(s for s in shas if s):
+        try:
+            found = read(sha)
+        except (Offline, RemoteError, ValueError):
+            continue
+        if found:
+            return _fact(
+                str(found.get("state") or "unknown"),
+                str(found.get("ref") or ""),
+                f"deployment of {sha[:12]}" + (f": {found['url']}" if found.get("url") else ""),
+            )
+    return None
 
 
 def delivery_facts(
@@ -702,13 +826,16 @@ def delivery_facts(
     pr: RemotePR | None,
     given: dict | None = None,
     required_checks: Sequence[str] = (),
+    tags_for: Any = None,
 ) -> dict[str, dict[str, str]]:
     """The delivery stages, read from the remote where they live there. Offline reads give `unknown`, never a guess.
 
-    candidate: `recorded` with the commit (the caller's, else the PR head). ci: from the checks of that commit;
-    `failure` if a required check failed, `pending` while a required one is missing, queued or in progress, `success`
-    when all required ones passed (without required checks: all checks), `unknown` with no checks. merge: from the PR
-    (`none`, `open`, `closed`, `merged`). release and deploy: only when the caller passes them.
+    candidate: `recorded` with the commit (the caller's, else the PR head). ci: from the checks of that commit and
+    `required_checks` (see `_ci_fact`; `unknown` with no checks). merge: from the PR (`none`, `open`, `closed`,
+    `merged`). release: a tag on the merge or candidate commit that the base branch contains (`tags_for(sha)` lists
+    them; `tagged`, or `published` / `draft` with a GitHub release). deploy: the latest GitHub deployment status of the
+    merge or candidate commit. Release and deploy are absent when nothing says, and keep the caller's earlier value
+    (`given`) when the remote cannot be read now.
     """
     given = dict(given or {})
     out: dict[str, dict[str, str]] = {}
@@ -742,26 +869,43 @@ def delivery_facts(
         detail = f"into {pr.base}" + (" (draft)" if pr.draft and pr.state == "open" else "")
         out["merge"] = _fact(pr.state, f"#{pr.number}", detail)
 
+    shas = [pr.merge_sha if pr is not None and pr.merged else "", sha]
+    computed = {
+        "release": _release_fact(remote, shas, tags_for) if tags_for is not None else None,
+        "deploy": _deploy_fact(remote, shas),
+    }
     for stage in ("release", "deploy"):
-        fact = given.get(stage)
-        if isinstance(fact, dict):
-            out[stage] = _fact(
-                str(fact.get("state") or "unknown"),
-                str(fact.get("ref") or ""),
-                str(fact.get("detail") or ""),
+        fact = computed[stage]
+        if fact is None and isinstance(given.get(stage), dict):
+            old = given[stage]
+            fact = _fact(
+                str(old.get("state") or "unknown"),
+                str(old.get("ref") or ""),
+                str(old.get("detail") or ""),
             )
+        if fact is not None:
+            out[stage] = fact
     return out
 
 
 def _ci_fact(sha: str, checks: list, required_checks: Sequence[str]) -> dict[str, str]:
+    """CI of one commit. With a required list (the caller's, or checks the remote marks required): a required check that
+    is missing, queued or running makes it `pending`; one that failed, was cancelled, skipped or is neutral makes it
+    `failure` (a skipped required build leaves the release open); `success` only when every one succeeded. Without a
+    list: `failure` or `pending` for what is reported, `unknown` when something was skipped or nothing was reported, and
+    `success` only when every reported check succeeded, said with the caveat that a required check that has not
+    reported would not show."""
     by_name = {c.name: c for c in checks}
     names = sorted({c.name for c in checks if c.required} | set(required_checks))
     if names:
-        failed = [n for n in names if n in by_name and by_name[n].state in _BAD]
-        waiting = [n for n in names if n not in by_name or by_name[n].state not in _DONE_OK + _BAD]
+        waiting = [n for n in names if n not in by_name or by_name[n].state in _RUNNING]
+        failed = [
+            n for n in names if n in by_name and by_name[n].state not in _RUNNING + ("success",)
+        ]
         passed = len(names) - len(failed) - len(waiting)
         if failed:
-            return _fact("failure", sha, "required check failed: " + ", ".join(failed))
+            detail = ", ".join(f"{n} ({by_name[n].state})" for n in failed)
+            return _fact("failure", sha, "required check did not pass: " + detail)
         if waiting:
             missing = [n for n in waiting if n not in by_name]
             detail = f"{passed}/{len(names)} required checks passed; waiting: " + ", ".join(waiting)
@@ -769,14 +913,18 @@ def _ci_fact(sha: str, checks: list, required_checks: Sequence[str]) -> dict[str
                 detail += " (not reported yet: " + ", ".join(missing) + ")"
             return _fact("pending", sha, detail)
         return _fact("success", sha, f"{len(names)}/{len(names)} required checks passed")
+    note = "no required checks configured ([github] required_checks)"
     if not checks:
-        return _fact("unknown", sha, "no checks reported for this commit")
-    if any(c.state in _BAD for c in checks):
-        bad = sorted(c.name for c in checks if c.state in _BAD)
+        return _fact("unknown", sha, f"no checks reported for this commit; {note}")
+    bad = sorted(c.name for c in checks if c.state in ("failure", "cancelled"))
+    if bad:
         return _fact("failure", sha, "check failed: " + ", ".join(bad))
-    if any(c.state not in _DONE_OK for c in checks):
-        return _fact("pending", sha, "checks still running")
-    return _fact("success", sha, f"{len(checks)} checks passed (none marked required)")
+    if any(c.state in _RUNNING for c in checks):
+        return _fact("pending", sha, f"checks still running; {note}")
+    odd = sorted(f"{c.name} ({c.state})" for c in checks if c.state != "success")
+    if odd:
+        return _fact("unknown", sha, f"{note}; not a success: " + ", ".join(odd))
+    return _fact("success", sha, f"{len(checks)} reported checks passed; {note}")
 
 
 # ---- entry points --------------------------------------------------------------------------------------------------------
@@ -803,6 +951,8 @@ def sync_work(
     base: str = "main",
     now: int = 0,
     required_checks: Sequence[str] = (),
+    tags_for: Any = None,
+    milestone: str = "",
 ) -> SyncResult:
     """Bring the work item's issue (and pull request, when there is or should be one) up to this revision.
 
@@ -815,7 +965,7 @@ def sync_work(
     if head:
         _need_branch(head, "head branch")
         _need_branch(base, "base branch")
-    record = render_record(work, plan, checks, delivery, revision)
+    record = render_record(work, plan, checks, delivery, revision, milestone)
     title = _title(work)
     _refuse_secrets(title, str(work.get("objective") or ""))
     _refuse_machine_paths(title, str(work.get("objective") or ""))
@@ -865,7 +1015,7 @@ def sync_work(
             pass
         if now:
             store.save_link(work_id, synced_at=int(now))
-    result.delivery = delivery_facts(remote, result.pr, delivery, required_checks)
+    result.delivery = delivery_facts(remote, result.pr, delivery, required_checks, tags_for)
     return result
 
 
