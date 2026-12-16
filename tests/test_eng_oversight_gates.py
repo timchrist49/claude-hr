@@ -1006,6 +1006,31 @@ def test_plan_review_due_reaches_finish_only_for_a_root_item_of_a_changed_plan(
     assert "plan-review-due" in root and "plan-review-due" not in child, note
 
 
+def test_the_triggers_follow_the_plan_change_not_its_size(tmp_path, monkeypatch):
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, LONG_AGO, ""), requirements=8)
+    plan_item(top)
+    ctx = plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+
+    def due():
+        with Ledger.open(top) as led:
+            found = cli_ext.due_triggers(ctx, led, led.get("W1"), "", check_definition=False)
+            return [t.name for t in found]
+
+    assert "plan-review-due" not in due()  # big, unchanged since before the item: nothing to review
+    fake_plan(monkeypatch, (1, LONG_AGO, ""), (2, TODAY, "R9 R10"), requirements=10)
+    assert "plan-review-due" in due()  # revised during the item, two IDs
+    with Ledger.open(top) as led:
+        led.event(
+            "W1",
+            "dispatch",
+            "plan-reviewer",
+            {"role": "plan-reviewer", "id": "p", "plan_revision": 2},
+        )
+    assert "plan-review-due" not in due()  # a plan reviewer read revision 2
+
+
 def test_a_plan_reviewer_dispatch_stores_the_plan_revision_it_was_sent_to(tmp_path, monkeypatch):
     top = enrolled(tmp_path / "repo")
     open_item(top)

@@ -1415,13 +1415,10 @@ def _handle_dispatch(payload: dict, env) -> dict | None:
         ) or _provider_ask(pol, env)
         data = {"role": role, "id": call_id, "session": session_id[:128]}
         if ask:
-            data["asked"] = (
-                True  # recorded, but counts only once an observe shows the person let it run
-            )
+            data["asked"] = True  # counts only once an observe shows the person let it run
         if role == "plan-reviewer":
-            data["plan_revision"] = _plan_revision(
-                top_dir, item
-            )  # which plan revision this reviewer was sent to read
+            # the plan revision this reviewer was sent to read (plan-review-due is answered per revision)
+            data["plan_revision"] = _plan_revision(top_dir, item)
         _record_flight(led, item, "dispatch", f"{role} dispatched", data)
     return _ask_or_none(ask)
 

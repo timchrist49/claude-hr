@@ -470,9 +470,8 @@ def _sync_open(args: Any, *, ledger_required: bool = True) -> _Sync:
 
         remote = GhRemote(repo, required=cfg.github_required_checks)
     origin = gitx.github_repo(ctx.top)
-    sync.check_binding(
-        remote, repo, origin
-    )  # the account is checked by _need_write: only a write pins or refuses on it
+    sync.check_binding(remote, repo, origin)
+    # the gh account is not checked here: only a write pins or refuses on it (_need_write)
     led = _C.open_ledger(ctx) if ledger_required else _ledger_if_any(ctx)
     store = LedgerSyncStore(led) if led is not None else None
     return _Sync(ctx, cfg, led, store, remote, repo, origin)
@@ -505,9 +504,8 @@ def _need_write(s: _Sync) -> None:
             hint="`sync status`, `sync pull` and `ci` still read; set write = true under [github] in "
             ".claude/hr-eng.toml (an edit reviewed like code) to let `sync push`, `replay`, `resolve` and `discover` write",
         )
-    check_account(
-        s.ctx, s.remote, s.led
-    )  # after the cheap check above: a switched-off project never starts `gh`
+    # after the cheap check above: a switched-off project never starts `gh`
+    check_account(s.ctx, s.remote, s.led)
 
 
 _WROTE = re.compile(r":(?:create|update|overwrite) #")
