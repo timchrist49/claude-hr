@@ -17,15 +17,16 @@ import time
 from pathlib import Path
 
 import pytest
-from eng_helpers import commit_all, ctl, make_repo, write
+from eng_helpers import commit_all, ctl, git, make_repo, write
 
 from claude_hr.eng import handoff as HO
 from claude_hr.eng import hooks as H
 from claude_hr.eng import plan as P
 from claude_hr.eng import project as PR
 from claude_hr.eng import state as S
+from claude_hr.eng.errors import EngError
 from claude_hr.eng.ledger import Ledger, pending_path
-from claude_hr.eng.model import CheckRecord
+from claude_hr.eng.model import AUTO_OBJECTIVE, CheckRecord
 
 PLAN_REL = "docs/plans/2026-12-13-release.md"
 URGENT = "urgent: production is down, the login page returns 500 for every customer"
@@ -143,8 +144,8 @@ def test_an_urgent_prompt_opens_a_child_and_precompact_and_stop_act_on_the_child
     assert "\n" not in text and "W is paused" in text and "auto-opened" in text
     (child,) = children(top)
     cid = child["id"]
-    assert child["objective"].startswith("auto-opened: urgent: production is down")
-    assert len(child["objective"]) <= 120 and child["state"] == "active"
+    assert child["objective"] == AUTO_OBJECTIVE and child["state"] == "active"
+    assert "production" not in child["objective"]  # a fixed label, never prompt text
     with Ledger.open(top) as led:
         parent = led.get("W")
         assert parent["state"] == "paused" and parent["next_step"] == "write the widget"
@@ -183,12 +184,15 @@ def test_a_finished_or_cancelled_child_gives_the_session_back_to_the_parent(tmp_
     fire("checkpoint", top, session_id="s1", hook_event_name="PreCompact")
     assert checkpoint_notes(top, "W") == ["PreCompact checkpoint"]
     assert checkpoint_notes(top, child["id"]) == []
-    # a Stop now judges the parent, which is paused and so cannot be called finished
-    blocked = fire("stop", top, session_id="s1", last_assistant_message="All done.")
-    assert blocked is not None and "WORK_NOT_ACTIVE" in blocked["reason"]
-    # resumed, a second urgent request opens a second child of the parent
+    # the parent was paused only by the automatic opening: it is active again with its next action, and a Stop judges it
     with Ledger.open(top) as led:
-        led.resume("W", note="back", next_step="write the widget")
+        assert led.get("W")["state"] == "active" and led.get("W")["next_step"] == "write the widget"
+        assert [e["kind"] for e in led.events("W", limit=50)].count("resumed") == 1
+        led.set_meta("autochild:s1", "0")  # the ten-minute pause between two children is over
+    blocked = fire("stop", top, session_id="s1", last_assistant_message="All done.")
+    assert blocked is not None and "WORK_NOT_ACTIVE" not in blocked["reason"]
+    assert "CRITERION_NO_CHECK" in blocked["reason"]
+    # a second urgent request opens a second child of the parent
     prompt(top, "urgent: the nightly export is corrupt, look at it now")
     assert len(children(top)) == 2
     assert current_item(top, "s1") == [c["id"] for c in children(top) if c["state"] == "active"][0]
@@ -210,41 +214,28 @@ def test_the_same_urgent_prompt_twice_in_one_session_makes_one_child(tmp_path):
         )
 
 
-def test_the_objective_is_the_first_line_without_escape_codes_in_at_most_120_characters(
-    tmp_path,
-):
-    top = work_repo(tmp_path)
-    start(top, "s1")
-    text = (
-        "urgent:\x1b[31m the \x07build\u200b is down "
-        + "x" * 300
-        + "\nsecond line must not be stored"
-    )
-    prompt(top, text)
-    (child,) = children(top)
-    objective = child["objective"]
-    assert len(objective) <= 120 and objective.startswith("auto-opened: urgent:")
-    assert all(ord(c) >= 32 and ord(c) != 0x7F for c in objective) and "\u200b" not in objective
-    assert "second line" not in objective
-
-
 @pytest.mark.parametrize(
     "first_line",
     [
+        "urgent:\x1b[31m ACME invoices for Bob Smith are wrong " + "x" * 300,
         "urgent: the key ghp_abcdefghijklmnopqrstuvwxyz0123456789 leaked",
         "urgent: C:\\Users\\someone\\app\\login.py crashes",
         "urgent: /home/someone/app/login.py crashes",
     ],
 )
-def test_a_first_line_with_a_secret_or_a_path_is_never_stored(tmp_path, first_line):
+def test_the_prompt_text_of_an_auto_child_is_never_stored_or_exported(tmp_path, first_line):
+    """C3: the objective is the fixed label; nothing of the typed line reaches the ledger file, state.json or CURRENT.md."""
     top = work_repo(tmp_path)
     start(top, "s1")
-    prompt(top, first_line + "\nmore")
+    prompt(top, first_line + "\nsecond line must not be stored")
     (child,) = children(top)
-    assert "not stored" in child["objective"] and child["objective"].startswith("auto-opened: ")
+    assert child["objective"] == AUTO_OBJECTIVE
     with Ledger.open(top) as led:
         stored = Path(led.path).read_bytes()
-    assert b"ghp_abcdefgh" not in stored and b"someone" not in stored
+        exported = json.dumps(S.export_state(led))
+    for needle in (b"ACME", b"Bob Smith", b"ghp_abcdefgh", b"someone", b"second line"):
+        assert needle not in stored and needle.decode() not in exported
+    assert AUTO_OBJECTIVE in exported
 
 
 def test_the_off_switch_only_checkpoints_and_the_default_is_on(tmp_path):
@@ -476,7 +467,10 @@ def test_reconcile_names_dependencies_and_assumptions_and_the_cli_exposes_them(t
 def test_a_start_names_a_paused_parent_whose_child_is_finished_and_the_next_command(tmp_path):
     top = work_repo(tmp_path)
     start(top, "s1")
-    prompt(top, URGENT)
+    with Ledger.open(
+        top
+    ) as led:  # a child a person opened (an automatic child resumes its parent by itself)
+        led.interrupt("W", "HOT", "fix the login", ["login works"], next_step="x", session_id="s1")
     (child,) = children(top)
     write(top, "src/login.py", "fixed = True\n")
     fire("checkpoint", top, session_id="s1", hook_event_name="SessionEnd", reason="exit")
@@ -585,7 +579,8 @@ def test_a_substantial_prompt_without_an_item_says_once_per_session_to_open_a_pl
     assert prompt(top, SUBSTANTIAL[2], session="s1") is None  # once per session
     assert prompt(top, SUBSTANTIAL[2], session="s2") is not None
     assert prompt(top, NOT_SUBSTANTIAL[2], session="s3") is None  # a question never
-    with Ledger.open(top) as led:
+    assert not list((top / ".git").glob("claude-hr-eng/*"))  # a prompt never makes a ledger
+    with Ledger.open(top, create=True) as led:
         led.new_work("W1", "ship it", ["it ships"])
     assert prompt(top, SUBSTANTIAL[2], session="s4") is None  # an open item: no line
 
@@ -713,17 +708,26 @@ def test_payload_text_never_reaches_the_ledger_or_the_handoff(tmp_path):
         "last_assistant_message": text,
         "transcript": f"user: hi\nassistant: {SENTINEL}",
         "transcript_path": f"/tmp/{SENTINEL}.jsonl",
-        "reason": "exit",
+        "reason": SENTINEL,  # SessionEnd stores a reason only when it is one of Claude Code's own
         "trigger": "auto",
         "custom_instructions": SENTINEL,
+        "tool_input": {"description": SENTINEL, "prompt": SENTINEL},
+        "agent_type": SENTINEL,
     }
     for name in ("Interrupt", "PreCompact", "SessionEnd"):
         assert fire("checkpoint", top, session_id="s1", hook_event_name=name, **extra) is None
     blocked = fire("stop", top, session_id="s1", **extra)
     assert blocked is not None and SENTINEL not in blocked["reason"]
-    prompt(
-        top, "thanks, that is fine for now", session="s1"
-    )  # a prompt that triggers nothing stores nothing
+    # prompts that trigger a reaction: a correction, a substantial request, a priority switch that opens a child
+    for line in (
+        f"No, {SENTINEL} is wrong",
+        f"{SENTINEL} " + "implement the new export of invoices for the billing module " * 2,
+        f"urgent: {SENTINEL} is broken, production is down",
+    ):
+        fire("prompt", top, prompt=line, session_id="s1", **extra)
+    with Ledger.open(top) as led:
+        assert led.children("W")  # the urgent line really opened a child
+        assert [c["objective"] for c in led.children("W")] == [AUTO_OBJECTIVE]
     with Ledger.open(top) as led:
         assert SENTINEL.encode() not in Path(led.path).read_bytes()
         dump = json.dumps(S.export_state(led))
@@ -746,3 +750,229 @@ def test_a_decision_that_names_a_path_does_not_stop_the_state_export(tmp_path):
         )  # raises EngError("absolute-path-in-state") when the decision text sits in an event
         set_decisions(top, ["Install the tool into C:\\tools\\widget2"])
         assert [d["change"] for d in led.reconcile("W")["decisions"]] == ["added", "removed"]
+
+
+# ---- fix package c: strict child rule, hook cost, pending note, hand-back ---------------------------------------------------
+
+STRICT_YES = [
+    "urgent: production is down, the login page returns 500",
+    "Urgent - the export is corrupt",
+    "hotfix needed for the login page",
+    "Hotfix: the login page returns 500",
+    "drop everything and look at the login page",
+    "production is down",
+    "Production is down, customers cannot pay",
+    "stop what you are doing",
+    "Stop what you're doing, the login page is broken",
+    "emergency: the export deletes customer rows",
+    "OK, fine. Urgent: the export is corrupt",
+    "switch to the billing bug now",
+]
+STRICT_NO = [
+    "is this urgent?",
+    "the urgent fix we did earlier broke X",
+    "explain what a hotfix is",
+    "wait, why did you delete that file?",
+    "stop",
+    "Stop adding comments",
+    "switch to the feature branch",
+    "add an emergency contact field",
+    "Emergency contacts need a new table",
+    "urgent: is production down?",
+    "```\nurgent: x\n```",
+    "ERROR 1\nERROR 2\nurgent: disk full\nERROR 4\n",
+    'he said "urgent: now" in the log',
+    "/urgent fix",
+    "I had an incident yesterday, please explain it",
+    "",
+    None,
+]
+
+
+@pytest.mark.parametrize("text", STRICT_YES)
+def test_strict_switches_are_explicit_urgent_requests(text):
+    assert H.strict_priority_switch(text) and H.priority_switch(text)
+
+
+@pytest.mark.parametrize("text", STRICT_NO)
+def test_ordinary_prompts_are_not_strict_switches(text):
+    assert not H.strict_priority_switch(text)
+
+
+def test_a_false_positive_of_the_detector_keeps_the_item_active_and_opens_no_child(tmp_path):
+    """C1: the old detector fires on these; only the 0.7.0 reaction (a checkpoint and one line) may follow."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    for text in (
+        "wait, why did you delete that file?",
+        "stop",
+        "Stop adding comments",
+        "switch to the feature branch",
+        "add an emergency contact field",
+        "the urgent fix we did earlier broke the export",
+        "ERROR a\nERROR b\nERROR c\nurgent: disk full\n",
+    ):
+        out = prompt(top, text)
+        assert out is None or "auto-opened" not in line_of(out), text
+        assert children(top) == [], text
+        assert current_item(top, "s1") == "W", text
+        with Ledger.open(top) as led:
+            assert led.get("W")["state"] == "active"
+    assert "checkpoint written for W" in line_of(prompt(top, "stop"))
+
+
+def test_at_most_one_child_per_session_every_ten_minutes_and_the_off_switches(tmp_path):
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    # NUDGE=0 turns the whole reaction off: no line, no checkpoint, no child
+    quiet = {**os.environ, "CLAUDE_HR_ENGINEERING__NUDGE": "0"}
+    assert prompt(top, URGENT, env=quiet) is None and children(top) == []
+    assert checkpoint_notes(top, "W") == []
+    assert "is paused" in line_of(prompt(top, URGENT))
+    (child,) = children(top)
+    with Ledger.open(top) as led:
+        led.cancel(child["id"], note="not needed")  # W is active again
+    text = line_of(prompt(top, "urgent: the nightly export is corrupt, look at it now"))
+    assert "checkpoint written for W" in text and len(children(top)) == 1  # inside the ten minutes
+    with Ledger.open(top) as led:
+        led.set_meta("autochild:s1", str(int(time.time()) - 601))
+    prompt(top, "urgent: the nightly export is corrupt, look at it now")
+    assert len(children(top)) == 2
+
+
+def test_an_open_child_of_another_item_or_tree_is_not_reused(tmp_path):
+    """C9: the same urgent line in a second work tree opens its own child under that tree's item."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    prompt(top, URGENT)
+    (first,) = children(top)
+    wt = tmp_path / "wt"
+    git(top, "worktree", "add", "-q", str(wt), "-b", "other")
+    with Ledger.open(wt) as led:
+        led.new_work("X", "other thing", ["x works"], next_step="go on")
+    start(wt, "s2")
+    assert current_item(wt, "s2") == "X"
+    text = line_of(prompt(wt, URGENT, session="s2"))
+    assert "X is paused" in text and "already exists" not in text
+    with Ledger.open(wt) as led:
+        (second,) = led.children("X")
+        assert second["id"] == first["id"] + "-2" and led.get("X")["state"] == "paused"
+        assert H._attached(led, "s2")["id"] == second["id"]
+        assert led.get("W")["state"] == "paused"  # tree A is untouched by tree B's prompt
+
+
+def test_an_ordinary_prompt_starts_no_git_process_and_creates_no_ledger(tmp_path, monkeypatch):
+    """C-1/C6: no `git rev-parse` for a prompt that is no priority switch, whatever it nudges."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    bare = enrolled(tmp_path / "bare")  # enrolled, no ledger yet
+    from claude_hr.eng import gitx
+
+    def no_git(*args, **kwargs):
+        raise AssertionError("a prompt started a git process")
+
+    monkeypatch.setattr(gitx, "run_git", no_git)
+    long_prompt = SUBSTANTIAL[1]
+    assert prompt(top, "what does this function do?") is None
+    assert prompt(top, "that is wrong, the date should be UTC")["systemMessage"]
+    assert prompt(top, long_prompt) is None  # an item is open: no line, and no git
+    assert "before editing" in line_of(prompt(bare, long_prompt, session="s7"))
+    assert (
+        prompt(bare, long_prompt, session="s7") is None
+    )  # once per session, with no ledger to keep the mark in
+    assert prompt(bare, "that is wrong, the date should be UTC") is None
+    with pytest.raises(
+        AssertionError
+    ):  # the control: a strict switch is allowed to run git, and here it does
+        H._open(top, create=True)
+    assert not (bare / ".git" / "claude-hr-eng").exists()
+
+
+def test_the_quiet_prompt_path_does_not_import_the_ledger(tmp_path):
+    import subprocess
+    import sys
+
+    from eng_helpers import child_env
+
+    top = work_repo(tmp_path)
+    code = (
+        "import sys; from pathlib import Path; from claude_hr.eng import hooks as H; "
+        f"H._quiet_pending(Path({str(top)!r}), 's1'); print('claude_hr.eng.ledger' in sys.modules)"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=child_env(), timeout=120
+    )
+    assert run.returncode == 0 and run.stdout.strip() == "False", run.stderr
+
+
+def test_a_pending_note_stays_when_the_ledger_is_busy_and_is_taken_by_the_next_hook(
+    tmp_path, monkeypatch
+):
+    """C-2: the note is deleted only after the attach was written."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("B2") is True and path.is_file()
+
+        def busy(self):
+            raise EngError("ledger busy", code="busy")
+
+        with monkeypatch.context() as m:
+            m.setattr(Ledger, "tx", busy)
+            H._take_pending(led, "x")  # swallowed, as in a hook
+        assert path.is_file() and led.sessions("B2") == []
+        H._take_pending(led, "x")
+        assert not path.exists() and [s["session_id"] for s in led.sessions("B2")] == ["x"]
+
+
+def test_an_unwritable_state_folder_does_not_fail_interrupt_or_resume(tmp_path):
+    """C2: the pick is advice; the command that did its work still exits 0."""
+    top = work_repo(tmp_path)
+    state = Path(os.environ["CLAUDE_HR_HOME"], "state")
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("a file, not a folder", encoding="utf-8")
+    run = ctl("eng", "resume", "W", cwd=top)  # the read form notes the pick
+    assert run.returncode == 0, run.stderr
+    run = ctl(
+        "eng", "work", "interrupt", "W", "HOT", "--objective", "fix the crash",
+        "--criterion", "no crash", "--next", "back to the widget", cwd=top,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    with Ledger.open(top) as led:
+        assert led.get("W")["state"] == "paused" and led.get("HOT")["state"] == "active"
+        assert led.set_pending_attach("HOT") is False
+
+
+def test_a_hand_back_resumes_only_a_parent_that_the_automatic_opening_paused(tmp_path):
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    prompt(top, URGENT)
+    (auto,) = children(top)
+    run = ctl("eng", "work", "cancel", auto["id"], "--note", "not needed", cwd=top)
+    assert run.returncode == 0 and "still paused" not in run.stdout, run.stderr
+    with Ledger.open(top) as led:
+        assert led.get("W")["state"] == "active" and led.get("W")["revision"] == 2
+    # a child a person opened: the parent stays paused and the one command is printed
+    with Ledger.open(top) as led:
+        led.interrupt("W", "HOT", "fix it", ["fixed"], next_step="back", session_id="s1")
+    run = ctl("eng", "work", "cancel", "HOT", "--note", "not needed", cwd=top)
+    assert run.returncode == 0, run.stderr
+    assert "W is still paused: claude-hr-ctl eng resume W --note T --next T" in run.stdout
+    with Ledger.open(top) as led:
+        assert led.get("W")["state"] == "paused"
+        assert H._attached(led, "s1", states=("active", "paused"))["id"] == "W"
+
+
+def test_a_resume_without_assumptions_ends_the_assumptions_of_the_interruption(tmp_path):
+    """C10: the newest resumed event settles the interruption even when it carries no assumption."""
+    top = work_repo(tmp_path)
+    with Ledger.open(top) as led:
+        led.interrupt(
+            "W", "HOT", "fix the crash", ["fixed"], next_step="back",
+            assumptions=["the parser is not touched"],
+        )  # fmt: skip
+    assert "Assumptions: W: the parser is not touched" in start(top, "s1")
+    with Ledger.open(top) as led:
+        led.mark_locally_checked("HOT", "fp")
+        led.resume("W", note="back", next_step="go on")
+    assert "Assumptions" not in start(top, "s2")

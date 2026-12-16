@@ -30,6 +30,9 @@ OUTCOMES = ("passed", "failed", "could_not_run", "interrupted", "tree_changed", 
 DISPOSITIONS = ("open", "in-progress", "done", "deferred", "superseded", "dropped")
 PLAN_STATUSES = ("draft", "approved", "in-progress", "done", "abandoned")
 
+# The objective of an item the prompt hook opened for a typed priority switch: a fixed label, never prompt text (an
+# objective is exported to the tracked state.json, CURRENT.md and the GitHub issue). It also marks the item as auto-opened.
+AUTO_OBJECTIVE = "auto-opened: priority switch"
 WORK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # Requirement and deliverable IDs: one to three capitals and a number (D1, R12, S3). Stable for the life of a plan.
 REQ_ID = re.compile(r"[A-Z]{1,3}[0-9]{1,4}\Z")

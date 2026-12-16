@@ -15,12 +15,17 @@ Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check
   lessons that fire on those paths or on the item's words are named, at most three lines of ID and title. One more line
   names a binding mismatch (origin against [github] repo, the provider class of the route against [providers] allow),
   from facts read without git and network; nothing stops the session.
-* prompt (UserPromptSubmit): a typed priority switch in a session whose item is active opens a linked child (objective:
-  "auto-opened: " and the first line of the prompt, 120 characters in all; the criterion is generic), pauses the item with
-  its next action kept, attaches the session to the child (so PreCompact, Interrupt and Stop act on it) and adds one
-  line; CLAUDE_HR_ENGINEERING__AUTO_CHILD=0 turns the child off (the item is then only checkpointed and the line asks
-  the model to run `eng work interrupt`). A finished or cancelled child hands its sessions back to the parent
-  (Ledger.cancel, mark_locally_checked). The substantial-work nudge (no open item here) adds one line once per session;
+* prompt (UserPromptSubmit): a typed priority switch is a checkpoint of the session's item plus one line that asks the
+  model to run `eng work interrupt`. Only an explicit urgent request (strict_priority_switch: urgent, hotfix, emergency,
+  drop everything, production is down, stop what you are doing, switch to ... now, at the start of the prompt or of a
+  sentence; not a question, not a paste of more than three lines, at most one per session every ten minutes) in a session
+  whose item is active opens a linked child instead (objective: the fixed label model.AUTO_OBJECTIVE, never prompt text;
+  the criterion is generic), pauses the item with its next action kept, attaches the session to the child (so
+  PreCompact, Interrupt and Stop act on it) and adds one line; CLAUDE_HR_ENGINEERING__AUTO_CHILD=0 turns the child off
+  and CLAUDE_HR_ENGINEERING__NUDGE=0 turns the whole priority-switch reaction off. A finished or cancelled child hands
+  its sessions back to the parent (Ledger.cancel, mark_locally_checked) and resumes a parent that only that automatic
+  opening paused. An ordinary prompt starts no git process and does not open the ledger (a nudge or a capture opens it
+  without git); only a priority switch does. The substantial-work nudge (no open item here) adds one line once per session;
   a correction phrase ("no,", "wrong", "that's not what", "you forgot", "still failing") adds one systemMessage line that
   suggests /hr-engineering:eng-lesson, at most once an hour per session. The detectors are the pure functions
   priority_switch, substantial_without_work and correction_phrase. A pick made with `eng resume ID` (or the child of
@@ -131,8 +136,17 @@ _QUOTED = re.compile(
     r"```.*?```|`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]*’", re.S
 )
 _LEADING = re.compile(
-    r"(?:urgent|asap|hotfix|stop|wait|hold on|drop that|before that|new priority|switch to|pause this)\b"
+    r"(?:urgent|asap|hotfix|stop|wait|hold on|drop that|drop everything|before that|new priority|switch to|pause this)\b"
 )
+# the high-precision rule that may open a child item (strict_priority_switch): one of these opens the prompt or a sentence
+_STRICT_LEADING = re.compile(
+    r"(?:^|[.!;\n])\s*(?:urgent\b|hotfix(?:\s*[:!,.\-–—]|\s+(?:needed|required|please|now)\b|\s*$)"
+    r"|emergency\s*(?:[:!,.\-–—]|$)|drop everything\b|stop what you(?:['’]re| are) doing\b"
+    r"|(?:production|prod)\s+(?:is\s+)?(?:down|broken)\b|switch to\b[^.!?\n]{0,80}\bnow\b)"
+)
+AUTO_CHILD_COOLDOWN = 600  # seconds between two children opened for one session
+STRICT_MAX_LINES = 3  # a longer prompt is a paste, not a request
+STRICT_MAX_CHARS = 2000
 _ALARM = re.compile(
     r"\b(?:urgent|asap|hotfix|emergency|incident)\b|\bprod(?:uction)?\s+(?:is|down|broken)\b"
 )
@@ -201,6 +215,21 @@ def priority_switch(prompt: Any) -> bool:
     if _is_question(head):
         return False
     return bool(_ALARM.search(_unquoted(head).lower()))
+
+
+def strict_priority_switch(prompt: Any) -> bool:
+    """The only prompts that may open a child item: priority_switch holds, and the prompt is an explicit urgent request
+    (urgent, hotfix, emergency, drop everything, production is down, stop what you are doing, switch to ... now) at its
+    start or at the start of a sentence, is not a question (it does not end with "?"), holds no fenced code, and is short
+    (at most 3 lines and 2000 characters: a longer prompt is a paste). Quoted text never counts."""
+    if not isinstance(prompt, str) or len(prompt) > STRICT_MAX_CHARS or "```" in prompt:
+        return False
+    if prompt.rstrip().endswith("?") or not priority_switch(prompt):
+        return False
+    if sum(1 for line in prompt.splitlines() if line.strip()) > STRICT_MAX_LINES:
+        return False
+    lead = _unquoted(prompt[:PROMPT_WINDOW]).lower().lstrip("*_>#-–—:.,!¡ \t\r\n")
+    return bool(_STRICT_LEADING.search(lead))
 
 
 def substantial_without_work(prompt: Any) -> bool:
@@ -349,7 +378,9 @@ def _quiet_pending(top_dir: Path, session_id: str) -> None:
     if not session_id:
         return
     try:
-        from .ledger import pending_path
+        from .pending import (
+            pending_path,
+        )  # not .ledger: that imports fingerprint, git and the model
 
         found = _git_dirs_without_git(top_dir)
         if found is None or not os.path.lexists(pending_path(found[1], found[2])):
@@ -367,9 +398,8 @@ _LESSON_NUDGE = (
     "lessonnudge:"  # meta key prefix: when a session was last offered the lesson capture
 )
 LESSON_NUDGE_SECONDS = 3600
+_AUTO_CHILD_AT = "autochild:"  # meta key prefix: when a session last had a child opened for it
 AUTO_CHILD_DEPTH = 3  # no automatic child below this many ancestors
-OBJECTIVE_LIMIT = 120
-AUTO_MARK = "auto-opened: "
 
 
 def _lesson_due(led, session_id: str) -> bool:
@@ -388,7 +418,7 @@ def _lesson_due(led, session_id: str) -> bool:
 
 def _first_line(prompt: str) -> str:
     """The first non-empty line of a prompt: control characters and invisible format characters dropped, white space
-    folded, at most 400 characters."""
+    folded, at most 400 characters. Only its hash is used (the child's ID): the text itself is never stored."""
     for raw in prompt[:_TEXT_CAP].splitlines():
         text = _short(raw, 400)
         if text:
@@ -396,51 +426,51 @@ def _first_line(prompt: str) -> str:
     return ""
 
 
-def _auto_objective(line: str) -> str:
-    """ "auto-opened: <first line>" in at most OBJECTIVE_LIMIT characters; a first line that holds a secret shape or a
-    machine path is not stored at all (a work item is exported to the shared state and the brief)."""
-    from .state import has_absolute_path, scan_secrets
-
-    if not line or scan_secrets(line) or has_absolute_path(line):
-        return (
-            AUTO_MARK + "urgent request (its first line is not stored: it holds a secret or a path)"
-        )
-    return _short(AUTO_MARK + line, OBJECTIVE_LIMIT)
-
-
 def _auto_child(led, item: dict, prompt: str, session_id: str) -> tuple[str, bool]:
-    """(child ID, opened now) for a typed priority switch in a session whose item is active: the item is paused with its
-    next action kept, a linked child is opened and the session attached to it (one transaction). The same urgent text again
-    finds the child that is still open and opens nothing. ("", False) when no child can be opened (the item is not active,
-    too many levels, a refusal): the caller falls back to the checkpoint and the line."""
+    """(child ID, opened now) for an explicit urgent request (strict_priority_switch) in a session whose item is active:
+    the item is paused with its next action kept, a linked child is opened and the session attached to it (one
+    transaction). The objective is the fixed label AUTO_OBJECTIVE, never prompt text (an objective reaches the tracked
+    state.json, CURRENT.md and the GitHub issue). The same urgent text again finds the child that is still open and opens
+    nothing. ("", False) when no child can be opened (the item is not active, too many levels, a child was opened for this
+    session within AUTO_CHILD_COOLDOWN seconds, a refusal): the caller falls back to the checkpoint and the line."""
     import hashlib
 
+    from .model import AUTO_OBJECTIVE
+
     line = _first_line(prompt)
-    objective = _auto_objective(line)
     if item["state"] != "active" or len(led.parent_chain(item["id"])) >= AUTO_CHILD_DEPTH:
         return "", False
-    if item["objective"] == objective:
-        return item["id"], False  # this very item was opened for this very request
     base = "AUTO-" + hashlib.sha256(" ".join(line.lower().split()).encode("utf-8")).hexdigest()[:8]
+    if item["id"] == base or item["id"].startswith(base + "-"):
+        return item["id"], False  # this very item was opened for this very request
+    key = _AUTO_CHILD_AT + session_id[:128]
+    try:
+        last = int(led.get_meta(key) or 0)
+    except ValueError:
+        last = 0
+    if 0 <= int(time.time()) - last < AUTO_CHILD_COOLDOWN:
+        return "", False
     for n in range(1, 6):
         child = base if n == 1 else f"{base}-{n}"
         try:
             known = led.get(child)
         except EngError:
             break  # an unused ID
-        if known["state"] in _OPEN:
+        if known["state"] in _OPEN and known["here"] and known["parent"] == item["id"]:
             led.attach_session(session_id, child, "auto-child")
             return child, False
+        # closed, or the child of another item or work tree: try the next suffix
     else:
         return "", False
     led.interrupt(
         item["id"],
         child,
-        objective,
+        AUTO_OBJECTIVE,
         ["The urgent request is resolved and checked (opened from a typed priority switch)"],
         next_step=item["next_step"],
         session_id=session_id,
     )
+    led.set_meta(key, str(int(time.time())))
     return child, True
 
 
@@ -890,6 +920,8 @@ def _assumption_line(led, leaf: dict) -> str:
                 notes = [_withheld(_short(a, 100)) for a in data.get("assumptions") or []]
                 if notes:
                     parts.append(f"{work_id}: " + "; ".join(notes[:3]))
+                # the newest resume settles the interruption, with or without assumptions of its own
+                if notes or ev["kind"] == "resumed":
                     break
     return ("Assumptions: " + _short(" | ".join(parts), 300)) if parts else ""
 
@@ -961,13 +993,27 @@ def _handle_prompt(payload: dict, env) -> dict | None:
     if top_dir is None:
         return None
     session_id = _s(payload, "session_id")
-    switch = priority_switch(prompt)
     conf = settings(env)
-    nudge = bool(conf["nudge"]) and session_id and substantial_without_work(prompt)
-    capture = bool(conf["nudge"]) and session_id and correction_phrase(prompt)
+    on = bool(conf["nudge"])  # CLAUDE_HR_ENGINEERING__NUDGE=0 silences every reaction of this hook
+    switch = on and priority_switch(prompt)
+    strict = (
+        switch and bool(conf["auto_child"]) and bool(session_id) and strict_priority_switch(prompt)
+    )
+    nudge = on and session_id and substantial_without_work(prompt)
+    capture = on and session_id and correction_phrase(prompt)
     if not switch and not nudge and not capture:
         _quiet_pending(top_dir, session_id)
         return None
+    if not switch:
+        # a nudge or a capture needs the ledger read, never git (Ledger.open runs three `git rev-parse`) and never a new ledger
+        led = _open_without_git(top_dir)
+        if led is None:  # no ledger yet: no item, so only the substantial-work line can apply
+            if nudge and _nudge_once_without_ledger(session_id):
+                return _context("UserPromptSubmit", _NUDGE_LINE)
+            return None
+        with led:
+            _take_pending(led, session_id)
+            return _capture_line(led, session_id, nudge, capture, led.list_work(states=_OPEN))
     with _open(top_dir, create=True) as led:
         _take_pending(led, session_id)
         open_here = led.list_work(states=_OPEN)
@@ -981,7 +1027,7 @@ def _handle_prompt(payload: dict, env) -> dict | None:
                     "--criterion ... --next T."
                 )
                 return _context("UserPromptSubmit", line)
-            if conf["auto_child"] and session_id:
+            if strict:
                 try:
                     child, opened = _auto_child(led, item, prompt, session_id)
                 except Exception:  # noqa: BLE001 - busy or refused: the checkpoint and the line below still help
@@ -998,27 +1044,52 @@ def _handle_prompt(payload: dict, env) -> dict | None:
                 f"with {CTL} eng work interrupt {item['id']} CHILD --objective T --criterion ... --next T."
             )
             return _context("UserPromptSubmit", line)
-        if nudge and not open_here:
-            key = "nudge:" + session_id[:128]
-            if led.get_meta(key):
-                return None
-            try:
-                led.set_meta(key, str(int(time.time())))
-            except Exception:  # noqa: BLE001 - could not remember it: stay silent rather than repeat
-                return None
-            line = (
-                "claude-hr engineering: no active work item, and this request looks substantial: before editing, open a "
-                f"plan ({CTL} eng plan new) and a work item ({CTL} eng work new)."
-            )
-            return _context("UserPromptSubmit", line)
-        if capture and open_here:
-            item = _session_item(led, session_id)
-            if item is not None and _lesson_due(led, session_id):
-                ref = f"work {item['id']} revision {item['revision']}"
-                return {
-                    "systemMessage": "claude-hr engineering: that reads like a correction. If it taught something that "
-                    f"can recur, capture it with /hr-engineering:eng-lesson (evidence: {ref}, this correction)."
-                }
+        return _capture_line(led, session_id, nudge, capture, open_here)
+
+
+_NUDGE_LINE = (
+    "claude-hr engineering: no active work item, and this request looks substantial: before editing, open a plan "
+    f"({CTL} eng plan new) and a work item ({CTL} eng work new)."
+)
+
+
+def _nudge_once_without_ledger(session_id: str) -> bool:
+    """True the first time this session asks, in a work tree that has no ledger yet (so no item and no meta row to keep the
+    once-per-session mark in): a small marker file in claude-hr's state folder. Fail-open: False when it cannot be made."""
+    try:
+        import hashlib
+
+        from .. import paths
+
+        folder = paths.state_dir() / "eng-nudge"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker = folder / hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        return True
+    except OSError:
+        return False
+
+
+def _capture_line(led, session_id: str, nudge, capture, open_here: list) -> dict | None:
+    """The substantial-work line (no open item here, once per session) or the correction line (an item is open, at most
+    hourly per session); None when neither applies. Writes only meta rows."""
+    if nudge and not open_here:
+        key = "nudge:" + session_id[:128]
+        if led.get_meta(key):
+            return None
+        try:
+            led.set_meta(key, str(int(time.time())))
+        except Exception:  # noqa: BLE001 - could not remember it: stay silent rather than repeat
+            return None
+        return _context("UserPromptSubmit", _NUDGE_LINE)
+    if capture and open_here:
+        item = _session_item(led, session_id)
+        if item is not None and _lesson_due(led, session_id):
+            ref = f"work {item['id']} revision {item['revision']}"
+            return {
+                "systemMessage": "claude-hr engineering: that reads like a correction. If it taught something that "
+                f"can recur, capture it with /hr-engineering:eng-lesson (evidence: {ref}, this correction)."
+            }
     return None
 
 
@@ -1130,6 +1201,20 @@ def _open_without_git(top_dir: Path):
         raise
 
 
+# the reasons Claude Code sends with SessionEnd (anything else is dropped, not stored)
+_END_REASONS = frozenset(
+    {
+        "clear",
+        "resume",
+        "logout",
+        "prompt_input_exit",
+        "bypass_permissions_disabled",
+        "other",
+        "exit",
+    }
+)
+
+
 def _handle_checkpoint(payload: dict, env) -> None:
     top_dir = _enrolled(payload, env)
     if top_dir is None:
@@ -1143,7 +1228,10 @@ def _handle_checkpoint(payload: dict, env) -> None:
         with led:
             item = _session_item(led, session_id)
             if item is not None:
-                reason = _short(_s(payload, "reason"), 60)
+                raw = _s(payload, "reason")
+                reason = (
+                    raw if raw in _END_REASONS else ""
+                )  # a fixed set: payload text is never stored
                 led.event(
                     item["id"],
                     "session_end",
