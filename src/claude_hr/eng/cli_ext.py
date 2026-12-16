@@ -74,14 +74,16 @@ def _json_parent() -> argparse.ArgumentParser:
 
 def _group(sub: Any, name: str, text: str) -> Any:
     """A command group: `eng NAME COMMAND`. A missing COMMAND is a usage error (exit 2)."""
-    parser = sub.add_parser(name, help=text, description=text)
+    parser = sub.add_parser(name, help=text, description=text, allow_abbrev=False)
     inner = parser.add_subparsers(dest=f"{name}_command", metavar="COMMAND")
     inner.required = True
     return inner
 
 
 def _leaf(inner: Any, name: str, fn: Any, text: str) -> argparse.ArgumentParser:
-    parser = inner.add_parser(name, help=text, description=text, parents=[_json_parent()])
+    parser = inner.add_parser(
+        name, help=text, description=text, parents=[_json_parent()], allow_abbrev=False
+    )
     parser.set_defaults(fn=_C.guarded(fn))
     return parser
 
@@ -1404,12 +1406,13 @@ def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
 
 
 def _plan_review_reason(ctx: Any, led: Any, item: dict | None) -> str:
-    """Why `item`'s own plan needs a plan review now, or "". Only a plan this item links, and only one CREATED or REVISED
-    after the revision that an independent plan review (a plan-reviewer dispatch or an approving `plan` review, either names
-    the revision it read) or the item's start covered: a plan that did not change since is never a standing condition of the
-    item. Due: a plan of at least PLAN_REVIEW_REQUIREMENTS requirements no review has read, or revisions that changed at least
-    two requirement IDs since. The revisions dated before the day the item was opened are the start (a date that cannot be read
-    counts as before it: no review is demanded on a guess)."""
+    """Why `item`'s own plan needs a plan review now, or "". Only a plan this item links. A review COVERS a revision only when it
+    is an approving, independent `plan` review of this plan that names the revision its reviewer read (a plan-reviewer
+    dispatch alone covers nothing: it only makes a later approval independent). Due: the newest plan review does not approve
+    (rejected, changes-requested); or a plan of at least PLAN_REVIEW_REQUIREMENTS requirements that no covering review has
+    read, whatever its age; or revisions that changed at least two requirement IDs since the covered revision. The day the
+    item was opened limits only which requirement CHANGES count (the revisions dated before it are the start; a date that
+    cannot be read counts as before it: no review is demanded on a guess)."""
     rel = str((item or {}).get("plan") or "")
     if not rel or led is None or item is None:
         return ""
@@ -1433,13 +1436,21 @@ def _plan_review_reason(ctx: Any, led: Any, item: dict | None) -> str:
             when = None
         if text.isdigit() and (when is None or when < opened):
             start = max(start, int(text))
-    since = max(start, checksmod.plan_reviewed_revision(led, item["id"]))
+    verdict = checksmod.plan_review_verdict_open(led, item["id"], rel)
+    if verdict:
+        return (
+            f"the newest plan review of this plan says {verdict}: it needs an approving plan review"
+        )
+    covered = checksmod.plan_reviewed_revision(
+        led, item["id"], rel, revision=loaded.revision, revisions=loaded.revisions
+    )
+    total = len(loaded.requirements)
+    if covered == 0 and total >= oversight.PLAN_REVIEW_REQUIREMENTS:
+        return f"the plan has {total} requirements and no plan review has read it"
+    since = max(start, covered)
     if loaded.revision <= since:
         return ""
-    total = len(loaded.requirements)
     changed = oversight.plan_scope_facts(loaded, since)["requirements_changed"]
-    if since == 0 and total >= oversight.PLAN_REVIEW_REQUIREMENTS:
-        return f"the plan has {total} requirements and no plan review has read it"
     if changed >= 2:
         return f"{changed} requirement IDs changed after plan revision {since}"
     return ""
@@ -1580,18 +1591,27 @@ def review_record(args: Any) -> int:
             # no reviewer, plan-reviewer or architect was dispatched here since the last change: stored, but it clears nothing
             extra["claimed_verdict"] = args.verdict
             args.verdict = checksmod.SELF_APPROVED
-        if (
-            args.subject == "plan"
-        ):  # the plan revision this review covers (plan-review-due is answered per revision)
+        if args.subject in checksmod._PLAN_REVIEW_SUBJECTS:
+            # the plan this review is about and the revision its reviewer READ: that of the newest counted plan-reviewer
+            # dispatch for this plan (a plan revised after the reviewer ran is not covered), or, when a person vouches
+            # with --independent-evidence, the revision as it is now (plan-review-due and review_baseline read both)
             from . import plan as planmod
 
+            rel, current = "", 0
             try:
-                rel = led.get(args.id).get("plan") or planmod.authoritative_plan(
-                    ctx.top, _layout(ctx)
-                )
-                extra["plan_revision"] = planmod.load_plan(ctx.top, rel).revision if rel else 0
+                rel = (
+                    str(led.get(args.id).get("plan") or "")
+                    or planmod.authoritative_plan(ctx.top, _layout(ctx))
+                    or ""
+                ).replace("\\", "/")
+                current = planmod.load_plan(ctx.top, rel).revision if rel else 0
             except (EngError, OSError):
-                extra["plan_revision"] = 0
+                current = 0
+            if rel:
+                extra["plan"] = rel
+            extra["plan_revision"] = (
+                current if evidence else checksmod.plan_read_revision(led, args.id, rel, current)
+            )
         seq = checksmod.record_review(
             led,
             args.id,
@@ -2288,7 +2308,7 @@ def pin_account(led: Any, active: str, *, replace: bool = False) -> str:
 
 def check_account(ctx: Any, remote: Any, led: Any = None) -> None:
     """Refuse (BINDING_MISMATCH) a GitHub write while `gh` is signed in as another account than the one this clone is pinned
-    to, or while the account cannot be read and one is pinned (fail closed). The first write that can read the account pins
+    to, or (ACCOUNT_UNREADABLE) while the account cannot be read and one is pinned (fail closed). The first write that can read the account pins
     it and says so in one line. Only writes call this (`_need_write`); only the real GitHub transport is checked (the fixture
     has no account). `led`: the open ledger of the command (else the clone's, if it has one)."""
     from .remote import GhRemote
@@ -2303,11 +2323,14 @@ def check_account(ctx: Any, remote: Any, led: Any = None) -> None:
         pinned = (led.get_meta(ACCOUNT_META) or "").strip()
         active = gh_account()
         if not active and pinned:
+            # not a mismatch: the account could not be read (gh missing, not signed in, offline or slow), so nothing is known
             raise EngError(
-                f"this clone's GitHub writes are pinned to {pinned} but gh does not say which account it is signed in as",
-                code="BINDING_MISMATCH",
-                hint="fix the gh login (`gh auth status`), then check with `claude-hr-ctl eng bind check`; to pin the account "
-                "gh now uses, run `claude-hr-ctl eng bind check --pin-account`",
+                f"the GitHub account could not be read: this clone's GitHub writes are pinned to {pinned}, but gh did not say "
+                "which account it is signed in as (gh is missing, not signed in, offline or too slow). Nothing was written "
+                "and nothing was queued",
+                code="ACCOUNT_UNREADABLE",
+                hint="check `gh auth status`, then retry (online); if gh is signed in as the account you want, "
+                "`claude-hr-ctl eng bind check --pin-account` pins it (a person approves that)",
             )
         if active and not pinned:
             pin_account(led, active)

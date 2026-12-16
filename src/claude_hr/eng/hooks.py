@@ -1292,7 +1292,7 @@ def _record_flight(led, item: dict | None, kind: str, note: str, data: dict) -> 
         }
         if kind == "dispatch" and (data.get("role") == "architect" or data.get("escalation")):
             entry["esc"] = 1
-        for key in ("asked", "plan_revision"):
+        for key in ("asked", "plan", "plan_revision", "failed"):
             if data.get(key):
                 entry[key] = data[key]
         if data.get("flight") is False:
@@ -1342,6 +1342,7 @@ def dispatch_counts(
                         "esc": own
                         and (data.get("role") == "architect" or bool(data.get("escalation"))),
                         "asked": bool(data.get("asked")),
+                        "failed": data.get("failed") is True,
                         "flight": data.get("flight") is not False,
                         "mine": own and (item is not None or session_id is None),
                     }
@@ -1359,11 +1360,14 @@ def dispatch_counts(
                 "ts": ts,
                 "esc": bool(e.get("esc")) and theirs and now - ts <= ESCALATION_WINDOW,
                 "asked": bool(e.get("asked")),
+                "failed": e.get("failed") is True,
                 "flight": e.get("flight") != 0,
                 "mine": theirs and (item is None),
             }
         )
-    observed = {e["id"] for e in seen if e["kind"] == "observe" and e["id"]}
+    # an asked dispatch counts once an observe shows it ran: a failed or interrupted call produced nothing (it still ends
+    # the in-flight count, as the observe entry itself stays in `flight`)
+    observed = {e["id"] for e in seen if e["kind"] == "observe" and e["id"] and not e["failed"]}
     for e in seen:
         if e["kind"] == "observe" or e["flight"]:
             if not (e["asked"] and e["id"] not in observed and now - e["ts"] > ASKED_WINDOW):
@@ -1513,21 +1517,25 @@ def _handle_dispatch(payload: dict, env) -> dict | None:
         if ask:
             data["asked"] = True  # counts only once an observe shows the person let it run
         if role == "plan-reviewer":
-            # the plan revision this reviewer was sent to read (plan-review-due is answered per revision)
-            data["plan_revision"] = _plan_revision(top_dir, item)
+            # the plan and its revision this reviewer was sent to read (plan-review-due is answered per plan and revision)
+            data["plan"], data["plan_revision"] = _plan_revision(top_dir, item)
         _record_flight(led, item, "dispatch", f"{role} dispatched", data)
     return _ask_or_none(ask)
 
 
-def _plan_revision(top_dir: Path, item: dict | None) -> int:
-    """The revision of the plan of `item` (else the authoritative plan), 0 when there is none or it cannot be read."""
+def _plan_revision(top_dir: Path, item: dict | None) -> tuple[str, int]:
+    """(repository-relative path, revision) of the plan of `item` (else the authoritative plan); ("", 0) when there is none
+    or it cannot be read."""
     try:
         from .project import load_project
 
-        plan = _load_plan(top_dir, load_project(top_dir), str((item or {}).get("plan") or ""))
-        return int(plan.revision) if plan is not None else 0
+        rel = str((item or {}).get("plan") or "")
+        plan = _load_plan(top_dir, load_project(top_dir), rel)
+        if plan is None:
+            return "", 0
+        return (rel or str(getattr(plan, "path", "") or "")).replace("\\", "/"), int(plan.revision)
     except Exception:  # noqa: BLE001 - a dispatch is never refused for a plan that cannot be read
-        return 0
+        return "", 0
 
 
 def _ask_or_none(reason: str) -> dict | None:
@@ -1600,19 +1608,47 @@ def _observe_other(payload: dict, env) -> None:
     top_dir = _enrolled(payload, env)
     if top_dir is None:
         return None
-    if not _policy(top_dir).explicit_bounds() & {"parallel", "escalations", "providers"}:
+    # `providers` alone records no dispatch (see _dispatch_other), so it needs no observe either
+    if not _policy(top_dir).explicit_bounds() & {"parallel", "escalations"}:
+        return None
+    call_id = _s(payload, "tool_use_id")[:128]
+    if not call_id:
         return None
     failed = _s(payload, "hook_event_name") == "PostToolUseFailure"
     session_id = _s(payload, "session_id")
-    with _open(top_dir, create=True) as led:
+    with _open(top_dir) as led:  # no ledger (EngError): nothing was dispatched through it
+        item = _session_item(led, session_id)
+        if not _dispatch_recorded(led, item, call_id):
+            return None  # an orphan observe would only push real dispatches out of the flight meta
         _record_flight(
             led,
-            _session_item(led, session_id),
+            item,
             "observe",
             f"{_agent_name(_tool_input(payload))} " + ("failed" if failed else "reported"),
-            {"role": "", "id": _s(payload, "tool_use_id")[:128], "failed": failed},
+            {"role": "", "id": call_id, "failed": failed},
         )
     return None
+
+
+def _dispatch_recorded(led, item: dict | None, call_id: str) -> bool:
+    """Did _dispatch_other record the dispatch `call_id` (in the flight meta or in the events of an open item: the session may
+    have been attached to another item since)?"""
+    if any(
+        e.get("kind") == "dispatch" and e.get("id") == call_id
+        for e in _meta_json(led, FLIGHT_META, list)
+        if isinstance(e, dict)
+    ):
+        return True
+    ids = [it["id"] for it in led.list_work(states=_OPEN)]
+    if item is not None and item["id"] not in ids:
+        ids.append(item["id"])
+    return any(
+        ev["kind"] == "dispatch"
+        and isinstance(ev.get("data"), dict)
+        and ev["data"].get("id") == call_id
+        for work_id in ids
+        for ev in led.events(work_id, limit=500)
+    )
 
 
 def _handle_observe(payload: dict, env) -> None:

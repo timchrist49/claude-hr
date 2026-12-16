@@ -247,7 +247,9 @@ def plan_scope_facts(loaded: Any, since: int = 0) -> dict[str, int]:
             changed |= set(_ID_TOKEN.findall(str(row.get(key, ""))))
     revision = _int(_get(loaded, "revision", 0))
     # with `since`, only the revisions after it count (the plan the work started from is one revision, as a fresh draft is)
-    counted = revision - since + 1 if 0 < since <= revision else revision
+    # a `since` beyond the plan's revision (a review that covers every revision so far, a plan re-created at its path) leaves
+    # nothing after it: it must never count the plan's whole history
+    counted = max(revision - since + 1, 0) if since > 0 else revision
     return {
         "requirements_changed": len(changed),
         "requirements_total": len(_get(loaded, "requirements", None) or []),
