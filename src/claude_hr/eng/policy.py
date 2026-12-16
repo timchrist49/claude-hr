@@ -23,7 +23,8 @@ loopback proxy, the launcher, the credentials and OS-level isolation are deploym
 OmniRoute is a Planned label: `classify_provider` never returns it and `from_dict` refuses it in `allow`.
 
 Public entry points: Budget, Policy, SessionFacts, ProviderInfo, classify_provider, origin_slug, check_binding,
-role_tools_ok, BudgetState, budget_state, inflight_count. Nothing here raises for odd facts; `Policy.from_dict` and the
+role_tools_ok, BudgetState, budget_state, inflight_count, check_agent_dispatch, is_escalation_model, ENFORCEMENT,
+enforcement_rows, enforcement_lines. Nothing here raises for odd facts; `Policy.from_dict` and the
 dataclasses raise EngError (code "policy") for a file that cannot be used.
 """
 
@@ -738,3 +739,96 @@ def inflight_count(
         1 for ident, stamp in dispatched.items() if ident not in observed and stamp >= cutoff
     )
     return live + sum(1 for stamp in anonymous[anonymous_observed:] if stamp >= cutoff)
+
+
+# ---- what is enforced and what is only advice --------------------------------------------------------------------------------
+# (dimension, level, how): printed by `eng bind check` and `eng status`, pinned by a test, so the product never claims more
+# than it does. The launcher, per-client credentials and OS isolation are deployment matters outside this package.
+ENFORCEMENT = (
+    ("client label", "advisory", "a label for lesson scoping and the handoff; nothing compares it with the session"),
+    (
+        "repository and worktree",
+        "reported at session start",
+        "SessionStart names a mismatch with the bound work in one line; nothing stops the session",
+    ),
+    (
+        "provider",
+        "asked at agent dispatch",
+        "an Agent/Task call on a route outside [providers] allow asks a person first; the lead's own requests are not gated",
+    ),
+    (
+        "tools deny",
+        "only for delegated agents",
+        "[tools] deny refuses a delegated agent that carries a denied tool; the lead's own tools are governed by Claude Code permission rules",
+    ),
+    (
+        "GitHub destination and account",
+        "enforced for GitHub writes",
+        "`eng sync` refuses a write when [github] repo, origin or the pinned gh account disagree",
+    ),
+    (
+        "credentials, OS isolation, CI policy",
+        "not enforced by claude-hr",
+        "deployment matters of the machine, the launcher and the repository host",
+    ),
+)  # fmt: skip
+
+
+def enforcement_rows() -> list[dict[str, str]]:
+    return [{"dimension": d, "level": level, "how": how} for d, level, how in ENFORCEMENT]
+
+
+def enforcement_lines() -> list[str]:
+    """The enforced/advisory table as printable lines (one per dimension)."""
+    width = max(len(d) for d, _, _ in ENFORCEMENT)
+    return [f"  {d:<{width}}  {level}: {how}" for d, level, how in ENFORCEMENT]
+
+
+# ---- agents that are not the plugin's roles ------------------------------------------------------------------------------------
+_PAID_FAMILIES = ("opus", "fable")
+
+
+def is_escalation_model(model: Any) -> bool:
+    """A requested model that counts as paid escalation when an agent other than the architect asks for it."""
+    return family_of(model) in _PAID_FAMILIES
+
+
+def check_agent_dispatch(
+    policy: Policy | None, *, model: Any = "", counts: Mapping[str, Any] | None = None
+) -> tuple[str, str]:
+    """(code, reason) of the refusal of an Agent/Task call whose agent is not one of the plugin's roles, else ("", "").
+
+    The project bounds apply to every delegate: parallelism, paid escalation (a requested opus or fable model), Fable
+    authorization, and [tools] deny. What tools such an agent carries is not visible to the hook, so with a deny list it is
+    treated as carrying every tool (the plugin's own roles list theirs). `counts` has the keys of BUDGET_KEYS.
+    """
+    pol = policy if policy is not None else Policy()
+    if pol.tools_deny:
+        return (
+            "tool-denied",
+            f"this agent's tools are not known to the hook and the project denies tools ([tools] deny: "
+            f"{', '.join(pol.tools_deny)[:120]}). Use an hr-engineering role (their tools are listed), do this in the lead, "
+            "or have the owner change the policy in .claude/hr-eng.toml (reviewed like code).",
+        )
+    paid = is_escalation_model(model)
+    if family_of(model) == "fable" and pol.fable != "authorized":
+        return (
+            "fable-unavailable" if pol.fable == "unavailable" else "fable-not-authorized",
+            f'the call asks for Fable and [models] fable is "{pol.fable}": the owner authorizes it in .claude/hr-eng.toml '
+            "(reviewed like code)",
+        )
+    state = budget_state(counts, pol)
+    if "parallel" in state.exhausted:
+        return (
+            "budget-parallel",
+            f"{_count((counts or {}).get('parallel'))} delegates are in flight and the project allows "
+            f"{pol.budget.max_parallel} at once: wait for one to report back before dispatching another",
+        )
+    if paid and "escalations" in state.exhausted:
+        return (
+            "budget-escalations",
+            f"{_count((counts or {}).get('escalations'))} paid escalations are used and the budget allows "
+            f"{pol.budget.max_escalations}: decide with the evidence in hand, or have the owner raise [budget] "
+            "max_escalations in .claude/hr-eng.toml",
+        )
+    return "", ""

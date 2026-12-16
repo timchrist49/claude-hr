@@ -12,16 +12,22 @@ Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check
   brief plus the guidance of data/eng/engineering.md, at most `engineering.inject_chars` (2400) characters. An active
   item is reconciled (the paths changed since its last checkpoint are named, once) on compact or resume, and on startup
   or clear when the session that last worked on it died (no session_end event of that session). The project's approved
-  lessons that fire on those paths or on the item's words are named, at most three lines of ID and title.
+  lessons that fire on those paths or on the item's words are named, at most three lines of ID and title. One more line
+  names a binding mismatch (origin against [github] repo, the provider class of the route against [providers] allow),
+  from facts read without git and network; nothing stops the session.
 * prompt (UserPromptSubmit): a typed priority switch checkpoints the open item and adds one line; the substantial-work
   nudge adds one line once per session. The two detectors are the pure functions priority_switch and
   substantial_without_work.
 * checkpoint (Interrupt, PreCompact, SessionEnd): a durable checkpoint of the session's item; SessionEnd writes one
   event row and runs no git and no fingerprint (its budget is 1.5 s): the ledger is found by reading `.git` directly.
 * dispatch (PreToolUse Agent/Task): denies an hr-engineering delegation that the project's policy blocks, a model
-  override that is neither the role's family alias nor its pinned ID, or one too many in flight; records the dispatch.
-* observe (PostToolUse Agent/Task): records the model Claude Code reports, with pin_mismatch, and clears the in-flight one.
-  On PostToolUseFailure (the call failed or was interrupted) it records the failure and clears the in-flight one too.
+  override that is neither the role's family alias nor its pinned ID, or one too many in flight; records the dispatch. An
+  agent that is not one of the plugin's roles is judged by the same bounds (parallelism, paid escalation when it asks for
+  opus or fable, Fable authorization, [tools] deny) and counts as a worker. Two asks, never a deny: a session route whose
+  provider class is not in [providers] allow, and an architect consult with no failed hypothesis recorded (and no
+  scope-change trigger open). A call that was asked about stays recorded as dispatched.
+* observe (PostToolUse Agent/Task): records the model Claude Code reports, with pin_mismatch, and clears the in-flight one
+  (for any agent). On PostToolUseFailure (the call failed or was interrupted) it records the failure and clears it too.
 * stop (Stop): when the last message claims completion and `finish` would be blocked, blocks once per (item, tree state).
   The tree is scanned once: its digest judges the evidence and keys the block.
 
@@ -61,6 +67,10 @@ FLIGHT_META = (
     "hooks.flight"  # in-flight delegations made while no work item was open (events need an item)
 )
 FLIGHT_KEEP = 40
+ESCALATION_META = (
+    "hooks.escalations"  # {session: paid escalations} of sessions that had no work item
+)
+ESCALATION_SESSIONS = 20
 DEFAULTS: dict[str, Any] = {
     "nudge": True,
     "stop_block": True,
@@ -462,6 +472,52 @@ def _auto_enroll(payload: dict, env) -> tuple[Path | None, str]:
     return top_dir, _created_line(result.exclude, result.top)
 
 
+_ORIGIN_URL = re.compile(
+    r'\[remote "origin"\][^\[]*?^[ \t]*url[ \t]*=[ \t]*(\S[^\r\n]*)', re.M | re.S
+)
+
+
+def _origin_without_git(top_dir: Path) -> str:
+    """The URL of the `origin` remote read from the clone's git config file (no git process, no network), or ""."""
+    try:
+        found = _git_dirs_without_git(top_dir)
+        if found is None:
+            return ""
+        with open(found[1] / "config", encoding="utf-8", errors="replace") as handle:
+            match = _ORIGIN_URL.search(handle.read(65536))
+        return match.group(1).strip() if match else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _binding_line(top_dir: Path, cfg, payload: dict, env) -> str:
+    """One line that names a mismatch between this session and `.claude/hr-eng.toml` (origin against [github] repo, the
+    working directory against the tree, the provider class of the route against [providers] allow), or "". Only facts a hook
+    has without git and without network; a broken policy or any error says nothing."""
+    try:
+        from .policy import Policy, SessionFacts, check_binding
+
+        pol = Policy.from_dict(cfg.policy_dict())
+        facts = SessionFacts(
+            repo_root=str(top_dir),
+            worktree=str(top_dir),
+            origin_url=_origin_without_git(top_dir) if pol.github_repo else "",
+            branch="",
+            env=env,
+            cwd=_start_dir(payload, env),
+        )
+        found = check_binding(pol, facts)
+    except Exception:  # noqa: BLE001 - the binding line is a safeguard, never a reason to lose the brief
+        return ""
+    if not found:
+        return ""
+    names = ", ".join(dict.fromkeys(b.subject for b in found))
+    return (
+        f"claude-hr binding MISMATCH ({names}): {_short(found[0].detail, 200)}. Details and the fix: {CTL} eng bind check "
+        "(this line only reports; nothing here stops the session)."
+    )
+
+
 def _handle_start(payload: dict, env) -> dict | None:
     top_dir = _enrolled(payload, env)
     conf = settings(env)
@@ -583,7 +639,8 @@ def _handle_start(payload: dict, env) -> dict | None:
             leaf_state = next((w for w in state.get("work", []) if w.get("id") == work_id), {})
             lesson_text = f"{leaf_state.get('objective') or ''} {leaf_state.get('next_step') or ''}"
     extra.extend(_lesson_lines(top, cfg, changed, lesson_text))
-    text = _compose([FRAME, notice, brief, *extra], _guidance(), int(conf["inject_chars"]))
+    binding = _binding_line(top_dir, cfg, payload, env) if cfg is not None else ""
+    text = _compose([FRAME, notice, binding, brief, *extra], _guidance(), int(conf["inject_chars"]))
     return _context("SessionStart", text)
 
 
@@ -856,22 +913,6 @@ def _policy(top: Path):
     return Policy.from_dict(cfg.policy_dict() if cfg is not None else None)
 
 
-def _flight(led) -> list[dict]:
-    """Dispatch and observe events of every open item here, plus the ones kept in meta, as inflight_count reads them."""
-    out: list[dict] = []
-    for item in led.list_work(states=_OPEN):
-        for ev in led.events(item["id"], limit=200):
-            if ev["kind"] in ("dispatch", "observe"):
-                data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-                out.append({"kind": ev["kind"], "id": data.get("id") or None, "ts": ev["at"]})
-    try:
-        kept = json.loads(led.get_meta(FLIGHT_META) or "[]")
-    except ValueError:
-        kept = []
-    out.extend(e for e in kept if isinstance(e, dict))
-    return out
-
-
 def _record_flight(led, item: dict | None, kind: str, note: str, data: dict) -> None:
     if item is not None:
         led.event(item["id"], kind, note, data)
@@ -881,8 +922,118 @@ def _record_flight(led, item: dict | None, kind: str, note: str, data: dict) -> 
     except ValueError:
         kept = []
     kept = [e for e in kept if isinstance(e, dict)][-(FLIGHT_KEEP - 1) :]
-    kept.append({"kind": kind, "id": data.get("id") or None, "ts": int(time.time())})
+    kept.append(
+        {
+            "kind": kind,
+            "id": data.get("id") or None,
+            "ts": int(time.time()),
+            "role": data.get("role") or "",
+        }
+    )
     led.set_meta(FLIGHT_META, json.dumps(kept, separators=(",", ":")))
+    if kind == "dispatch" and (data.get("role") == "architect" or data.get("escalation") is True):
+        _bump_session_escalations(led, str(data.get("session") or ""))
+
+
+def _meta_json(led, key: str, kind: type) -> Any:
+    try:
+        value = json.loads(led.get_meta(key) or "")
+    except ValueError:
+        return kind()
+    return value if isinstance(value, kind) else kind()
+
+
+def _bump_session_escalations(led, session_id: str) -> None:
+    """One more paid escalation of a session that had no work item (the events of an item count its own)."""
+    kept = _meta_json(led, ESCALATION_META, dict)
+    key = session_id[:128] or "-"
+    kept[key] = int(kept.pop(key, 0) or 0) + 1
+    kept = dict(list(kept.items())[-ESCALATION_SESSIONS:])
+    led.set_meta(ESCALATION_META, json.dumps(kept, separators=(",", ":")))
+
+
+def dispatch_counts(
+    led, *, item: dict | None = None, session_id: str | None = None
+) -> dict[str, int]:
+    """The counters the project bounds apply to, read from the ledger: ONE function for the dispatch hook and `eng route`.
+
+    parallel: delegations dispatched and not yet observed, over every open work item of this tree plus the ones kept in meta
+    (agents of every type count). escalations: paid ones (an architect consult, or another agent asked for opus or fable)
+    summed over every open item, plus those of sessions that had no item (`session_id`: that session's own; None: all of
+    them). failed_hypotheses: the recorded ones of `item`, else the most of any open item."""
+    from .policy import inflight_count
+
+    failed = len(led.hypotheses(item["id"])) if item else 0
+    escalations = 0
+    flight: list[dict] = []
+    for it in led.list_work(states=_OPEN):
+        if not item:
+            failed = max(failed, len(led.hypotheses(it["id"])))
+        for ev in led.events(it["id"], limit=500):
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if ev["kind"] == "dispatch" and (
+                data.get("role") == "architect" or data.get("escalation") is True
+            ):
+                escalations += 1
+            if ev["kind"] in ("dispatch", "observe"):
+                flight.append({"kind": ev["kind"], "id": data.get("id") or None, "ts": ev["at"]})
+    flight.extend(e for e in _meta_json(led, FLIGHT_META, list) if isinstance(e, dict))
+    kept = _meta_json(led, ESCALATION_META, dict)
+    mine = (session_id[:128] or "-") if session_id is not None else None
+    escalations += sum(int(n) for k, n in kept.items() if isinstance(n, int) and mine in (None, k))
+    return {
+        "failed_hypotheses": failed,
+        "escalations": escalations,
+        "parallel": inflight_count(flight, now=time.time()),
+    }
+
+
+def _ask(reason: str) -> dict:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "ask",
+            "permissionDecisionReason": "claude-hr engineering: " + _short(reason, 900),
+        }
+    }
+
+
+def _provider_ask(pol, env) -> str:
+    """Why a person should confirm this delegation: the session's provider class is not in [providers] allow, else ""."""
+    from .policy import classify_provider
+
+    allow = tuple(pol.providers_allow)
+    if not allow:
+        return ""
+    kind = classify_provider(env if hasattr(env, "get") else {}).kind
+    if kind in allow:
+        return ""
+    return (
+        f"this session reaches the model through the provider class {kind!r}, which [providers] allow in "
+        f".claude/hr-eng.toml does not list ({', '.join(allow)}): confirm this delegation, or have the owner change the "
+        "route or the key"
+    )
+
+
+def _architect_ask(top_dir: Path, item: dict | None, failed: int) -> str:
+    """Why an architect consult asks first: no failed hypothesis is recorded and no scope-change trigger is open, else "".
+    A hook sees the ledger and the plan only: conflicting evidence and a milestone are not visible to it."""
+    if failed > 0:
+        return ""
+    try:
+        from . import oversight
+        from .project import load_project
+
+        if item is not None:
+            plan = _load_plan(top_dir, load_project(top_dir), str(item.get("plan") or ""))
+            if plan is not None and any(
+                t.name == "scope-change"
+                for t in oversight.triggers(oversight.plan_scope_facts(plan))
+            ):
+                return ""
+    except Exception:  # noqa: BLE001 - not knowing whether a trigger is open: ask the one question
+        pass
+    return f"record the failed hypotheses first: {CTL} eng work hypothesis"
 
 
 def _deny(reason: str) -> dict:
@@ -904,13 +1055,12 @@ def _handle_dispatch(payload: dict, env) -> dict | None:
     params = _tool_input(payload)
     role = _role_of(params.get("subagent_type"))
     if not role:
-        return None
+        return _dispatch_other(payload, env, params)
     top_dir = _enrolled(payload, env)
     if top_dir is None:
         return None
     from . import routing
     from .models import family_of, pin_for, pin_mismatch
-    from .policy import inflight_count
 
     pol = _policy(top_dir)
     asked = params.get("model")
@@ -947,21 +1097,7 @@ def _handle_dispatch(payload: dict, env) -> dict | None:
     with _open(top_dir, create=True) as led, led.tx():
         # one write transaction for the count and the record: two dispatches of one turn cannot both read the same count
         item = _session_item(led, session_id)
-        counts = {
-            "parallel": inflight_count(_flight(led), now=time.time()),
-            "failed_hypotheses": len(led.hypotheses(item["id"])) if item else 0,
-            "escalations": (
-                sum(
-                    1
-                    for ev in led.events(item["id"], limit=500)
-                    if ev["kind"] == "dispatch"
-                    and isinstance(ev.get("data"), dict)
-                    and ev["data"].get("role") == "architect"
-                )
-                if item
-                else 0
-            ),
-        }
+        counts = dispatch_counts(led, item=item, session_id=session_id)
         verdict = routing.check_dispatch(
             qualified,
             override_model=asked,
@@ -979,6 +1115,73 @@ def _handle_dispatch(payload: dict, env) -> dict | None:
             f"{role} dispatched",
             {"role": role, "id": call_id, "session": session_id[:128]},
         )
+        ask = (
+            _architect_ask(top_dir, item, counts["failed_hypotheses"])
+            if role == "architect"
+            else ""
+        )
+    return _ask_or_none(ask or _provider_ask(pol, env))
+
+
+def _ask_or_none(reason: str) -> dict | None:
+    return _ask(reason) if reason else None
+
+
+def _agent_name(params: dict) -> str:
+    name = params.get("subagent_type")
+    return _short(name, 60) if isinstance(name, str) and name.strip() else "(default agent)"
+
+
+def _dispatch_other(payload: dict, env, params: dict) -> dict | None:
+    """An Agent/Task call of an agent that is not one of the plugin's roles: the project's bounds (parallelism, paid
+    escalation when it asks for opus or fable, Fable authorization, [tools] deny) apply to it too, and it counts as a worker."""
+    top_dir = _enrolled(payload, env)
+    if top_dir is None:
+        return None
+    from .policy import check_agent_dispatch, is_escalation_model
+
+    pol = _policy(top_dir)
+    asked = params.get("model")
+    asked = asked.strip() if isinstance(asked, str) else ""
+    session_id = _s(payload, "session_id")
+    # the refusals that need no ledger come first (a ledger that cannot be opened must not turn them into an allow)
+    code, why = check_agent_dispatch(pol, model=asked, counts={"parallel": 0, "escalations": 0})
+    if code and code not in ("budget-parallel", "budget-escalations"):
+        return _deny(f"{_agent_name(params)}: {why}")
+    with _open(top_dir, create=True) as led, led.tx():
+        item = _session_item(led, session_id)
+        code, why = check_agent_dispatch(
+            pol, model=asked, counts=dispatch_counts(led, item=item, session_id=session_id)
+        )
+        if code:
+            return _deny(f"{_agent_name(params)}: {why}")
+        data = {
+            "role": "",
+            "agent": _agent_name(params),
+            "id": _s(payload, "tool_use_id")[:128],
+            "session": session_id[:128],
+        }
+        if is_escalation_model(asked):
+            data["escalation"] = True
+        _record_flight(led, item, "dispatch", f"{data['agent']} dispatched", data)
+    return _ask_or_none(_provider_ask(pol, env))
+
+
+def _observe_other(payload: dict, env) -> None:
+    """The report (or failure) of an agent that is not one of the plugin's roles: it stops counting as in flight."""
+    top_dir = _enrolled(payload, env)
+    if top_dir is None:
+        return None
+    failed = _s(payload, "hook_event_name") == "PostToolUseFailure"
+    session_id = _s(payload, "session_id")
+    with _open(top_dir, create=True) as led:
+        _record_flight(
+            led,
+            _session_item(led, session_id),
+            "observe",
+            f"{_agent_name(_tool_input(payload))} " + ("failed" if failed else "reported"),
+            {"role": "", "id": _s(payload, "tool_use_id")[:128], "failed": failed},
+        )
     return None
 
 
@@ -986,7 +1189,7 @@ def _handle_observe(payload: dict, env) -> None:
     params = _tool_input(payload)
     role = _role_of(params.get("subagent_type"))
     if not role:
-        return None
+        return _observe_other(payload, env)
     top_dir = _enrolled(payload, env)
     if top_dir is None:
         return None

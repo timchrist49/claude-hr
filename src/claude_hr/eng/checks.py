@@ -87,13 +87,19 @@ APPROVING = frozenset({"approved", "approve", "accepted", "pass", "passed", "ok"
 # oversight trigger name -> the `eng review record --subject` that answers it
 TRIGGER_SUBJECTS = {
     "milestone": "milestone",
-    "conflicting-evidence": "milestone",
-    "failed-hypotheses": "milestone",
+    # a milestone review does not answer these: it must name the subject (D13: one approval must not clear them all)
+    "conflicting-evidence": "conflicting-evidence",
+    "failed-hypotheses": "failed-hypotheses",
     "scope-change": "plan",
+    "plan-review-due": "plan",
     "requirements-intake": "plan",
     "check-definition-changed": "check-definition",
 }
 _REVISION_EVENTS = ("opened", "revised", "resumed")
+# a review that was claimed but not backed by a dispatch of one of these roles (or evidence the person gave) is stored under
+# this verdict: it does not approve and does not cancel an earlier approval
+SELF_APPROVED = "self_approved"
+INDEPENDENT_ROLES = ("reviewer", "plan-reviewer", "architect")
 _EVENT_SCAN = 5000
 
 
@@ -870,8 +876,10 @@ def record_review(
     note: str = "",
     findings=(),
     top=None,
+    extra=None,
 ) -> int:
-    """Record an independent review as a ledger event of kind `review` (what `eng review record` writes). For subject
+    """Record an independent review as a ledger event of kind `review` (what `eng review record` writes). `extra`: more keys
+    for the event data (independent_evidence, claimed_verdict). For subject
     check-definition the sha of the recipe as it is now is stored with it, so the review covers exactly that version."""
     subject = " ".join(str(subject or "").split())
     reviewer = " ".join(str(reviewer or "").split())
@@ -883,6 +891,7 @@ def record_review(
         "reviewer": reviewer[:80],
         "verdict": verdict[:40],
         "findings": [short(f, 200) for f in findings or ()][:20],
+        **{str(k): v for k, v in (extra or {}).items()},
     }
     if subject == "check-definition":
         item = ledger.get(work_id)
@@ -890,6 +899,55 @@ def record_review(
         rs = load_recipe(root) if root is not None else None
         data["recipe_sha256"] = rs.sha256 if rs is not None else ""
     return ledger.event(work_id, "review", note or f"{subject}: {verdict}", data)
+
+
+def independent_dispatch_seen(ledger, work_id: str) -> bool:
+    """Was an independent reviewer (reviewer, plan-reviewer or architect) dispatched since the item's last material change?
+
+    The PreToolUse dispatch hook records every Agent/Task call of those roles as a `dispatch` event of the session's item (or in
+    the ledger's flight meta when the session had none). Related items (parent, children) count: the session may have worked
+    on a child. Same item: the event follows the item's last opened/revised/resumed event; others and the meta: the same second
+    or later."""
+    import json
+
+    rows = ledger.list_work(here_only=False)
+    parent = {r["id"]: r.get("parent") for r in rows}
+    related, grew = {work_id}, True
+    while (
+        grew
+    ):  # the whole family of items the review may concern: ancestors, then everything below them
+        before = len(related)
+        related |= {p for p in (parent.get(i) for i in related) if p}
+        related |= {i for i, p in parent.items() if p in related}
+        grew = len(related) > before
+    since_seq = since_at = 0
+    own = ledger.events(work_id, _EVENT_SCAN)
+    for ev in own:
+        if ev["kind"] in _REVISION_EVENTS and ev["seq"] > since_seq:
+            since_seq, since_at = ev["seq"], int(ev.get("at") or 0)
+    for item_id in sorted(related):
+        for ev in own if item_id == work_id else ledger.events(item_id, _EVENT_SCAN):
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if ev["kind"] != "dispatch" or data.get("role") not in INDEPENDENT_ROLES:
+                continue
+            if (
+                (ev["seq"] > since_seq)
+                if item_id == work_id
+                else int(ev.get("at") or 0) >= since_at
+            ):
+                return True
+    try:
+        kept = json.loads(ledger.get_meta("hooks.flight") or "[]")
+    except ValueError:
+        kept = []
+    return any(
+        isinstance(e, dict)
+        and e.get("kind") == "dispatch"
+        and e.get("role") in INDEPENDENT_ROLES
+        and isinstance(e.get("ts"), (int, float))
+        and e["ts"] >= since_at
+        for e in kept
+    )
 
 
 def _reviews(ledger, work_id: str) -> list[dict]:
@@ -902,6 +960,8 @@ def _reviews(ledger, work_id: str) -> list[dict]:
         if ev["kind"] != "review" or int(ev.get("at") or 0) > horizon:
             continue
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        if str(data.get("verdict") or "").strip().lower() == SELF_APPROVED:
+            continue  # claimed without an observed independent reviewer: it neither clears nor cancels anything
         every.append((ev, data, str(data.get("subject") or "")))
     newest: dict[str, int] = {}
     for ev, data, subject in every:

@@ -471,6 +471,7 @@ def _sync_open(args: Any, *, ledger_required: bool = True) -> _Sync:
         remote = GhRemote(repo, required=cfg.github_required_checks)
     origin = gitx.github_repo(ctx.top)
     sync.check_binding(remote, repo, origin)
+    check_account(ctx, remote)
     led = _C.open_ledger(ctx) if ledger_required else _ledger_if_any(ctx)
     store = LedgerSyncStore(led) if led is not None else None
     return _Sync(ctx, cfg, led, store, remote, repo, origin)
@@ -1238,7 +1239,7 @@ def _milestone_arg(parser: Any) -> None:
 
 # ---- review ---------------------------------------------------------------------------------------------------------------
 
-_SUBJECT_ROLE = {"plan": "plan-reviewer"}
+_SUBJECT_ROLE = {"plan": "plan-reviewer", "failed-hypotheses": "architect"}
 
 
 def _requirement_dicts(plan: Any) -> list[dict]:
@@ -1330,14 +1331,6 @@ def _review_facts(ctx: Any, led: Any, item: dict | None, milestone: str = "") ->
     return facts
 
 
-_ID_TOKEN = re.compile(r"[A-Z]{1,3}[0-9]{1,4}")
-
-
-def _rev_number(row: dict) -> int:
-    text = str(row.get("rev", "")).strip()
-    return int(text) if text.isdigit() else 0
-
-
 def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
     """requirements_changed/_total, plan_revisions and new_deliverables as the plan's own revision log says them.
     `since`: count only the requirement changes of revisions after that plan revision (the scope a work item started
@@ -1355,18 +1348,9 @@ def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
         loaded = planmod.load_plan(ctx.top, rel)
     except EngError:
         return {}
-    changed: set[str] = set()
-    for row in loaded.revisions[1:]:  # the first revision is the drafting of the plan itself
-        if since and _rev_number(row) <= since:
-            continue
-        for key in ("added", "superseded", "deferred"):
-            changed |= set(_ID_TOKEN.findall(row.get(key, "")))
-    return {
-        "requirements_changed": len(changed),
-        "requirements_total": len(loaded.requirements),
-        "plan_revisions": loaded.revision,
-        "new_deliverables": len(loaded.deliverables) if loaded.revision <= 1 else 0,
-    }
+    from . import oversight
+
+    return oversight.plan_scope_facts(loaded, since)
 
 
 def due_triggers(
@@ -1389,6 +1373,7 @@ def due_triggers(
 
     facts = _review_facts(ctx, led, item, milestone or "")
     facts.update(_scope_facts(ctx, item, scope_since))
+    facts["root_item"] = not (item or {}).get("parent")
     if item is not None and led is not None:
         facts["failed_hypotheses"] = len(led.hypotheses(item["id"]))
         if check_definition:
@@ -1489,9 +1474,19 @@ def review_record(args: Any) -> int:
     reviewer = (args.reviewer or "").strip() or "hr-engineering:" + _SUBJECT_ROLE.get(
         args.subject, "reviewer"
     )
+    evidence = _independent_evidence(args)
     led = _C.open_ledger(ctx)
     with led:
         led.get(args.id)  # an unknown work ID is a refusal before anything is written
+        extra: dict[str, Any] = {}
+        if args.verdict in checksmod.APPROVING and evidence:
+            extra["independent_evidence"] = evidence
+        elif args.verdict in checksmod.APPROVING and not checksmod.independent_dispatch_seen(
+            led, args.id
+        ):
+            # no reviewer, plan-reviewer or architect was dispatched here since the last change: stored, but it clears nothing
+            extra["claimed_verdict"] = args.verdict
+            args.verdict = checksmod.SELF_APPROVED
         seq = checksmod.record_review(
             led,
             args.id,
@@ -1501,8 +1496,18 @@ def review_record(args: Any) -> int:
             note=args.note or "",
             findings=findings,
             top=ctx.top,
+            extra=extra,
         )
     lines = [f"recorded review #{seq} of {args.id}: {args.subject} {args.verdict} by {reviewer}"]
+    if args.verdict == checksmod.SELF_APPROVED:
+        lines.append(
+            "this approval is stored as self_approved and clears nothing: no independent reviewer (reviewer, plan-reviewer or "
+            "architect) was observed after the last change of the work item. Dispatch one through the hr-engineering plugin and "
+            "record again, or, when the review happened outside Claude Code, record again with --independent-evidence TEXT "
+            "(what was reviewed, by whom, where: it is stored and shown in the handoff state)"
+        )
+    elif "independent_evidence" in extra:
+        lines.append(f"independent evidence recorded: {evidence}")
     lines += [f"  finding {f}" for f in findings]
     if args.subject == "check-definition":
         lines.append(
@@ -1518,10 +1523,27 @@ def review_record(args: Any) -> int:
             "verdict": args.verdict,
             "reviewer": reviewer,
             "findings": findings,
+            "independent_evidence": extra.get("independent_evidence", ""),
         },
         lines,
     )
     return 0
+
+
+def _independent_evidence(args: Any) -> str:
+    """The person's statement that an independent review happened outside Claude Code, checked: short, one line, no secret."""
+    from .state import has_absolute_path, scan_secrets
+
+    text = " ".join(str(getattr(args, "independent_evidence", "") or "").split())
+    if not text:
+        return ""
+    if len(text) > 300 or scan_secrets(text) or has_absolute_path(text):
+        raise EngError(
+            "--independent-evidence must be one short statement (at most 300 characters) without a secret or a machine path",
+            code="bad-evidence",
+            hint="say what was reviewed, by whom and where, e.g. 'PR 12 reviewed by A. Smith on GitHub'",
+        )
+    return text
 
 
 def _parse_finding(text: str) -> str:
@@ -1583,37 +1605,22 @@ def _register_review(sub: Any) -> None:
         "--reviewer", metavar="NAME", help="who reviewed (default: the role for the subject)"
     )
     p.add_argument("--note", metavar="T")
+    p.add_argument(
+        "--independent-evidence",
+        metavar="TEXT",
+        help="the review happened outside Claude Code: what was reviewed, by whom, where (an approval without an observed "
+        "reviewer dispatch or this text is stored as self_approved and clears nothing)",
+    )
 
 
 # ---- route ----------------------------------------------------------------------------------------------------------------
 
 
 def _route_counts(led: Any) -> dict[str, int]:
-    """failed hypotheses, escalations and delegates in flight, read from the open work items of this tree."""
-    import json
+    """failed hypotheses, escalations and delegates in flight: the function the dispatch hook calls (hooks.dispatch_counts)."""
+    from .hooks import dispatch_counts
 
-    from .policy import inflight_count
-
-    failed = escalations = 0
-    flight: list[dict] = []
-    for item in led.list_work(states=OPEN, here_only=True):
-        failed = max(failed, len(led.hypotheses(item["id"])))
-        for ev in led.events(item["id"], 500):
-            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-            if ev["kind"] == "dispatch" and data.get("role") == "architect":
-                escalations += 1
-            if ev["kind"] in ("dispatch", "observe"):
-                flight.append({"kind": ev["kind"], "id": data.get("id") or None, "ts": ev["at"]})
-    try:
-        kept = json.loads(led.get_meta(FLIGHT_META) or "[]")
-    except ValueError:
-        kept = []
-    flight += [e for e in kept if isinstance(e, dict)]
-    return {
-        "failed_hypotheses": failed,
-        "escalations": escalations,
-        "parallel": inflight_count(flight, now=time.time()),
-    }
+    return dispatch_counts(led)
 
 
 def route_command(args: Any) -> int:
@@ -1796,6 +1803,31 @@ def _stdin_json() -> Any:
         raise EngError("standard input is not a JSON document", code="model-evidence") from None
 
 
+def _every_role(summary: list[dict], cfg: Any) -> list[dict]:
+    """The report rows of EVERY role of the plugin, in the roles table's order: a role nobody ran is listed as never observed
+    (zero counters), and every row says whether the project's policy lets the role be dispatched now (`unavailable`: why, or
+    ""). The gate is the dispatch hook's own (routing.check_dispatch with no budget used)."""
+    from . import routing
+    from .policy import Policy
+
+    pol = Policy.from_dict(cfg.policy_dict()) if cfg is not None else None
+    seen = {row["role"]: row for row in summary}
+    out = []
+    for role, family in routing.roles().items():
+        row = (
+            seen.pop(role, None) or seen.pop(f"{routing.plugin_name()}:{role}", None)
+        ) or {
+            "role": role, "family": family, "runs": 0, "requested": [], "resolved": {}, "unverified": False,
+            "family_mismatch": False, "pin": "", "pin_mismatch": False, "input_tokens": 0, "output_tokens": 0,
+            "cache_read": 0, "cache_write": 0, "duration_ms": 0, "sources": [],
+        }  # fmt: skip
+        verdict = routing.check_dispatch(f"{routing.plugin_name()}:{role}", policy=pol, counts={})
+        blocked = not verdict.allowed and verdict.code not in ("model-override", "model-forced")
+        out.append({**row, "unavailable": verdict.reason if blocked else ""})
+    out += [{**row, "unavailable": ""} for row in seen.values()]
+    return out
+
+
 def model_report(args: Any) -> int:
     from . import models, policy
 
@@ -1822,13 +1854,21 @@ def model_report(args: Any) -> int:
         lines.append(
             "no model was observed yet (the PostToolUse hook records one per delegated role)"
         )
+    summary = _every_role(summary, cfg)
     for row in summary:
+        if not row["runs"]:
+            lines.append(f"{row['role']} ({row['family'] or '?'}): never observed")
+            if row["unavailable"]:
+                lines.append(f"    UNAVAILABLE: {row['unavailable']}")
+            continue
         resolved = ", ".join(f"{m} x{n}" for m, n in row["resolved"].items()) or "none reported"
         lines.append(
             f"{row['role']} ({row['family'] or '?'}): {row['runs']} run(s); requested "
             f"{', '.join(row['requested']) or '-'}; resolved {resolved}; tokens in {row['input_tokens']} "
             f"out {row['output_tokens']} cache read {row['cache_read']} write {row['cache_write']}"
         )
+        if row["unavailable"]:
+            lines.append(f"    UNAVAILABLE now: {row['unavailable']}")
         if row["pin"]:
             lines.append(
                 f"    pin {row['pin']}" + ("  PIN MISMATCH" if row["pin_mismatch"] else "")
@@ -1858,8 +1898,29 @@ def model_qualify(args: Any) -> int:
     from . import models
 
     ctx = _ctx(args, repo=False)
+    if args.records:
+        data = _read_json_file(args.records)
+        items = data.get("records") if isinstance(data, dict) else data
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise EngError(
+                "the records file must hold a JSON list of run records (or an object with a `records` list)",
+                code="model-evidence",
+                hint="fields: label, task, role, arm, correct, missed_cases, unnecessary_edits, input_tokens, output_tokens, ...",
+            )
+        rows = models.summarize_qualification(items)
+        lines = models.qualification_lines(rows) if rows else ["no run records in the file"]
+        lines.append(
+            "ordered per task: correctness first, then tokens, cache, retries, time and credits; the order is a sort key, not a verdict"
+        )
+        _C.emit(ctx, {"records": rows}, lines)
+        return 0
     text = models.qualification_text()
-    _C.emit(ctx, {"qualification": text}, text.rstrip("\n"))
+    _C.emit(
+        ctx,
+        {"qualification": text, "records": []},
+        text.rstrip("\n")
+        + "\n\nno run records given: pass --records FILE (a JSON list of runs) to print them per role with quality and token columns",
+    )
     return 0
 
 
@@ -1930,7 +1991,15 @@ def _register_model(sub: Any) -> None:
         model_report,
         "per role: requested and resolved model, tokens, pin mismatch, upstream note",
     )
-    _leaf(inner, "qualify", model_qualify, "the procedure and cases for a live qualification run")
+    p = _leaf(
+        inner,
+        "qualify",
+        model_qualify,
+        "the procedure for a live qualification run, or the recorded runs with quality and token columns",
+    )
+    p.add_argument(
+        "--records", metavar="FILE", help="JSON list of run records to print (see the procedure)"
+    )
     p = _leaf(
         inner,
         "compare",
@@ -1947,7 +2016,31 @@ def _register_model(sub: Any) -> None:
 # ---- bind -----------------------------------------------------------------------------------------------------------------
 
 
-def _session_facts(ctx: Any) -> Any:
+_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?\Z")
+ACCOUNT_META = (
+    "bind.gh_account"  # the GitHub account the project's GitHub writes are pinned to (per clone)
+)
+
+
+def gh_account() -> str:
+    """The login `gh` is signed in as, or "" when unknown (no gh, not signed in, no answer in 10 s, odd output). Runs a
+    subprocess: only commands that write to GitHub or run `bind check` call it, never a hook. A token is never read or printed."""
+    from .. import procutil
+    from .remote import _gh_env
+
+    try:
+        proc = procutil.run(
+            ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+            timeout=10,
+            env=_gh_env(),
+        )
+    except Exception:  # noqa: BLE001 - unknown, not an error
+        return ""
+    text = (getattr(proc, "stdout", "") or "").strip()
+    return text if getattr(proc, "returncode", 1) == 0 and _LOGIN.match(text) else ""
+
+
+def _session_facts(ctx: Any, *, account: bool = False) -> Any:
     from . import gitx
     from .policy import SessionFacts
 
@@ -1959,6 +2052,7 @@ def _session_facts(ctx: Any) -> Any:
         env=dict(os.environ),
         cwd=str(ctx.cwd),
         headroom_port=_headroom_port(),
+        gh_account=gh_account() if account else "",
     )
     return facts
 
@@ -2010,19 +2104,20 @@ def bind_check(args: Any) -> int:
     ctx = _ctx(args)
     cfg = _C.require_enrolled(ctx)
     pol = policy.Policy.from_dict(cfg.policy_dict())
-    facts = _session_facts(ctx)
-    bound: dict | None = None
-    if args.work:
-        led = _C.open_ledger(ctx)
+    facts = _session_facts(ctx, account=True)
+    bound: dict = {}
+    led = _C.open_ledger(ctx) if args.work else _ledger_if_any(ctx)
+    pinned = ""
+    if led is not None:
         with led:
-            item = led.get(args.work)
-            where = led.tree_path(item["tree_label"])
-        bound = {
-            "repo_root": str(where) if where is not None else "",
-            "worktree": str(where) if where is not None else "",
-        }
+            if args.work:
+                where = led.tree_path(led.get(args.work)["tree_label"])
+                bound = {"repo_root": str(where or ""), "worktree": str(where or "")}
+            pinned = pin_account(led, facts.gh_account, replace=args.pin_account)
+    bound["gh_account"] = pinned
     problems = policy.check_binding(pol, facts, bound=bound)
     info = policy.classify_provider(facts.env, headroom_port=facts.headroom_port)
+    table = policy.enforcement_lines()
     if ctx.json:
         _C.emit(
             ctx,
@@ -2030,17 +2125,58 @@ def bind_check(args: Any) -> int:
                 "ok": not problems,
                 "blockers": [b.to_dict() for b in problems],
                 "provider": {"kind": info.kind, "host": info.host},
+                "gh_account": {"pinned": pinned, "active": facts.gh_account},
+                "enforcement": policy.enforcement_rows(),
             },
             "",
         )
         return 1 if problems else 0
-    if problems:
-        return _C.blocked(problems)
-    print(
-        f"binding ok: origin, worktree and provider ({info.kind}) match .claude/hr-eng.toml",
-        flush=True,
-    )
-    return 0
+    code = _C.blocked(problems) if problems else 0
+    if not problems:
+        print(
+            f"binding ok: origin, worktree and provider ({info.kind}) match .claude/hr-eng.toml"
+            + (
+                f"; GitHub account {facts.gh_account} is the pinned one"
+                if facts.gh_account
+                else "; GitHub account unknown (gh not signed in)"
+            ),
+            flush=True,
+        )
+    print("what is enforced and what is advice:\n" + "\n".join(table), flush=True)
+    return code
+
+
+def pin_account(led: Any, active: str, *, replace: bool = False) -> str:
+    """The GitHub account the clone is pinned to: the first one seen (or `active` again with `replace`), kept in the ledger's
+    meta. "" when none is known yet. A mismatch with it is a BINDING_MISMATCH for `bind check` and for GitHub writes."""
+    kept = (led.get_meta(ACCOUNT_META) or "").strip()
+    if active and (replace or not kept):
+        led.set_meta(ACCOUNT_META, active)
+        return active
+    return kept
+
+
+def check_account(ctx: Any, remote: Any) -> None:
+    """Refuse (BINDING_MISMATCH) a GitHub write while `gh` is signed in as another account than the one this clone is pinned
+    to. The first write pins the account. Only the real GitHub transport is checked (the fixture has no account)."""
+    from .remote import GhRemote
+
+    if not isinstance(remote, GhRemote):
+        return
+    active = gh_account()
+    if not active:
+        return
+    led = _ledger_if_any(ctx)
+    if led is None:
+        return
+    with led:
+        pinned = pin_account(led, active)
+    if pinned and pinned.lower() != active.lower():
+        raise EngError(
+            f"gh is signed in as {active} but this clone's GitHub writes are pinned to {pinned}",
+            code="BINDING_MISMATCH",
+            hint=f"switch with `gh auth switch --user {pinned}`, or re-pin on purpose with `claude-hr-ctl eng bind check --pin-account`",
+        )
 
 
 def _register_bind(sub: Any) -> None:
@@ -2059,6 +2195,11 @@ def _register_bind(sub: Any) -> None:
     )
     p.add_argument(
         "--work", metavar="ID", help="also require the work tree this item was opened in"
+    )
+    p.add_argument(
+        "--pin-account",
+        action="store_true",
+        help="pin this clone's GitHub writes to the account gh is signed in as now (the first one seen is pinned otherwise)",
     )
 
 

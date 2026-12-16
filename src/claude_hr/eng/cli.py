@@ -962,6 +962,10 @@ def cmd_status(args) -> int:
             f"{b['code']} {b['subject']}: {b['detail']} -> {b['next_action']}"
             for b in bind["blockers"]
         )
+    from .policy import enforcement_lines, enforcement_rows
+
+    obj["enforcement"] = enforcement_rows()
+    lines += ["enforced or advice:", *enforcement_lines()]
     pl = obj["plan"]
     if pl is None:
         lines.append("plan: none")
