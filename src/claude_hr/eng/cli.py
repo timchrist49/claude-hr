@@ -1409,7 +1409,12 @@ _PLAN_TRIGGERS = ("scope-change", "requirements-intake")
 
 
 def _finish_triggers(
-    ctx: common.Ctx, led, work_id: str, milestone: str, findings_out: list | None = None
+    ctx: common.Ctx,
+    led,
+    work_id: str,
+    milestone: str,
+    findings_out: list | None = None,
+    material_out: list | None = None,
 ) -> tuple[list, str]:
     """The independent-review triggers `eng review trigger` computes for the item (milestone, conflicting evidence, scope
     change, repeated failures), so that finish enforces them as REVIEW_REQUIRED. Never raises: when they cannot be
@@ -1439,13 +1444,21 @@ def _finish_triggers(
         if not checks._gate(led, item)[0]:
             due = [t for t in due if t.name not in _PLAN_TRIGGERS]
         elif findings_out is not None:
-            # the deterministic review findings: they block only when the plan was materially changed (checks.review_findings)
+            # the deterministic review findings: they block only when the plan was materially changed since the item's last
+            # recorded plan review, or since its first check (checks.review_findings), and only for an item that links a plan
             from . import oversight
 
             try:  # its own guard: a failure here must not lose the triggers computed above
                 facts = cli_ext._review_facts(ctx, led, item, milestone)
-                facts.update(cli_ext._scope_facts(ctx, item, min(first) if first else 0))
+                base = max(min(first) if first else 0, checks.review_baseline(led, work_id))
+                scope = cli_ext._scope_facts(ctx, item, base)
+                facts.update(scope)
                 findings_out.extend(oversight.deterministic_review(facts))
+                if material_out is not None:
+                    material_out.append(
+                        bool(item.get("plan"))
+                        and any(t.name == "scope-change" for t in oversight.triggers(scope))
+                    )
             except Exception:  # noqa: BLE001 - advice that could not be computed is not a blocker
                 pass
         return due, ""
@@ -1463,9 +1476,10 @@ def cmd_work_finish(args) -> int:
     ctx = _ctx(args)
     milestone = getattr(args, "milestone", None) or ""
     found: list = []
+    material: list = []
     with _need_ledger(ctx) as led:
-        triggers, note = _finish_triggers(ctx, led, args.work_id, milestone, found)
-        blocking, advice = checks.review_findings(found, triggers)
+        triggers, note = _finish_triggers(ctx, led, args.work_id, milestone, found, material)
+        blocking, advice = checks.review_findings(found, triggers, bool(material and material[0]))
         result = checks.finish(
             led, args.work_id, project=ctx.cfg, triggers=triggers, findings=blocking
         )
@@ -1712,7 +1726,7 @@ def cmd_plan_check(args) -> int:
 
         with common.open_ledger(ctx) as led:
             known = _ids_seen(ctx, led)
-            findings = checks.requirement_findings(led, p)
+            findings = checks.requirement_findings(led, p, ctx.top)
     else:
         known = _ids_seen(ctx)
     found = planmod.check_plan(
@@ -1864,10 +1878,21 @@ def cmd_plan_refresh(args) -> int:
     changed = planmod.render_plan(refreshed) != planmod.render_plan(p)
     if changed:
         _save_plan(ctx, rel, refreshed)
+    withheld = refreshed.withheld
+    note = (
+        f"; {withheld} text(s) held a secret shape or a machine path and were replaced by {planmod.WITHHELD}"
+        if withheld
+        else ""
+    )
     common.emit(
         args.json,
-        {"path": rel, "work_items": len(rows), "changed": changed},
-        f"{rel}: {len(rows)} work item(s) {'written' if changed else 'already current'}",
+        {
+            "path": rel,
+            "work_items": len(rows),
+            "changed": changed,
+            **({"withheld": withheld} if withheld else {}),
+        },
+        f"{rel}: {len(rows)} work item(s) {'written' if changed else 'already current'}{note}",
     )
     return common.EXIT_OK
 
@@ -1960,11 +1985,35 @@ def _work_map(st: dict | None) -> dict[str, dict]:
     return {w["id"]: w for w in items if isinstance(w, dict) and isinstance(w.get("id"), str)}
 
 
+def _as_fresh(a: dict, b: dict) -> dict:
+    """The committed item `a` as this version would have written it, for the comparison with the fresh export `b`: a
+    state.json of 0.7.0 has no `hypotheses` (treated as equal) and still holds the local-only CI fact and its events,
+    which an export no longer writes. Without this every item would be reported behind after the upgrade."""
+    out = dict(a)
+    if "hypotheses" not in out and "hypotheses" in b:
+        out["hypotheses"] = b["hypotheses"]
+    if isinstance(out.get("delivery"), dict):
+        out["delivery"] = {k: v for k, v in out["delivery"].items() if k not in ("ci",)}
+    if isinstance(out.get("events"), list):
+        out["events"] = [
+            e
+            for e in out["events"]
+            if not (
+                isinstance(e, dict)
+                and e.get("kind") == "delivery"
+                and str(e.get("note") or "").startswith("ci=")
+            )
+        ]
+    return out
+
+
 def _differences(committed: dict | None, fresh: dict) -> list[dict]:
     old, new = _work_map(committed), _work_map(fresh)
     diffs: list[dict] = []
     for work_id in sorted(set(old) | set(new)):
         a, b = old.get(work_id), new.get(work_id)
+        if a is not None and b is not None:
+            a = _as_fresh(a, b)
         if a is None:
             diffs.append(
                 {"work": work_id, "behind": True, "detail": "not in the committed handoff"}

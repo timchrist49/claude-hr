@@ -335,7 +335,7 @@ def test_the_notice_is_printed_by_work_finish(tmp_path):
 
 
 # ---- A13: deterministic findings after a material plan change ------------------------------------------------------------
-def test_review_findings_block_only_when_the_scope_change_trigger_is_due():
+def test_review_findings_block_only_when_the_plan_changed_materially():
     from claude_hr.eng.model import Blocker
 
     findings = [
@@ -346,18 +346,47 @@ def test_review_findings_block_only_when_the_scope_change_trigger_is_due():
     ]
     scope = Trigger("scope-change", "r", "hr-engineering:plan-reviewer", "review")
     milestone = Trigger("milestone", "r", "hr-engineering:reviewer", "review")
+    # the unclaimed-files finding can never fire on the finish path (no requirement lists files): advice, never a blocker
     blocking, advice = C.review_findings(findings, [scope])
-    assert [b.code for b in blocking] == [
-        "REVIEW_EVIDENCE_NOT_DONE",
-        "REVIEW_NO_NEXT_ACTION",
-        "REVIEW_UNCLAIMED_FILES",
-    ] and advice == []
+    assert [b.code for b in blocking] == ["REVIEW_EVIDENCE_NOT_DONE", "REVIEW_NO_NEXT_ACTION"]
+    assert len(advice) == 1 and advice[0].startswith("REVIEW_UNCLAIMED_FILES")
     blocking, advice = C.review_findings(findings, [milestone])
     assert blocking == [] and len(advice) == 3 and advice[0].startswith("REVIEW_EVIDENCE_NOT_DONE")
     assert C.review_findings([], None) == ([], [])
+    # the caller's own decision (eng work finish: revisions since the last review or the first check) wins over `due`
+    assert C.review_findings(findings, [scope], False)[0] == []
+    assert len(C.review_findings(findings, [], True)[0]) == 2
 
 
-def _cli_widget(tmp_path: Path, name: str, revisions: int) -> tuple[Path, str]:
+def test_review_baseline_is_the_revision_of_the_last_plan_review_and_ignores_self_approval(
+    tmp_path, opened
+):
+    root = plain(tmp_path)
+    rel = make_plan(root)
+    led = opened(root)
+    led.new_work("W", "x", ["y"], plan=rel)
+    assert C.review_baseline(led, "W") == 0
+    led.event(
+        "W", "review", "m", {"subject": "milestone", "verdict": "approved", "plan_revision": 5}
+    )
+    led.event(
+        "W", "review", "s", {"subject": "plan", "verdict": C.SELF_APPROVED, "plan_revision": 6}
+    )
+    assert C.review_baseline(led, "W") == 0  # another subject; a claimed approval
+    led.event("W", "review", "p", {"subject": "plan", "verdict": "approved", "plan_revision": 3})
+    led.event(
+        "W", "review", "p", {"subject": "plan", "verdict": "changes-requested", "plan_revision": 2}
+    )
+    assert C.review_baseline(led, "W") == 3
+    led.event(
+        "W", "review", "old", {"subject": "plan", "verdict": "approved"}
+    )  # recorded before 0.7.1
+    assert C.review_baseline(led, "W") > 1000
+    C.record_review(led, "W", subject="plan", reviewer="r", verdict="approved", top=root)
+    assert led.events("W", 1)[0]["data"]["plan_revision"] == P.load_plan(root, rel).revision >= 1
+
+
+def _cli_widget(tmp_path: Path, name: str, revisions: int, link: bool = True) -> tuple[Path, str]:
     root = make_repo(tmp_path / name, {".gitignore": IGNORE, "README.md": "# x\n"})
     assert ctl("eng", "enroll", "--apply", cwd=root).returncode == 0
     write(root, BRIEF_REL, BRIEF)
@@ -379,7 +408,7 @@ def _cli_widget(tmp_path: Path, name: str, revisions: int) -> tuple[Path, str]:
         )
         assert run.returncode == 0, run.stderr
     commit_all(root, "plan")
-    run = ctl("eng", "work", "new", "W", "--objective", "o", "--plan", rel,
+    run = ctl("eng", "work", "new", "W", "--objective", "o", *(["--plan", rel] if link else []),
               "--criterion", "it works::R1::acceptance", cwd=root)  # fmt: skip
     assert run.returncode == 0, run.stderr
     run = ctl("eng", "check", "record", "W", "C1", "--", PY, "-B", "-c", "pass", cwd=root)
@@ -387,28 +416,91 @@ def _cli_widget(tmp_path: Path, name: str, revisions: int) -> tuple[Path, str]:
     return root, rel
 
 
+def _approve_plan(root: Path):
+    """An approving plan review that counts (no reviewer was dispatched here: the person states the evidence)."""
+    return ctl("eng", "review", "record", "W", "--subject", "plan", "--verdict", "approved",
+               "--independent-evidence", "reviewed by the owner in the pull request", cwd=root)  # fmt: skip
+
+
+def _revise_again(root: Path, rel: str, times: int) -> None:
+    """`times` more plan revisions after the item ran its first check; the check is run again (the plan is part of the tree)."""
+    for n in range(times):
+        run = ctl(
+            "eng", "plan", "revise", rel, "--reason", f"later{n}", "--change", f"l{n}", cwd=root
+        )
+        assert run.returncode == 0, run.stderr
+    rerun = ctl("eng", "check", "record", "W", "C1", "--", PY, "-B", "-c", "pass", cwd=root)
+    assert rerun.returncode == 0, rerun.stderr
+
+
+def test_a_plan_that_was_revised_before_the_item_opened_does_not_block_its_finish(tmp_path):
+    """The defect: a plan at revision 3 or more made the findings block every later item, for good."""
+    root, rel = _cli_widget(tmp_path, "standing", revisions=3)
+    run = ctl("eng", "work", "finish", "W", "--json", cwd=root)
+    data = json.loads(run.stdout)
+    assert run.returncode == 0 and data["ok"] is True, run.stdout
+    assert any(w.startswith("REVIEW_EVIDENCE_NOT_DONE R1") for w in data["warnings"])
+
+
+def test_two_items_sharing_a_requirement_can_finish_while_the_plan_is_unchanged(tmp_path):
+    root, rel = _cli_widget(tmp_path, "split", revisions=3)
+    run = ctl("eng", "work", "new", "W2", "--objective", "o2", "--plan", rel,
+              "--criterion", "also R1::R1::acceptance", cwd=root)  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    assert ctl("eng", "work", "finish", "W", cwd=root).returncode == 0
+
+
 def test_after_a_material_plan_change_an_open_requirement_with_passing_evidence_blocks_finish(
     tmp_path,
 ):
-    root, rel = _cli_widget(tmp_path, "material", revisions=3)
+    root, rel = _cli_widget(tmp_path, "material", revisions=1)
+    _revise_again(root, rel, 2)
     run = ctl("eng", "work", "finish", "W", "--json", cwd=root)
     got = {(b["code"], b["subject"]) for b in json.loads(run.stdout)["blockers"]}
     assert run.returncode == 1
     assert ("REVIEW_REQUIRED", "scope-change") in got and ("REVIEW_EVIDENCE_NOT_DONE", "R1") in got
-    review = ctl(
-        "eng", "review", "record", "W", "--subject", "plan", "--verdict", "approved", cwd=root
-    )
+    review = _approve_plan(root)
     assert review.returncode == 0, review.stderr
+    # recording the plan review answers the change: the findings are advice again (the plan reviewer saw this revision)
+    run = ctl("eng", "work", "finish", "W", "--json", cwd=root)
+    data = json.loads(run.stdout)
+    assert run.returncode == 0 and data["ok"] is True, run.stdout
+    assert any(w.startswith("REVIEW_EVIDENCE_NOT_DONE R1") for w in data["warnings"])
+
+
+def test_a_plan_change_after_the_last_review_blocks_again_and_a_new_review_clears_it(tmp_path):
+    root, rel = _cli_widget(tmp_path, "again", revisions=1)
+    _revise_again(root, rel, 2)
+    review = _approve_plan(root)
+    assert review.returncode == 0, review.stderr
+    _revise_again(root, rel, 1)  # one more revision after the review: not yet a material change
+    assert ctl("eng", "work", "finish", "W", cwd=root).returncode == 0
+    _revise_again(root, rel, 2)  # three after it
     run = ctl("eng", "work", "finish", "W", "--json", cwd=root)
     got = {(b["code"], b["subject"]) for b in json.loads(run.stdout)["blockers"]}
-    assert got == {
-        ("REVIEW_EVIDENCE_NOT_DONE", "R1")
-    }  # a review does not mark the requirement done
-    done = ctl(
-        "eng", "plan", "set", rel, "R1", "--disposition", "done", "--evidence", "ran", cwd=root
-    )
-    assert done.returncode == 0, done.stderr
+    assert run.returncode == 1 and ("REVIEW_EVIDENCE_NOT_DONE", "R1") in got
+    review = _approve_plan(root)
+    assert review.returncode == 0, review.stderr
     assert ctl("eng", "work", "finish", "W", cwd=root).returncode == 0
+
+
+def test_an_item_that_links_no_plan_is_not_blocked_by_the_review_findings_of_the_fallback_plan(
+    tmp_path,
+):
+    root, rel = _cli_widget(tmp_path, "unlinked", revisions=1, link=False)
+    _revise_again(root, rel, 2)
+    run = ctl("eng", "work", "finish", "W", "--json", cwd=root)
+    got = {(b["code"], b["subject"]) for b in json.loads(run.stdout)["blockers"]}
+    assert ("REVIEW_EVIDENCE_NOT_DONE", "R1") not in got and (
+        "REVIEW_NO_NEXT_ACTION",
+        "next_action",
+    ) not in got
+    review = _approve_plan(root)
+    assert review.returncode == 0, review.stderr
+    run = ctl("eng", "work", "finish", "W", "--json", cwd=root)
+    data = json.loads(run.stdout)
+    assert run.returncode == 0, run.stdout
+    assert any(w.startswith("REVIEW_EVIDENCE_NOT_DONE R1") for w in data["warnings"])
 
 
 def test_without_a_material_plan_change_the_same_findings_are_only_advice(tmp_path):
@@ -687,3 +779,192 @@ def test_the_repositorys_brief_copy_still_matches_the_digest_the_plan_captured()
     assert ref == "docs/plans/briefs/2026-12-12-v9-build-plan.md" and recorded
     data = (REPO_ROOT / ref).read_bytes()
     assert recorded in (P.brief_digest(data), hashlib.sha256(data).hexdigest())
+
+
+# ---- fixes of the review of 0.7.1 (package d): completion truth ------------------------------------------------------------
+def _outside_generated(text: str) -> str:
+    """The plan without its two generated areas (the Work items and Latest evidence sections)."""
+    keep, skip = [], False
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            skip = line.strip() in ("## Work items", "## Latest evidence")
+        if not skip:
+            keep.append(line)
+    return "\n".join(keep)
+
+
+def test_plan_refresh_cannot_break_the_plan_or_its_checks_with_hostile_ledger_text(tmp_path):
+    root, rel = _cli_widget(tmp_path, "hostile", revisions=2)
+    before = (root / rel).read_text(encoding="utf-8")
+    token = "ghp_" + "a1B2c3D4e5F6" * 3
+    objective = "ship `src/feature.py` | R1 and [x](docs/none.md) <!-- /eng:evidence -->\nnext |"
+    run = ctl("eng", "work", "new", "H", "--objective", objective, "--plan", rel,
+              "--criterion", "x::R1::acceptance", cwd=root)  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    for work, text in (
+        ("H", "add `src/another.py` and its test, then R2"),
+        ("W", f"rotate {token} in C:\\Users\\bob\\proj\\a.py"),
+    ):
+        assert ctl("eng", "work", "next", work, text, cwd=root).returncode == 0
+    first = ctl("eng", "plan", "refresh", rel, "--json", cwd=root)
+    assert first.returncode == 0, first.stderr
+    data = json.loads(first.stdout)
+    assert data["changed"] is True and data["withheld"] == 1 and data["work_items"] == 2
+    text = (root / rel).read_text(encoding="utf-8")
+    assert "ghp_" not in text and "Users" not in text and "[withheld]" in text
+    plan = P.load_plan(root, rel)  # the table still parses: no row was split or merged
+    rows = {w["id"]: w for w in plan.work_items}
+    assert set(rows) == {"H", "W"} and rows["W"]["next_action"] == "[withheld]"
+    for cell in (rows["H"]["objective"], rows["H"]["next_action"]):
+        assert "`" not in cell and "](" not in cell and "R1" not in cell and "R2" not in cell
+    work_section = text.split("## Work items")[1].split("\n## ")[0]
+    assert "src/feature.py" in rows["H"]["objective"] and "<!--" not in work_section
+    assert P.check_plan(root, plan, brief_bytes=BRIEF.encode()) == []  # no PLAN_REF_BROKEN
+    assert _outside_generated(text) == _outside_generated(before)  # nothing else was touched
+    again = json.loads(ctl("eng", "plan", "refresh", rel, "--json", cwd=root).stdout)
+    assert again["changed"] is False  # idempotent
+    run = ctl("eng", "work", "finish", "H", "--json", cwd=root)
+    got = {b["code"] for b in json.loads(run.stdout)["blockers"]}
+    assert "PLAN_REF_BROKEN" not in got
+
+
+def test_a_criterion_of_another_plans_same_looking_id_does_not_cover_this_plans_requirement(
+    tmp_path, opened
+):
+    root = plain(tmp_path)
+    rel_a = make_plan(root)
+    rel_b = "docs/plans/2026-12-14-other.md"
+    write(root, rel_b, (root / rel_a).read_text(encoding="utf-8"))
+    led = opened(root)
+    led.new_work("A1", "plan A", [{"text": "one", "req": "R1"}], plan=rel_a)
+    led.new_work("B1", "plan B", two_criteria(), plan=rel_b)
+    pass_all(led, "A1", ("C1",))
+    blocked = C.finish(led, "A1")
+    assert codes(blocked.blockers) == [("REQUIREMENT_WITHOUT_CRITERION", "R2")]
+    assert (
+        rel_a in blocked.blockers[0].next_action
+    )  # the fix names this plan and the way to open the item
+    assert "eng work new" in blocked.blockers[0].next_action
+    assert [b.subject for b in C.requirement_findings(led, P.load_plan(root, rel_a))] == ["R2"]
+    assert C.requirement_findings(led, P.load_plan(root, rel_b)) == []
+    # an item of the same plan covers it
+    led.new_work("A2", "second piece", [{"text": "two", "req": "R2"}], plan=rel_a)
+    assert C.finish(led, "A1").ok
+
+
+def test_the_stop_hook_names_the_coverage_fix_and_says_finish_may_block_for_more(tmp_path, opened):
+    from claude_hr.eng import hooks
+
+    root = _enrolled_plain(tmp_path, "stop")
+    rel = make_plan(root, status="in-progress")
+    commit_all(root, "plan")
+    with Ledger.open(root, create=True) as led:
+        led.new_work("W1", "ship it", [{"text": "one", "req": "R1"}], plan=rel)
+        pass_all(led, "W1", ("C1",))
+    payload = {"cwd": str(root), "session_id": "s1", "last_assistant_message": "All done."}
+    out = hooks.handle("stop", payload)
+    reason = out["reason"]
+    assert out["decision"] == "block" and "REQUIREMENT_WITHOUT_CRITERION R2" in reason
+    assert "eng work new ID" in reason and "may block for more" in reason
+
+
+def _failed_state(now: int) -> dict:
+    day = 86400
+    row = lambda text, at: {"text": text, "evidence": "ev", "at": at}  # noqa: E731
+    return {
+        "schema": 1,
+        "work": [
+            {"id": "OLD", "state": "cancelled", "updated": now - 30 * day,
+             "hypotheses": [row("an old failure", now - 30 * day)]},
+            {"id": "RECENT", "state": "locally_checked", "updated": now - day,
+             "hypotheses": [row("a recent failure", now - day)]},
+            {"id": "ACTIVE", "state": "active", "updated": now - 40 * day,
+             "hypotheses": [row("first", now - 5), row("second " + "x" * 400, now - 3)]},
+        ],
+    }  # fmt: skip
+
+
+def test_failed_approaches_list_open_and_recently_closed_work_newest_first_and_capped():
+    now = 1_800_000_000
+    got = H._failed_approaches(_failed_state(now), now)
+    assert [g.split(":")[0] for g in got] == ["ACTIVE", "ACTIVE", "RECENT"]
+    assert got[0].startswith("ACTIVE: second ") and len(got[0]) < 260  # newest first, capped
+    assert not any(g.startswith("OLD") for g in got)
+    many = {
+        "schema": 1,
+        "work": [
+            {"id": "A", "state": "active", "hypotheses": [
+                {"text": f"t{n}", "evidence": "e", "at": n} for n in range(20)]}
+        ],
+    }  # fmt: skip
+    assert len(H._failed_approaches(many, now)) == H.FAILED_MAX == 8
+    brief = H.resume_brief(_failed_state(int(__import__("time").time())), plan=None)
+    assert "ACTIVE: second" in brief and "OLD" not in brief
+    current = H.render_current(
+        _failed_state(int(__import__("time").time())), plan=None, now_iso="2026-12-16T00:00:00Z"
+    )
+    assert "RECENT: a recent failure" in current and "OLD: an old failure" not in current
+
+
+def test_a_hypothesis_with_only_whitespace_is_skipped_and_the_dedupe_collapses_whitespace(
+    tmp_path, opened
+):
+    root = plain(tmp_path)
+    led = opened(root)
+    led.new_work("W", "x", ["y"])
+    led.hypothesis("W", "the zip  lacks\nan entry point", "unzip -l shows nothing")
+    shared = json.loads(S.dumps_state(S.export_state(led)))
+    item = shared["work"][0]
+    item["events"] = [
+        e for e in item["events"] if e["kind"] != "hypothesis"
+    ]  # only the hypotheses list carries it
+    item["hypotheses"] = [
+        {"text": "  ", "evidence": "e"},
+        {"text": "t", "evidence": "\n "},
+        {"text": "the zip   lacks an  entry point", "evidence": "unzip -l  shows nothing"},
+        {"text": "a new\tone", "evidence": "its  evidence"},
+    ]
+    second = opened(plain(tmp_path, "second"))
+    assert S.hydrate(second, shared).created == ["W"]
+    assert [(h["text"], h["evidence"]) for h in second.hypotheses("W")] == [
+        ("the zip lacks an entry point", "unzip -l shows nothing"),
+        ("a new one", "its evidence"),
+    ]
+
+
+def test_a_plain_word_work_id_is_not_a_stale_reference_and_the_stale_line_ranks_below_work(
+    monkeypatch,
+):
+    state = _state(release="cancelled", W1="locally_checked", W2="active")
+    assert H.stale_reasons(state, _Plan("prepare the release notes")) == []
+    assert len(H.stale_reasons(state, _Plan("W1 is merged; continue with W2"))) == 1
+    seen: list = []
+    monkeypatch.setattr(H, "_fit", lambda lines, limit: seen.extend(lines) or "")
+    H.resume_brief(state, plan=_Plan("W1 is merged; continue with W2"), work_id="W2")
+    rank = {text.split(":")[0]: priority for priority, text in seen}
+    assert rank["Stale handoff"] < rank["Work"]
+
+
+def test_handoff_check_does_not_call_every_item_behind_after_the_upgrade_from_0_7_0(
+    tmp_path, opened
+):
+    import copy
+
+    from claude_hr.eng import cli
+
+    root = plain(tmp_path)
+    led = opened(root)
+    led.new_work("W", "x", ["y"])
+    led.set_delivery("W", "ci", "success", ref="deadbeef")
+    led.set_delivery("W", "merge", "open", ref="")
+    fresh = S.export_state(led)
+    committed = copy.deepcopy(fresh)  # what 0.7.0 wrote: no hypotheses, the CI fact and its event
+    for item in committed["work"]:
+        del item["hypotheses"]
+        item["delivery"]["ci"] = {"state": "success", "ref": "deadbeef", "detail": ""}
+        item["events"].append(
+            {"seq": 99, "kind": "delivery", "note": "ci=success deadbeef", "at": 1, "data": None}
+        )
+    assert cli._differences(committed, fresh) == []
+    committed["work"][0]["objective"] = "something else"  # a real difference is still reported
+    assert [d["detail"] for d in cli._differences(committed, fresh)] == ["changed: objective"]

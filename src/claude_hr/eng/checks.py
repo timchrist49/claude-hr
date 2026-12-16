@@ -32,14 +32,15 @@ Limits and readings (see the deviations in the V9-CHECKS report):
   writes one with the recipe sha it reviewed. A rejecting verdict never clears anything.
 * The fingerprint is the ledger's (fingerprint.ignore_for), so evidence recorded here and judged by the ledger agree.
 * Codes of this module (not in model.BLOCKER_CODES): REQUIREMENT_WITHOUT_CRITERION (a root item that links a plan, while
-  a requirement of it is open or in-progress and no criterion of any item that is not cancelled names it),
+  a requirement of it is open or in-progress and no criterion of an item of that same plan that is not cancelled names it),
   RECIPE_BUILD_NOT_CHECKED (a warning from `unchecked_builds`: a build or package check without `produces`, or that no
   check `needs`) and the plan module's PLAN_DONE_WITH_OPEN_REQUIREMENTS.
 * A root item finished with no recipe file at all still finishes (a new private repository has none) but carries
   CRITERIA_ONLY_NOTICE: printed, stored as a `criteria_only` event and shown in the handoff; `recipe_notice(top)` gives the
   same words to a caller that only has the folder.
-* REVIEW_UNCLAIMED_FILES, REVIEW_EVIDENCE_NOT_DONE and REVIEW_NO_NEXT_ACTION block a root item (`findings`) only when the
-  plan was materially changed (`review_findings`: the scope-change trigger is due); otherwise they are advice.
+* REVIEW_EVIDENCE_NOT_DONE and REVIEW_NO_NEXT_ACTION block a root item that links a plan (`findings`) only when the plan
+  was materially changed since the item's last recorded plan review, or since its first check (`review_findings`,
+  `review_baseline`); otherwise they are advice. REVIEW_UNCLAIMED_FILES is advice only: no requirement has a Files list.
 * Evidence records the revision of the linked plan, else of the authoritative plan of an enrolled project, else 0.
 
 Errors are EngError: bad-state, no-recipe, unknown-check, unknown-criterion, empty, bad-argv, tree-unavailable and the
@@ -893,11 +894,14 @@ def record_review(
         "findings": [short(f, 200) for f in findings or ()][:20],
         **{str(k): v for k, v in (extra or {}).items()},
     }
+    item = ledger.get(work_id)
+    root = _item_top(ledger, item, top)
     if subject == "check-definition":
-        item = ledger.get(work_id)
-        root = _item_top(ledger, item, top)
         rs = load_recipe(root) if root is not None else None
         data["recipe_sha256"] = rs.sha256 if rs is not None else ""
+    data.setdefault(
+        "plan_revision", _plan_revision(root, item)
+    )  # review_baseline: what this review looked at
     return ledger.event(work_id, "review", note or f"{subject}: {verdict}", data)
 
 
@@ -1230,27 +1234,38 @@ def _linked_plan(top: Path | None, item: dict, plan):
         return None  # _plan_blockers already reports a missing or unparseable plan
 
 
-def requirement_findings(ledger, plan) -> list[Blocker]:
-    """REQUIREMENT_WITHOUT_CRITERION for every requirement still open or in-progress that no criterion of any work item
-    that is not cancelled names (a criterion's `REQ` is how a requirement gets judged: through that criterion's check).
-    A deferred, superseded or dropped requirement is exempt: check_plan already demands its reason. A code of this
-    module (not in model.BLOCKER_CODES)."""
-    named = {
-        c.get("req")
-        for it in ledger.list_work(here_only=False)
-        if it["state"] != "cancelled"
-        for c in it["criteria"]
-        if c.get("req")
-    }
-    path = getattr(plan, "path", "") or "PLAN"
+def _same_plan(a: str, b: str) -> bool:
+    norm = lambda s: str(s or "").replace("\\", "/").strip().removeprefix("./")  # noqa: E731
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def requirement_findings(ledger, plan, top=None) -> list[Blocker]:
+    """REQUIREMENT_WITHOUT_CRITERION for every requirement still open or in-progress that no criterion of a work item of
+    THIS plan (by plan file and requirement ID: another plan's R2 is another requirement) that is not cancelled names (a
+    criterion's `REQ` is how a requirement gets judged: through that criterion's check). An item counts when it links this
+    plan; one that links no plan counts when this plan is the project's authoritative one (`top`), or when there is no
+    authoritative plan to say otherwise. A deferred, superseded or dropped requirement is exempt: check_plan already
+    demands its reason. A code of this module (not in model.BLOCKER_CODES)."""
+    path = getattr(plan, "path", "") or ""
+    auth = _authoritative_plan(top) if top is not None else None
+    unlinked_here = not auth or _same_plan(auth, path)
+    named = set()
+    for it in ledger.list_work(here_only=False):
+        if it["state"] == "cancelled":
+            continue
+        mine = (_same_plan(it["plan"], path) if it.get("plan") else unlinked_here) or not path
+        if mine:
+            named |= {c["req"] for c in it["criteria"] if c.get("req")}
+    path = path or "PLAN"
     return [
         Blocker(
             "REQUIREMENT_WITHOUT_CRITERION",
             r.id,
-            f"{r.id} is {r.disposition} and no work item has a criterion for it, so no check will ever judge it",
-            f"give the item that delivers it a criterion: {CTL} eng work revise WORK --reason T --criterion "
-            f"'TEXT::{r.id}::acceptance' --next T (repeat --criterion for each one it keeps: a revision replaces them), "
-            f"or open an item for it; or defer it with the owner's authorization: {CTL} eng plan revise "
+            f"{r.id} is {r.disposition} and no work item of this plan has a criterion for it, so no check will ever judge it",
+            f"give it a criterion: open its item with {CTL} eng work new ID --objective T --plan {path} --criterion "
+            f"'TEXT::{r.id}::acceptance', or add it to the item that delivers it with {CTL} eng work revise WORK "
+            f"--reason T --criterion 'TEXT::{r.id}::acceptance' --next T (a revision replaces the criteria: repeat each "
+            f"one it keeps); or defer it with the owner's authorization: {CTL} eng plan revise "
             f"{path} --reason T --change T --defer {r.id}:WHO, then eng plan set {path} {r.id} --disposition deferred",
         )
         for r in plan.requirements
@@ -1260,7 +1275,7 @@ def requirement_findings(ledger, plan) -> list[Blocker]:
 
 def _coverage_blockers(ledger, top, item: dict, plan) -> list[Blocker]:
     loaded = _linked_plan(top, item, plan)
-    return requirement_findings(ledger, loaded) if loaded is not None else []
+    return requirement_findings(ledger, loaded, top) if loaded is not None else []
 
 
 def _authoritative_plan(top: Path) -> str | None:
@@ -1415,11 +1430,11 @@ CRITERIA_ONLY_NOTICE = (
     "so a broken build is not detected"
 )
 CRITERIA_ONLY_EVENT = "criteria_only"
-REVIEW_FINDINGS_THAT_BLOCK = (
-    "REVIEW_UNCLAIMED_FILES",
-    "REVIEW_EVIDENCE_NOT_DONE",
-    "REVIEW_NO_NEXT_ACTION",
-)
+REVIEW_FINDINGS_THAT_BLOCK = ("REVIEW_EVIDENCE_NOT_DONE", "REVIEW_NO_NEXT_ACTION")
+# REVIEW_UNCLAIMED_FILES needs a Files list per requirement, and the plan format has no such column: nothing on the finish
+# path can feed it, so it would be a blocker that never fires. It stays advice (it shows when a caller does supply files).
+REVIEW_FINDINGS_ADVICE_ONLY = ("REVIEW_UNCLAIMED_FILES",)
+_PLAN_REVIEW_SUBJECTS = ("plan", "scope-change", "plan-review-due", "requirements-intake")
 
 
 def recipe_notice(top) -> str:
@@ -1461,16 +1476,36 @@ def unchecked_builds(recipe) -> list[Blocker]:
     return out
 
 
-def review_findings(findings, due) -> tuple[list[Blocker], list[str]]:
-    """(blockers, advisory lines) from the deterministic review findings of a finish. REVIEW_UNCLAIMED_FILES,
-    REVIEW_EVIDENCE_NOT_DONE and REVIEW_NO_NEXT_ACTION block when the plan was materially changed (the scope-change
-    trigger is due: a quarter of the requirement IDs changed, or three plan revisions); otherwise they are only
-    advice. The other findings are not this function's business (conflicting evidence is a trigger already)."""
-    material = any(getattr(t, "name", None) == "scope-change" for t in due or ())
-    chosen = [b for b in findings or () if b.code in REVIEW_FINDINGS_THAT_BLOCK]
+def review_baseline(ledger, work_id: str) -> int:
+    """The plan revision the item's last recorded plan review looked at (0: none recorded). A review recorded before
+    0.7.1 carries no revision: it counts as covering every revision so far (a huge number). A review that was only
+    claimed (self_approved) clears nothing."""
+    best = 0
+    for ev in ledger.events(work_id, _EVENT_SCAN):
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        if ev["kind"] != "review" or str(data.get("subject") or "") not in _PLAN_REVIEW_SUBJECTS:
+            continue
+        if str(data.get("verdict") or "").strip().lower() == SELF_APPROVED:
+            continue
+        raw = data.get("plan_revision")
+        best = max(best, raw if isinstance(raw, int) and raw >= 0 else 10**9)
+    return best
+
+
+def review_findings(findings, due, material=None) -> tuple[list[Blocker], list[str]]:
+    """(blockers, advisory lines) from the deterministic review findings of a finish. REVIEW_EVIDENCE_NOT_DONE and
+    REVIEW_NO_NEXT_ACTION block only when the plan was materially changed since the item's last recorded plan review (or,
+    without one, since the item first ran a check): `material` says so (eng work finish computes it from the plan
+    revisions after that point). Otherwise, and for an item that links no plan, they are advice, and so is
+    REVIEW_UNCLAIMED_FILES always. `material=None`: the scope-change trigger in `due` decides. The other findings are not
+    this function's business (conflicting evidence is a trigger already)."""
+    if material is None:
+        material = any(getattr(t, "name", None) == "scope-change" for t in due or ())
+    blocking = [b for b in findings or () if b.code in REVIEW_FINDINGS_THAT_BLOCK]
+    advice = [b for b in findings or () if b.code in REVIEW_FINDINGS_ADVICE_ONLY]
     if material:
-        return chosen, []
-    return [], [b.line() for b in chosen]
+        return blocking, [b.line() for b in advice]
+    return [], [b.line() for b in blocking + advice]
 
 
 # ---- finish and status ----------------------------------------------------------------------------------------------------
