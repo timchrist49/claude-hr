@@ -46,6 +46,7 @@ _SHA = re.compile(r"[0-9a-fA-F]{7,64}\Z")
 _LABEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._:-]{0,49}\Z"
 )  # a label GitHub accepts (at most 50 characters), nothing odd
+_LABEL_PAGES = 100  # pages of 100 read from the label lookup (10 000 records of ours; every one carries the marker)
 # Who may have opened a record that find_issue / find_pr adopts: GitHub's author_association for a maintainer. Anyone can
 # open an issue that carries a guessable marker; such a record is listed in `untrusted` and never returned.
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -55,7 +56,12 @@ GH_HOSTNAME = "github.com"
 
 
 class Offline(Exception):
-    """The host could not be reached (or answered with a transient failure): queue the operation and retry later."""
+    """The host could not be reached (or answered with a transient failure): queue the operation and retry later.
+    `status` is the HTTP status of a transient answer (429, 5xx), 0 when nothing came back (timeout, no network)."""
+
+    def __init__(self, message: str = "GitHub could not be reached", status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class Conflict(Exception):
@@ -166,7 +172,8 @@ class Remote(Protocol):
     def checks(self, sha: str) -> list[RemoteCheck]: ...
 
     # Optional (read with getattr; absent or failing means "unknown"): required_checks(branch) -> list[str] | None,
-    # deployment(sha) -> {"state", "ref", "url"} | None, release(tag) -> {"tag", "url", "draft"} | None.
+    # deployment(sha) -> {"state", "ref", "url"} | None, release(tag) -> {"tag", "url", "draft"} | None; for the
+    # work label: ensure_label(name) -> bool (it exists, or was made) and add_label(number, name).
 
 
 def _need_repo(repo: str) -> str:
@@ -441,6 +448,17 @@ class FixtureRemote:
         self._answer()
         return self._issue(rec)
 
+    def ensure_label(self, name: str, color: str = "5319e7", description: str = "") -> bool:
+        self._gate()
+        return True
+
+    def add_label(self, number: int, name: str) -> None:
+        self._gate()
+        state = self._load()
+        rec = self._issue_rec(state, number)
+        rec["labels"] = sorted({*rec["labels"], str(name)})
+        self._save(state)
+
     def find_pr(self, head: str) -> RemotePR | None:
         self._gate()
         self.untrusted = []
@@ -619,6 +637,7 @@ class GhRemote:
             None  # the account gh is logged in as, read once ("" when it cannot be read)
         )
         self.untrusted: list[int] = []  # records the last find_* passed over: opened by a stranger
+        self._labels: dict[str, bool] = {}  # ensure_label: what GitHub said, once per run
 
     # ---- who opened a record
     def _own_login(self) -> str:
@@ -686,7 +705,7 @@ class GhRemote:
         if status in (409, 412):
             return Conflict("GitHub refused the write: the record changed")
         if status == 429 or 500 <= status <= 599:
-            return Offline(f"GitHub is unavailable (HTTP {status})")
+            return Offline(f"GitHub is unavailable (HTTP {status})", status)
         if status:
             return RemoteError(status)
         low = stderr.lower()
@@ -736,11 +755,13 @@ class GhRemote:
     # ---- Remote
     def find_issue(self, marker: str, label: str = "") -> RemoteIssue | None:
         """The record holding `marker`, looked for in three ways so that it is found however many issues the repository
-        has: the search API (finds an old record in a huge repository, but is indexed with a delay), the issues that carry
-        `label` (the record's own label, set when it was created: no index lag, so a retry right after a lost create
-        response finds it), then the issue list, oldest first, at most `max_pages` pages of 100 (a repository of more
-        than that many issues is only covered by the first two ways). Offline stops the search; any other failure of a
-        way goes on to the next."""
+        has: the issues that carry `label` (the label every record gets when it is created: listed to the end, no index
+        lag, so a retry right after a lost create response finds it), then the search API (finds a record made before the
+        label existed in a huge repository, but is indexed with a delay), then the plain issue list, oldest first, at
+        most `max_pages` pages of 100 (a repository of more than that many issues is only covered by the first two ways).
+        A transport failure (nothing came back) stops the search; a refusal or an HTTP 429/5xx of the label lookup or of
+        the search goes on to the next way, and so does the plain list, except that a failure after its first page is
+        Offline (the write is queued and retried, never a second record made on a half-read list)."""
         self.untrusted = []
         if not marker:
             return None
@@ -759,23 +780,8 @@ class GhRemote:
             self.untrusted = sorted(strangers)
             return found
 
-        query = f'"{marker.replace(chr(34), " ")}" repo:{self.repo} in:body is:issue'
-        try:
-            data = self._api(
-                "GET",
-                "search/issues",
-                params={"q": query, "sort": "created", "order": "asc", "per_page": "100"},
-            )
-        except RemoteError:
-            data = None  # search is rate limited (30 a minute) and may be unavailable: the other ways still work
-        found = scan(data.get("items") if isinstance(data, dict) else None)
-        if found is not None:
-            return finish(found)
-        listings = [{}]
-        if _LABEL.match(label or ""):
-            listings.insert(0, {"labels": label})
-        for extra in listings:
-            for page in range(1, self._max_pages + 1):
+        def listing(extra: dict[str, str], pages: int) -> RemoteIssue | None:
+            for page in range(1, pages + 1):
                 try:
                     rows = self._api(
                         "GET",
@@ -789,18 +795,68 @@ class GhRemote:
                             **extra,
                         },
                     )
-                except RemoteError:
+                except (RemoteError, Offline) as exc:
+                    if isinstance(exc, Offline) and not exc.status:
+                        raise  # nothing came back: stop, the write is queued
                     if extra:
-                        break  # the label lookup is a shortcut: the plain list follows
-                    raise
+                        return None  # the label lookup is a shortcut: the next way follows
+                    if page == 1 or isinstance(exc, Offline):
+                        raise
+                    raise Offline("the issue list could not be read to the end") from None
                 if not isinstance(rows, list):
-                    break
+                    return None
                 found = scan(rows)
-                if found is not None:
-                    return finish(found)
-                if len(rows) < 100:
-                    break
-        return finish(None)
+                if found is not None or len(rows) < 100:
+                    return found
+            return None
+
+        if _LABEL.match(label or ""):
+            found = listing({"labels": label}, _LABEL_PAGES)
+            if found is not None:
+                return finish(found)
+        query = f'"{marker.replace(chr(34), " ")}" repo:{self.repo} in:body is:issue'
+        try:
+            data = self._api(
+                "GET",
+                "search/issues",
+                params={"q": query, "sort": "created", "order": "asc", "per_page": "100"},
+            )
+        except (RemoteError, Offline) as exc:
+            if isinstance(exc, Offline) and not exc.status:
+                raise
+            data = None  # search is rate limited (30 a minute) and may be unavailable: the other ways still work
+        found = scan(data.get("items") if isinstance(data, dict) else None)
+        if found is not None:
+            return finish(found)
+        return finish(listing({}, self._max_pages))
+
+    def ensure_label(self, name: str, color: str = "5319e7", description: str = "") -> bool:
+        """Make sure the repository has label `name` (once per run): True when it exists (created now, or `already_exists`),
+        False when GitHub refused (no right to create labels: the record is then made without it). Offline is raised."""
+        if not _LABEL.match(name or ""):
+            return False
+        ready = self._labels
+        if name not in ready:
+            body = {"name": name, "color": color, "description": description[:100]}
+            try:
+                self._api("POST", f"repos/{self.repo}/labels", body=body)
+                ready[name] = True
+            except Offline as exc:
+                if not exc.status:
+                    raise
+                ready[name] = False
+            except RemoteError as exc:
+                ready[name] = (
+                    exc.status == 422
+                )  # 422 is `already_exists` (or an invalid name: then create_issue drops it)
+        return ready[name]
+
+    def add_label(self, number: int, name: str) -> None:
+        """Put label `name` on issue `number` (an existing record that was made before the label existed)."""
+        if _LABEL.match(name or ""):
+            self._api(
+                "POST", f"repos/{self.repo}/issues/{int(number)}/labels", body={"labels": [name]}
+            )
 
     def create_issue(self, title: str, body: str, labels: Iterable[str] = ()) -> RemoteIssue:
         payload: dict[str, Any] = {"title": title, "body": body}

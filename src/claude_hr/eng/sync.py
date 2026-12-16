@@ -18,16 +18,20 @@ How it stays correct:
   offline, it stays queued and `replay` retries the queue in order, stopping at the first `Offline`. A later operation
   for the same work item and record supersedes an earlier queued one, so a backlog writes once.
 * **Delivery facts.** The candidate commit, CI, merge, release and deployment stay five separate facts; CI and merge are
-  read from the remote (the checks of the candidate commit, the pull request), the release from a tag on the merge or
-  candidate commit that the base branch contains (plus the GitHub release of that tag when there is one) and the
-  deployment from the GitHub Deployments of the commit; either one falls back to what the caller already recorded and is
-  absent when nothing says. CI follows the REQUIRED checks (`required_checks_for`: the project's list, else the base
+  read from the remote (the checks of the candidate commit, the pull request), the release from a tag on the merge (or
+  head) commit of the work item's OWN pull request that the pull request's base branch contains (plus the GitHub
+  release of that tag when there is one) and the deployment from the GitHub Deployments of that commit; without a
+  pull request there is neither (a commit the item did not change says nothing about it); either one falls back to what
+  the caller already recorded and is absent when nothing says. CI follows the REQUIRED checks (`required_checks_for`: the project's list, else the base
   branch's protection): a missing, queued or running one is `pending`, a failed, cancelled, skipped or neutral one is
   `failure`. Nothing is invented: no checks means `unknown`, and without a required list a skipped or neutral check keeps
   CI `unknown` (it is `success` only when every reported check passed, and then says no required list was known).
-* **Finding the record.** The record is found by its marker through the search API, then by its label
-  `claude-hr-work:<id>` (put on it when it is created), then by the issue list; so a repository with thousands of issues
-  and a retry after a lost create response both find it instead of opening a second one.
+* **Finding the record.** Every record carries ONE label, `claude-hr-work` (made once on the repository, put on the record
+  when it is created; the work ID is only in the body marker). The record is found by its marker among the issues that
+  carry that label (listed to the end: no index lag, no cap), then through the search API (records made by 0.7.0 and
+  earlier have no label; one found that way gets the label with its next update), then by the plain issue list; so a
+  repository with thousands of issues and a retry after a lost create response both find it instead of opening a
+  second one.
 
 * **Only a maintainer's record is adopted.** A record found by marker or head branch is used only when the remote says
   a maintainer (or the account `gh` is logged in as) opened it; anyone can file an issue that carries a guessable
@@ -39,7 +43,7 @@ implements it, `MemoryStore` is the in-memory one for tests. None of this is hoo
 
 Public entry points: `MARKER`, `BEGIN`, `END`, `split_managed`, `replace_managed`, `render_record`, `SyncStore`,
 `MemoryStore`, `SyncResult`, `check_binding`, `idempotency_key`, `delivery_facts`, `required_checks_for`,
-`git_release_tags`, `work_label`, `sync_work`, `discover`, `replay`, `resolve_conflict`.
+`git_release_tags`, `WORK_LABEL`, `sync_work`, `discover`, `replay`, `resolve_conflict`.
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ from typing import Any, Protocol
 
 from .errors import EngError
 from .model import DELIVERY_STAGES, WORK_ID, short
+from .project import CHECK_NAME
 from .remote import Conflict, Offline, Remote, RemoteError, RemoteIssue, RemotePR
 from .state import has_absolute_path, scan_secrets
 
@@ -414,6 +419,9 @@ class SyncResult:
     queued: list[str] = field(default_factory=list)  # idempotency keys still pending
     delivery: dict = field(default_factory=dict)  # {stage: {state, ref, detail}}
     errors: list[str] = field(default_factory=list)  # RemoteError messages (short and fixed)
+    by_work: dict[str, list[str]] = field(
+        default_factory=dict
+    )  # the actions above, split by the work item whose queued write made them
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -475,11 +483,28 @@ def _payload_hash(payload: dict) -> str:
     return _sha(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
-def work_label(work_id: str) -> str:
-    """The label every record of a work item carries (`claude-hr-work:<id>`), a second way to find it. GitHub allows 50
-    characters: a longer work ID gets a digest instead (`claude-hr-work:` + 16 hex digits of the ID's sha256)."""
-    label = f"claude-hr-work:{work_id}"
-    return label if len(label) <= 50 else "claude-hr-work:" + _sha(work_id)[:16]
+WORK_LABEL = "claude-hr-work"  # ONE label on every record this tool makes (the work ID lives in the body marker only)
+
+
+def _label_ready(remote: Remote) -> bool:
+    """The work label exists on the repository (made now when it is not there; a refusal means: go on without it)."""
+    ensure = getattr(remote, "ensure_label", None)
+    if ensure is None:
+        return True
+    return bool(ensure(WORK_LABEL, description="record kept in step by claude-hr-ctl eng sync"))
+
+
+def _label_found(remote: Remote, record: Any, result: SyncResult) -> None:
+    """A record made before the label existed (0.7.0 and earlier) gets it with its next update: one more write, only then."""
+    add = getattr(remote, "add_label", None)
+    if add is None or WORK_LABEL in (getattr(record, "labels", None) or ()):
+        return
+    try:
+        if _label_ready(remote):
+            add(record.number, WORK_LABEL)
+            result.actions.append(f"issue:label #{record.number}")
+    except (Offline, RemoteError):
+        pass  # cosmetic: the record is found by its marker whatever happens here
 
 
 def _need_branch(name: str, what: str) -> str:
@@ -595,7 +620,7 @@ def _upsert(remote: Remote, store: SyncStore, entry: dict, result: SyncResult):
     record = _get_linked(ops, link.get(target))
     if record is None:
         if target == "issue":
-            record = remote.find_issue(MARKER.format(id=work_id), work_label(work_id))
+            record = remote.find_issue(MARKER.format(id=work_id), WORK_LABEL)
             _report_untrusted(remote, result, work_id, target, "carries our marker")
         elif payload.get("head"):
             record = remote.find_pr(payload["head"])
@@ -603,7 +628,9 @@ def _upsert(remote: Remote, store: SyncStore, entry: dict, result: SyncResult):
     if record is None:
         body = replace_managed("", work_id, section)
         if target == "issue":
-            record = remote.create_issue(payload["title"], body, [work_label(work_id)])
+            record = remote.create_issue(
+                payload["title"], body, [WORK_LABEL] if _label_ready(remote) else []
+            )
         elif payload.get("create_pr") and payload.get("head"):
             record = remote.create_pr(
                 payload["title"], body, payload["head"], payload.get("base") or "main", True
@@ -654,6 +681,8 @@ def _upsert(remote: Remote, store: SyncStore, entry: dict, result: SyncResult):
             )
             return record
         result.actions.append(f"{target}:update #{record.number}")
+        if target == "issue":
+            _label_found(remote, record, result)
     else:
         result.actions.append(f"{target}:unchanged #{record.number}")
     store.save_link(
@@ -697,6 +726,7 @@ def _drain(remote: Remote, store: SyncStore, result: SyncResult, work_id: str | 
             store.mark(entry["key"], "failed", error="queued for another repository")
             result.errors.append(f"{op}: queued for another repository")
             continue
+        start = len(result.actions)
         try:
             if op in ("issue", "pr"):
                 touched[(entry["work"], op)] = _upsert(remote, store, entry, result)
@@ -711,6 +741,9 @@ def _drain(remote: Remote, store: SyncStore, result: SyncResult, work_id: str | 
         except RemoteError as exc:
             store.mark(entry["key"], "failed", error=str(exc))
             result.errors.append(f"{op}: {exc}")
+        finally:
+            if len(result.actions) > start:
+                result.by_work.setdefault(entry["work"], []).extend(result.actions[start:])
     result.queued = [e["key"] for e in store.pending() if work_id is None or e["work"] == work_id]
     return touched
 
@@ -724,32 +757,51 @@ def _fact(state: str, ref: str = "", detail: str = "") -> dict[str, str]:
     return {"state": state, "ref": ref, "detail": short(detail, 200) if detail else ""}
 
 
+def _plain_names(names: Iterable[Any]) -> tuple[tuple[str, ...], int]:
+    """(the check names that are plain text, how many were dropped): the one validator every required-check name passes,
+    whether it came from the configuration file or from GitHub (a name is printed and compared, so it must be plain)."""
+    kept: list[str] = []
+    dropped = 0
+    for n in names:
+        text = str(n)
+        if not text:
+            continue
+        if CHECK_NAME.match(text):
+            kept.append(text)
+        else:
+            dropped += 1
+    return tuple(dict.fromkeys(kept)), dropped
+
+
 def required_checks_for(
     remote: Remote, configured: Sequence[str] = (), base: str = ""
-) -> tuple[tuple[str, ...], str]:
-    """(names, source) of the checks a commit needs before CI is `success`: the project's `[github] required_checks`
-    (source "configured"), else what protection or the rulesets of `base` (the default branch when empty) require
-    (source "protection"; read through the optional `required_checks` of the remote, any failure is "unknown"), else
-    ((), "none"): then no list is known and CI cannot say a missing check is missing."""
-    names = tuple(dict.fromkeys(str(n) for n in configured if str(n)))
+) -> tuple[tuple[str, ...], str, int]:
+    """(names, source, dropped) of the checks a commit needs before CI is `success`: the project's `[github]
+    required_checks` (source "configured"), else what protection or the rulesets of `base` (the default branch when
+    empty) require (source "protection"; read through the optional `required_checks` of the remote, any failure is
+    "unknown"), else ((), "none"): then no list is known and CI cannot say a missing check is missing. `dropped` counts
+    the names that were not plain text (see `_plain_names`) and so are left out."""
+    names, dropped = _plain_names(configured)
     if names:
-        return names, "configured"
+        return names, "configured", dropped
     read = getattr(remote, "required_checks", None)
     if read is not None:
         try:
             found = read(base)
         except (Offline, RemoteError, ValueError):
             found = None
-        names = tuple(dict.fromkeys(str(n) for n in found or () if str(n)))
+        names, more = _plain_names(found or ())
+        dropped += more
         if names:
-            return names, "protection"
-    return (), "none"
+            return names, "protection", dropped
+    return (), "none", dropped
 
 
 def git_release_tags(top: Any, sha: str, base: str = "") -> list[str]:
     """The tags that point at commit `sha` and are reachable from the base branch (newest version first). The base is
-    `base`, else origin's HEAD, main or master; a remote-tracking branch is preferred over the local one. [] when git
-    cannot say: a tag that the base branch does not contain is not a release of this work."""
+    `base` (the pull request's base branch: only that branch is asked, and a base that is not in this clone, or is not a
+    branch name, gives []), else the default branch: origin's HEAD, main or master. A remote-tracking branch is preferred
+    over the local one. [] when git cannot say: a tag that the base branch does not contain is not a release of this work."""
     from . import gitx
 
     if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
@@ -758,11 +810,14 @@ def git_release_tags(top: Any, sha: str, base: str = "") -> list[str]:
     tags = [t for t in out.decode("utf-8", "replace").splitlines() if t.strip()] if rc == 0 else []
     if not tags:
         return []
-    names = [base] if _BRANCH.match(base or "") else []
-    rc, out, _ = gitx.run_git(top, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
-    if rc == 0:
-        names.append(out.decode("utf-8", "replace").strip().split("/", 1)[-1])
-    names += ["main", "master"]
+    if base:
+        names = [base]
+    else:
+        names = []
+        rc, out, _ = gitx.run_git(top, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+        if rc == 0:
+            names.append(out.decode("utf-8", "replace").strip().split("/", 1)[-1])
+        names += ["main", "master"]
     for name in names:
         if not _BRANCH.match(name or "") or ".." in name:
             continue
@@ -774,12 +829,14 @@ def git_release_tags(top: Any, sha: str, base: str = "") -> list[str]:
     return []
 
 
-def _release_fact(remote: Remote, shas: Sequence[str], tags_for: Any) -> dict[str, str] | None:
-    """The release stage: a tag on the merge or candidate commit that the base branch contains (`tagged`), and `published`
-    (or `draft`) when GitHub also has a release for it. None when there is no such tag."""
+def _release_fact(
+    remote: Remote, shas: Sequence[str], tags_for: Any, base: str = ""
+) -> dict[str, str] | None:
+    """The release stage: a tag on the pull request's merge or head commit that its base branch contains (`tagged`), and
+    `published` (or `draft`) when GitHub also has a release for it. None when there is no such tag."""
     for sha in dict.fromkeys(s for s in shas if s):
         try:
-            tags = tags_for(sha)
+            tags = tags_for(sha, base)
         except Exception:  # noqa: BLE001 - git trouble means "unknown", never a failure of the sync
             tags = []
         if not tags:
@@ -827,20 +884,28 @@ def delivery_facts(
     given: dict | None = None,
     required_checks: Sequence[str] = (),
     tags_for: Any = None,
+    commit: str = "",
 ) -> dict[str, dict[str, str]]:
     """The delivery stages, read from the remote where they live there. Offline reads give `unknown`, never a guess.
 
-    candidate: `recorded` with the commit (the caller's, else the PR head). ci: from the checks of that commit and
-    `required_checks` (see `_ci_fact`; `unknown` with no checks). merge: from the PR (`none`, `open`, `closed`,
-    `merged`). release: a tag on the merge or candidate commit that the base branch contains (`tags_for(sha)` lists
-    them; `tagged`, or `published` / `draft` with a GitHub release). deploy: the latest GitHub deployment status of the
-    merge or candidate commit. Release and deploy are absent when nothing says, and keep the caller's earlier value
-    (`given`) when the remote cannot be read now.
+    candidate: `recorded` with the commit: `commit` (the caller's own, e.g. HEAD for `eng ci`), else the pull request's
+    head (it moves on when the branch is pushed, so a candidate stored earlier does not outlive it), else the one in
+    `given`. ci: from the checks of that commit and `required_checks` (see `_ci_fact`; `unknown` with no checks). merge:
+    from the PR (`none`, `open`, `closed`, `merged`). release: a tag on the PR's merge (else head) commit that the PR's
+    base branch contains (`tags_for(sha, base)` lists them; `tagged`, or `published` / `draft` with a GitHub release).
+    deploy: the latest GitHub deployment status of that commit. Release and deploy are read ONLY through the work item's
+    own pull request: without one (or with `pr` None because it could not be read now) they are absent and keep the
+    caller's earlier value (`given`), never a fact about a commit the item did not change.
     """
     given = dict(given or {})
     out: dict[str, dict[str, str]] = {}
     cand = given.get("candidate") if isinstance(given.get("candidate"), dict) else None
-    sha = str((cand or {}).get("ref") or "") or (pr.head_sha if pr else "")
+    if commit:
+        sha = commit
+    else:
+        sha = (pr.head_sha if pr else "") or str((cand or {}).get("ref") or "")
+        if pr and pr.head_sha and (cand or {}).get("ref") != pr.head_sha:
+            cand = None  # the recorded commit is not this PR's head: its detail does not describe the head
     if sha:
         detail = str((cand or {}).get("detail") or (pr.head if pr else ""))
         if pr and pr.head_sha and pr.head_sha != sha:
@@ -869,9 +934,12 @@ def delivery_facts(
         detail = f"into {pr.base}" + (" (draft)" if pr.draft and pr.state == "open" else "")
         out["merge"] = _fact(pr.state, f"#{pr.number}", detail)
 
-    shas = [pr.merge_sha if pr is not None and pr.merged else "", sha]
+    # only the item's own pull request says which commit the item delivered
+    shas = [pr.merge_sha if pr.merged else "", pr.head_sha] if pr is not None else []
     computed = {
-        "release": _release_fact(remote, shas, tags_for) if tags_for is not None else None,
+        "release": _release_fact(remote, shas, tags_for, pr.base if pr is not None else "")
+        if tags_for is not None
+        else None,
         "deploy": _deploy_fact(remote, shas),
     }
     for stage in ("release", "deploy"):

@@ -48,9 +48,10 @@ _CLIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GITHUB_REPO = re.compile(
     r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/(?P<name>[A-Za-z0-9._-]{1,100})\Z"
 )
-_CHECK_NAME = re.compile(
-    r"[A-Za-z0-9_][^\x00-\x1f\x7f]{0,199}\Z"
-)  # a CI check name: "build (ubuntu, 3.12)" is one
+# A CI check name, from this file or from GitHub (protection, rulesets): printable ASCII only, so that no control or
+# bidi character reaches a terminal; "build (ubuntu, 3.12)" is one. At most 100 characters.
+CHECK_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 ._/:()\[\],+-]{0,99}\Z")
+_CHECK_NAME = CHECK_NAME
 _PROVIDER = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _TOOL = re.compile(r"[A-Za-z0-9_*][A-Za-z0-9_*.:()/-]{0,127}\Z")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}\Z")

@@ -438,6 +438,18 @@ class _Paths:
                 out.append(Path(c))
         return out
 
+    def fixed_dirs(self) -> list[Path]:
+        """The folders a routing launcher lives in whatever PATH the calling process has: the uv tool bin folder (where the
+        claude-hr launchers are), ~/.local/bin and ~/.claude-hr/bin. Never the rest of PATH: a record that depended on it
+        would turn health red when a cron job or a non-login ssh has another PATH, or when an unrelated tool is updated."""
+        first = self.env.get("UV_TOOL_BIN_DIR") or self.env.get("XDG_BIN_HOME") or ""
+        cands = [first, str(self.user_home / ".local" / "bin"), str(self.hr_home / "bin")]
+        return [
+            Path(c)
+            for c in dict.fromkeys(c.strip().strip('"') for c in cands)
+            if c and os.path.isabs(c)
+        ]
+
     def which(self, name: str) -> str | None:
         exts = (".exe", ".cmd", ".bat", ".com") if os.name == "nt" else ("",)
         for d in self.search_dirs():
@@ -539,8 +551,11 @@ def _omni(P: _Paths) -> dict[str, str]:
 def _routing(P: _Paths) -> dict:
     """What a routed worker depends on, without reading a secret: the NAMES (never the values) of the settings.json env keys
     that look like routing (ROUTING_WORDS), the sha256 of every launcher or user unit file with 'omni' in its name (the exact
-    claudehr-omni launcher is _omni's), and the names of the user systemd units with 'proxy' or 'omni' in theirs. Looked at
-    only: nothing here runs, starts, stops or changes any of it."""
+    claudehr-omni launcher is _omni's), and the names of the user systemd units with 'proxy' or 'omni' in theirs. Only the
+    FIXED folders are looked in (`_Paths.fixed_dirs` and the systemd user unit folders), never every PATH folder, and the
+    record names them (`dirs`) so a later comparison counts only folders both runs looked in. A file is read only to hash it
+    (the hash is kept, never the content), and a unit with 'proxy' in its name is recorded by name alone. Looked at only:
+    nothing here runs, starts, stops or changes any of it."""
     env = _read_json(P.claude_home / "settings.json").get("env")
     keys = sorted(
         str(k)
@@ -554,7 +569,7 @@ def _routing(P: _Paths) -> dict:
     hashes: dict[str, str] = {}
     units: set[str] = set()
     seen: set[str] = set()
-    for d in [*P.search_dirs(), P.hr_home / "bin", *unit_dirs]:
+    for d in [*P.fixed_dirs(), *unit_dirs]:
         key = os.path.normcase(os.path.abspath(d))
         if key in seen:
             continue
@@ -574,7 +589,12 @@ def _routing(P: _Paths) -> dict:
                         hashes.setdefault(str(p), _sha256_file(p))
                 except (OSError, PilotError):
                     hashes.setdefault(str(p), "unreadable")
-    return {"env_keys": keys, "files": hashes, "units": sorted(units)}
+    return {
+        "env_keys": keys,
+        "files": hashes,
+        "units": sorted(units),
+        "dirs": sorted({os.path.abspath(d) for d in [*P.fixed_dirs(), *unit_dirs]}),
+    }
 
 
 def _routing_changes(before: dict, now: dict) -> list[str]:
@@ -584,7 +604,15 @@ def _routing_changes(before: dict, now: dict) -> list[str]:
         out += [f"{label} {n} is gone" for n in sorted(a - b)]
         out += [f"{label} {n} is new" for n in sorted(b - a)]
     fa, fb = before.get("files") or {}, now.get("files") or {}
+    # only a folder both runs looked in can say a file is gone or new (a run with another environment looked elsewhere)
+    looked = (
+        {os.path.normcase(d) for d in now["dirs"]} if isinstance(now.get("dirs"), list) else None
+    )
+    if looked is not None and isinstance(before.get("dirs"), list):
+        looked &= {os.path.normcase(d) for d in before["dirs"]}
     for p in sorted(set(fa) | set(fb)):
+        if looked is not None and os.path.normcase(os.path.dirname(p)) not in looked:
+            continue
         if fa.get(p) != fb.get(p):
             out.append(f"{p} is {'gone' if p not in fb else 'new' if p not in fa else 'changed'}")
     return out
@@ -1064,11 +1092,12 @@ def preview(
         )
     reapplies = [
         f"managed settings.json keys, the CLAUDE.md block and the plugins in {P.claude_home}, Headroom and the scheduled "
-        "jobs, as claude-hr setup does (your own settings keep their values); rollback does not undo them"
+        "jobs, as claude-hr setup does (your own settings keep their values); rollback does not undo them",
+        f"{P.config}: setup rewrites it (your comments in it are lost) only when a lite Headroom footprint is chosen and "
+        "not saved in it yet; the snapshot keeps a copy",
     ]
     leaves = [
-        f"your project folders, memory, transcripts and credentials, and {P.config} (copied into the snapshot; the "
-        "installer adds a line to it only when you chose a lite Headroom footprint)",
+        "your project folders, memory, transcripts and credentials",
         f"the {OMNI_LAUNCHER} launcher: only looked at and hashed"
         + ("" if _omni(P) else " (none found on this machine)"),
     ]
@@ -1827,20 +1856,21 @@ def _left_as_is(P: _Paths, meta: dict) -> list[str]:
     except OSError:
         pass
     lines = [
-        "left as it is (rollback restores the code only): managed settings and CLAUDE.md block, plugins the newer setup "
-        f"added ({names}), Headroom version{headroom}, scheduled jobs",
+        "left as it is (rollback restores the code only): managed settings and CLAUDE.md block, plugins enabled since "
+        f"the snapshot ({names}), Headroom version{headroom}, scheduled jobs",
+        "a later `claude-hr-ctl setup`, or the update job, applies the managed settings, the CLAUDE.md block and the "
+        "plugins again",
         "to undo by hand:",
     ]
     lines += [f"  claude plugin uninstall {n} --scope user" for n in added] or [
-        "  claude plugin uninstall NAME --scope user    (one per plugin added by the newer setup)"
+        "  claude plugin uninstall NAME --scope user    (one per plugin enabled since the snapshot)"
     ]
     lines += [
-        "  claude-hr-ctl setup --skip settings claude-md plugins    (a later setup then leaves the managed settings, "
-        "the CLAUDE.md block and the plugins alone)",
-        "  claude-hr-ctl uninstall    (removes ALL managed settings keys, the CLAUDE.md block, plugins and jobs; "
-        "your own settings stay)",
         "  claude-hr-ctl headroom install --version VERSION    (the Headroom version above)",
         "  claude-hr-ctl schedule remove    (the scheduled jobs; claude-hr-ctl schedule install writes them again)",
+        "or, to remove everything claude-hr set up on this machine, not only what the newer setup added:",
+        "  claude-hr-ctl uninstall    (removes the managed settings keys, the CLAUDE.md block, the MCP entry, the "
+        "claude-hr plugins and the scheduled jobs, and stops Headroom; your own settings stay)",
     ]
     return lines
 

@@ -509,7 +509,7 @@ def test_preview_changes_nothing_and_says_what_apply_would_do(sb, pkg):
     assert str(sb.tooldir) in r.replaces[1] and len(r.replaces) == 2
     assert "profile" not in r.render()
     # the normal installer runs setup: what it re-applies and what it never touches are two separate, true statements
-    assert len(r.reapplies) == 1 and str(sb.claude) in r.reapplies[0]
+    assert len(r.reapplies) == 2 and str(sb.claude) in r.reapplies[0]
     for word in (
         "managed settings.json keys",
         "CLAUDE.md block",
@@ -520,7 +520,11 @@ def test_preview_changes_nothing_and_says_what_apply_would_do(sb, pkg):
         assert word in r.reapplies[0], word
     assert "rollback does not undo them" in r.reapplies[0]
     assert "your project folders, memory, transcripts and credentials" in r.leaves[0]
-    assert str(sb.config) in r.leaves[0] and "claudehr-omni" in r.leaves[1]
+    assert "claudehr-omni" in r.leaves[1]
+    # F4: config.toml is NOT under "never touches": setup may rewrite it (comments lost) when a lite footprint is chosen
+    assert str(sb.config) not in " ".join(r.leaves) and "adds a line" not in r.render()
+    assert str(sb.config) in r.reapplies[1] and "comments in it are lost" in r.reapplies[1]
+    assert "snapshot keeps a copy" in r.reapplies[1]
     text = r.render()
     assert "apply leaves untouched" not in text and "Claude Code's settings" not in text
     assert text.index("apply re-applies") < text.index("apply never touches:")
@@ -1311,6 +1315,51 @@ def test_an_installer_that_changes_the_routing_is_undone(sb, pkg):
     assert "OMNI_NEW is new" in r.message and "elsewhere" not in r.message
 
 
+def test_the_routing_record_does_not_depend_on_the_path_of_the_process(sb, pkg):
+    """F3: a login shell's PATH holds ~/.npm-global/bin with `omniroute` and an unrelated OmniSharp. Health from another
+    PATH (cron, a non-login ssh) or after OmniSharp was updated must stay green: only the fixed folders are looked in."""
+    npm = sb.root / "npm bin"
+    write(npm, "omniroute", "#!/bin/sh\n")
+    write(npm, "OmniSharp", "v1")
+    login = dict(sb.env, PATH=os.pathsep.join([str(sb.claudebin), str(npm)]))
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=login, installer_runner=FakeRunner(sb)
+    ).ok
+    meta = json.loads((sb.hr / "pilot" / "snapshots" / "1" / "meta.json").read_text("utf-8"))
+    assert meta["routing"]["files"] == {} and str(npm) not in json.dumps(meta["routing"])
+    write(npm, "OmniSharp", "v2 (updated)")
+    assert _items(sb)["routing"].ok  # health from a process whose PATH lacks the folder
+    assert {i.name: i for i in pilot.health(login).items}["routing"].ok
+    # a launcher in a FIXED folder is still watched
+    write(sb.home / ".local" / "bin", "omniroute", "#!/bin/sh\n")
+    assert not _items(sb)["routing"].ok
+
+
+def test_a_folder_only_one_run_looked_in_cannot_make_a_file_gone_or_new():
+    before = {"files": {os.path.abspath("x/a/omni1"): "h1"}, "dirs": [os.path.abspath("x/a")]}
+    now = {"files": {os.path.abspath("x/b/omni2"): "h2"}, "dirs": [os.path.abspath("x/b")]}
+    assert pilot._routing_changes(before, now) == []
+    both = {"files": {os.path.abspath("x/a/omni1"): "h3"}, "dirs": [os.path.abspath("x/a")]}
+    before["files"] = {os.path.abspath("x/a/omni1"): "h1"}
+    assert pilot._routing_changes(before, both) == [f"{os.path.abspath('x/a/omni1')} is changed"]
+
+
+def test_a_proxy_unit_is_recorded_by_name_and_never_read(sb, pkg, monkeypatch):
+    units = sb.home / ".config" / "systemd" / "user"
+    write(units, "headroom-proxy.service", "[Service]\nEnvironment=TOKEN=sk-unit-secret-9\n")
+    hashed: list[str] = []
+    real = pilot._sha256_file
+    monkeypatch.setattr(
+        pilot, "_sha256_file", lambda p, *a: (hashed.append(Path(p).name), real(p, *a))[1]
+    )
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    meta_text = (sb.hr / "pilot" / "snapshots" / "1" / "meta.json").read_text(encoding="utf-8")
+    assert '"headroom-proxy.service"' in meta_text and "sk-unit-secret-9" not in meta_text
+    assert "headroom-proxy.service" not in hashed
+
+
 def test_a_snapshot_without_a_routing_record_is_not_a_failure(sb, pkg):
     assert pilot.apply(
         pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
@@ -1463,19 +1512,24 @@ def test_a_rollback_says_what_it_leaves_and_how_to_undo_each_by_hand(sb, pkg):
     rb = pilot.rollback(env=sb.env, installer_runner=runner)
     assert rb.ok
     lines = rb.render().splitlines()
-    head = lines[-7]
+    head = lines[-8]
     assert head.startswith(
         "left as it is (rollback restores the code only): managed settings and CLAUDE.md block, plugins"
     )
-    assert "plugins the newer setup added (ponytail@claude-hr)" in head
+    assert "plugins enabled since the snapshot (ponytail@claude-hr)" in head
     assert head.endswith("Headroom version, scheduled jobs")
+    # F1: no claim that a later setup "leaves them alone" (it does not: setup and the update job apply them again)
+    assert lines[-7].startswith("a later `claude-hr-ctl setup`, or the update job, applies")
     assert lines[-6] == "to undo by hand:"
     assert lines[-5] == "  claude plugin uninstall ponytail@claude-hr --scope user"
-    assert "claude-hr-ctl setup --skip settings claude-md plugins" in lines[-4]
-    assert "claude-hr-ctl uninstall" in lines[-3]
-    assert "claude-hr-ctl headroom install --version VERSION" in lines[-2]
-    assert "claude-hr-ctl schedule remove" in lines[-1]
-    assert rb.to_dict()["left"] == lines[-7:]
+    assert "claude-hr-ctl headroom install --version VERSION" in lines[-4]
+    assert "claude-hr-ctl schedule remove" in lines[-3]
+    assert lines[-2].startswith(
+        "or, to remove everything claude-hr set up"
+    )  # uninstall is an alternative
+    assert "claude-hr-ctl uninstall" in lines[-1]
+    assert "--skip" not in "\n".join(lines) and "alone" not in "\n".join(lines)
+    assert rb.to_dict()["left"] == lines[-8:]
     # it only says so: no plugin or setting is touched
     assert (sb.claude / "settings.json").read_bytes() == settings_before
     assert [c[1:3] for c in runner.calls[calls:]] == [["tool", "install"]]
