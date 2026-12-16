@@ -5441,12 +5441,14 @@ def test_a_file_over_the_size_cap_is_skipped_and_a_total_over_the_cap_refuses(wo
     assert world.remote_state() == before
 
 
-@posix_only
 def test_a_symbolic_link_inside_the_private_folder_is_not_exported(world, tmp_path):
     app, _solo = eng_world(world)
     outside = tmp_path / "outside.md"
     outside.write_text("# outside\n", encoding="utf-8")
-    os.symlink(outside, app / ".claude/hr/plans/link.md")
+    try:
+        os.symlink(outside, app / ".claude/hr/plans/link.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot make a symbolic link here")
     run = world.export()
     tree = remote_tree(world.bare)
     assert "# outside" not in all_text(tree.files)
@@ -5690,20 +5692,26 @@ HOSTILE_PATHS = {
 
 
 @pytest.mark.parametrize("rel", list(HOSTILE_PATHS.values()), ids=list(HOSTILE_PATHS))
-def test_a_hostile_path_in_the_index_refuses_the_whole_import_and_writes_nothing(world, rel):
+@pytest.mark.parametrize("planted", [False, True], ids=["listed only", "file in the repository"])
+def test_a_hostile_path_in_the_index_refuses_the_whole_import_and_writes_nothing(
+    world, rel, planted
+):
     eng_world(world)
     world.export()
 
     def edit(index, entries):
         slug = index["projects"][0]["slug"]
         index["projects"][0]["files"].append(rel)
-        entries[f"{ENG}/{slug}/{rel}"] = b"planted\n"
+        if (
+            planted and rel and not rel.startswith("/") and "//" not in rel
+        ):  # git cannot hold an empty name
+            entries[f"{ENG}/{slug}/{rel}"] = b"planted\n"
 
     forged_with_index(world, edit)
     b = world.machine_b()
-    new_clone(b, "app", APP_CLONE_ORIGIN)
+    make_worktree(b, "app", origin=APP_CLONE_ORIGIN)  # registered: the files would go here
     before = b.snapshot()
-    with pytest.raises(migrate.MigrateError):
+    with pytest.raises(migrate.MigrateError, match="unsafe path"):
         world.importing(b, apply=True)
     assert b.snapshot() == before
 
@@ -5726,9 +5734,18 @@ HOSTILE_SLUGS = {
 def test_a_hostile_slug_in_the_index_refuses_the_import(world, slug):
     eng_world(world)
     world.export()
-    forged_with_index(world, lambda index, entries: index["projects"][0].update(slug=slug))
+
+    def edit(index, entries):
+        old = index["projects"][0]["slug"]
+        index["projects"][0]["slug"] = slug
+        if migrate.hostile_path_reason(f"{ENG}/{slug}/x") is None:
+            # the files really sit under that name: only the check of the slug itself can stop this
+            for path in [p for p in entries if p.startswith(f"{ENG}/{old}/")]:
+                entries[f"{ENG}/{slug}/" + path[len(f"{ENG}/{old}/") :]] = entries.pop(path)
+
+    forged_with_index(world, edit)
     b = world.machine_b()
-    new_clone(b, "app", APP_CLONE_ORIGIN)
+    make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
     before = b.snapshot()
     with pytest.raises(migrate.MigrateError):
         world.importing(b, apply=True)
