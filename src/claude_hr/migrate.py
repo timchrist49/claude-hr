@@ -891,10 +891,13 @@ ENG_PATHS = (".claude/hr-eng.toml", ".claude/hr")
 _ENG_SLUG = re.compile(r"[0-9a-f]{12}")
 
 
-def eng_slug(origin: str | None, name: str) -> str:
-    """The stable name of a work tree in the export: a short hash of the normalized origin (owner/name, any host), else of
-    the folder name."""
-    key = (_remote_slug(origin) if origin else None) or f"folder:{name.lower()}"
+def eng_slug(origin: str | None, name: str, rid: int | None = None) -> str:
+    """The stable name of a work tree in the export (12 hex digits): a hash of the normalized origin (owner/name, any host)
+    and the folder name, and of the registry id when another registered work tree has both too (two clones of one repository
+    in folders of the same name). Every work tree gets its own slug, so none is left out."""
+    key = f"{(_remote_slug(origin) if origin else None) or '-'}|{name.lower()}"
+    if rid is not None:
+        key += f"|{rid}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
@@ -902,12 +905,18 @@ def collect_engineering(col: TextCollection, mc: _Cfg) -> list[dict]:
     """Add the private engineering text of every registered work tree that still has it to `col`. A work tree is left out
     (and listed as skipped) when a link is on the way to the folder, git does not find it, or the claude-hr exclude block
     is gone (the folder would show up in git). Returns [{slug, name, origin, prefix}] of the work trees collected from."""
+    from collections import Counter
+
     from . import gitexclude
     from .eng import enroll, project
 
     found: list[dict] = []
     used: set[str] = set()
-    for row in enroll.registry_read():
+    enroll.registry_ensure_ids()  # a row of 0.7.0 gets its id now, so the slug below never changes between exports
+    rows = sorted(enroll.registry_read(), key=lambda r: r["id"])
+
+    ready: list[tuple] = []
+    for row in rows:
         top = Path(row["path"])
         name = _printable(top.name or str(top), 80)
         if not any(os.path.lexists(top / rel) for rel in ENG_PATHS):
@@ -922,12 +931,15 @@ def collect_engineering(col: TextCollection, mc: _Cfg) -> list[dict]:
                 (shown, "not a git work tree, or its claude-hr exclude block is gone")
             )
             continue
-        origin = enroll.origin_of(loc.common_dir)
-        slug = eng_slug(origin, top.name)
-        if slug in used:
-            col.skipped.append(
-                (shown, "another work tree with the same origin is exported already")
-            )
+        ready.append((row, top, name, shown, enroll.origin_of(loc.common_dir)))
+    # a work tree whose origin and folder name another one has too is told apart by its registry id
+    sharing = Counter(eng_slug(o, t.name) for _r, t, _n, _s, o in ready)
+    for row, top, name, shown, origin in ready:
+        slug = eng_slug(
+            origin, top.name, row["id"] if sharing[eng_slug(origin, top.name)] > 1 else None
+        )
+        if slug in used:  # only a hash collision gets here
+            col.skipped.append((shown, "its export name is taken by another work tree"))
             continue
         used.add(slug)
         prefix = f"{ENG_DIR}/{slug}"
@@ -2167,7 +2179,7 @@ RESTORE = """# Restore on a new machine
 This repository holds the TEXT state of another machine. It does not hold session transcripts, logins (claude, gh), SSH keys,
 `~/.claude/jobs` or anything listed as WITHHELD in `state/MANIFEST.txt`.
 
-1. Install Claude Code and claude-hr (version 0.5.0 or newer), run `claude-hr-ctl setup`, then log in: `claude` and `gh auth login`.
+1. Install Claude Code and claude-hr (version 0.7.1 or newer: an older importer silently skips `state/engineering/`), run `claude-hr-ctl setup`, then log in: `claude` and `gh auth login`.
 2. See what would happen (changes nothing): `claude-hr-ctl migrate import @REPO@`
    Project folders are renamed when the home path of the new machine differs from the old one (`--map OLD=NEW` adds a rule).
 3. Restore: `claude-hr-ctl migrate import @REPO@ --apply`
@@ -2176,8 +2188,11 @@ This repository holds the TEXT state of another machine. It does not hold sessio
    and keeps the old copy). settings.json, keybindings.json, CLAUDE.md, the plugin lists, the sanitized ~/.claude.json and
    everything under `state/home` are copied to a review folder and never applied (`claude-hr-ctl setup` manages settings).
    The private plans of a work tree (`state/engineering/`) go back into a local clone of the same repository (found by its origin
-   URL; `--engineering-map SLUG=PATH` names one). Nothing is overwritten: a file you already have is kept and the incoming copy is
-   put in the review folder. A repository that has no clone here yet: clone it, run claude-hr once in it, then import again.
+   URL; `--engineering-map SLUG=PATH` names one). A file you already have is kept and the incoming copy is put in the review
+   folder, except an unedited stub that enrollment wrote itself (CURRENT.md, the default hr-eng.toml, the README templates): the
+   incoming file replaces that. A repository that has no clone here yet: clone it, run claude-hr once in it (with auto-enrollment
+   off: `claude-hr-ctl eng enroll --private --apply` in it), then import again. Afterwards `claude-hr-ctl eng handoff write` in
+   the clone refreshes the handoff.
 4. Add the MCP servers again with `claude mcp add ...` (secrets were masked: supply them again), reinstall plugins with
    `claude plugin ...`, and clone the repositories listed in `state/REPOS.md` (branches that existed ONLY on the old machine are lost
    unless they were pushed).
@@ -2613,6 +2628,25 @@ def _atomic_write(path: Path, data: bytes, mode: str | None) -> None:
         raise
 
 
+def _create_new(path: Path, data: bytes, mode: str | None) -> None:
+    """Create `path` with `data` only if nothing is there (O_EXCL: the check and the creation are one step, a link or a file
+    that appeared since the plan is never replaced). FileExistsError says it was taken; a failed write removes the half file."""
+    _make_private_dirs(path.parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(_fs(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if mode is not None and not paths.IS_WINDOWS:
+            os.chmod(_fs(path), int(mode, 8))
+    except BaseException:
+        try:
+            os.unlink(_fs(path))
+        except OSError:
+            pass
+        raise
+
+
 # ----------------------------------------------------------------------------------------------------------- reports
 @dataclass
 class ExportOptions:
@@ -2716,6 +2750,18 @@ def _summary(say: _Reporter, slug: str, login: str, built: _Built, scan: _Scan, 
         f"  {total} files to push ({_fmt_bytes(built.total_bytes)}): {n_claude} under ~/.claude, {n_home} from the home folder, "
         f"{eng}the rest generated (inventory, repository report, manifest, README, RESTORE, marker)"
     )
+    try:  # which work trees' private plans leave the machine: name, cleaned origin, file count
+        listed = json.loads(built.files.get(ENG_INDEX, b"{}").decode("utf-8")).get("projects", [])
+    except (ValueError, RecursionError, UnicodeDecodeError, AttributeError):
+        listed = []
+    for item in listed[:30]:
+        if isinstance(item, dict):
+            say(
+                f"    private plans of {_printable(item.get('name'), 60)} "
+                f"(origin {_printable(item.get('origin') or 'none', 120)}): {len(item.get('files') or [])} files"
+            )
+    if len(listed) > 30:
+        say(f"    ... and {len(listed) - 30} more work trees (all listed in {ENG_INDEX})")
     say(f"  withheld (looked like a secret, NOT exported): {len(built.withheld)}")
     for dest, pats in sorted(built.withheld)[:30]:
         say(f"    {_printable(_listable(dest))}  [{', '.join(pats)}]")
@@ -2883,7 +2929,7 @@ def export_state(
         say(
             f"  pushed to {slug} ({target.branch}): {counts['written']} written, {counts['removed']} removed, {counts['unchanged']} unchanged"
         )
-    say("Next: on the new machine install claude-hr (0.5.0 or newer), run `gh auth login`, then")
+    say("Next: on the new machine install claude-hr (0.7.1 or newer), run `gh auth login`, then")
     say(f"  claude-hr-ctl migrate import {slug}          (a plan: changes nothing)")
     say(f"  claude-hr-ctl migrate import {slug} --apply")
     say(
@@ -3897,23 +3943,44 @@ def _plan_engineering(snap: _Snapshot, maps, cap: int) -> tuple[list[_EngProject
         if p.slug in named:
             target: Path | None = named[p.slug]
         else:
-            hits = {
-                os.path.normcase(r["path"]): Path(r["path"])
-                for r in registered
-                if want and r.get("origin") and _remote_slug(r["origin"]) == want
-            }
-            if len(hits) > 1:
-                p.problem = f"several local clones have this origin: name one with --engineering-map {p.slug}=PATH"
+            name = p.name.lower()
+            if want:  # by origin; the folder name only tells apart clones (or exported trees) that share one
+                hits = {
+                    os.path.normcase(r["path"]): Path(r["path"])
+                    for r in registered
+                    if r.get("origin") and _remote_slug(r["origin"]) == want
+                }
+                peers = [q for q in projects if q.origin and _remote_slug(q.origin) == want]
+            else:  # no origin was exported: the folder name, when it is unique here and in the export
+                hits = {
+                    os.path.normcase(r["path"]): Path(r["path"])
+                    for r in registered
+                    if Path(r["path"]).name.lower() == name
+                }
+                peers = [q for q in projects if not q.origin and q.name.lower() == name]
+            if (
+                len(hits) > 1 or bool(hits) and len(peers) > 1
+            ):  # one clone for two exports is as unclear as two for one
+                kin = [
+                    q
+                    for q in projects
+                    if q.name.lower() == name
+                    or want
+                    and q.origin
+                    and _remote_slug(q.origin) == want
+                ]
+                slugs = ", ".join(q.slug for q in kin)
+                p.problem = (
+                    "several local clones or exported work trees share this origin or folder name: "
+                    f"name this one with --engineering-map {p.slug}=PATH (slugs involved: {slugs})"
+                )
                 continue
             target = next(iter(hits.values()), None)
             if target is None:
                 p.problem = (
-                    f"no local clone found for {_safe_text(p.name, 60)}: clone it, run claude-hr once in it, then import again"
-                    + (
-                        ""
-                        if want
-                        else f" (it has no origin: or name the folder with --engineering-map {p.slug}=PATH)"
-                    )
+                    f"no local clone found for {_safe_text(p.name, 60)}: clone it and enroll it (run claude-hr once in it; with "
+                    "auto-enrollment off run `claude-hr-ctl eng enroll --private --apply` in it), then import again, or name "
+                    f"the folder with --engineering-map {p.slug}=PATH"
                 )
                 continue
         if not target.is_dir():
@@ -3938,12 +4005,30 @@ def _plan_engineering(snap: _Snapshot, maps, cap: int) -> tuple[list[_EngProject
                     None,
                 )
                 break
-            f.state = _state_of(target / f.rel, f.data, target, cap)
+            f.state = _eng_state(target, f, cap)
     return projects, notes
+
+
+def _eng_state(target: Path, f: _EngFile, cap: int) -> str:
+    """_state_of, with `stub` for a file that differs but is exactly what private enrollment wrote and nobody edited: the
+    incoming file replaces it."""
+    from .eng import enroll
+
+    st = _state_of(target / f.rel, f.data, target, cap)
+    if st == "differs":
+        try:
+            with open(_fs(target / f.rel), "rb") as fh:
+                old = fh.read(cap + 1)
+        except OSError:
+            return "blocked"
+        if len(old) <= cap and enroll.is_private_stub(target, f.rel, old):
+            return "stub"
+    return st
 
 
 _ENG_STATE = {
     "new": "new",
+    "stub": "replaces a stub",
     "unchanged": "unchanged",
     "differs": "differs->kept",
     "symlink": "symlink->kept",
@@ -3967,7 +4052,8 @@ def _print_engineering(say: _Reporter, projects: list[_EngProject], notes: list[
         return counts
     say(
         f"  private plans (.claude/hr/, .claude/hr-eng.toml) of {len(projects)} work tree(s) of the old machine "
-        "(a file that is already there is never overwritten: its incoming copy goes to the review folder):"
+        "(a file that is already there is kept, its incoming copy goes to the review folder; an unedited stub that enrollment "
+        "wrote is replaced):"
     )
     for p in projects:
         label = f"{_safe_text(p.name, 60)} [{p.slug}]"
@@ -3976,13 +4062,15 @@ def _print_engineering(say: _Reporter, projects: list[_EngProject], notes: list[
             counts["eng_refused" if p.refused else "eng_skipped"] += 1
             continue
         counts["eng_projects"] += 1
-        n = {s: sum(1 for f in p.files if f.state == s) for s in ("new", "unchanged")}
-        n["differs"] = len(p.files) - n["new"] - n["unchanged"]
+        n = {s: sum(1 for f in p.files if f.state == s) for s in ("new", "unchanged", "stub")}
+        n["differs"] = len(p.files) - n["new"] - n["unchanged"] - n["stub"]
         counts["eng_new"] += n["new"]
         counts["eng_unchanged"] += n["unchanged"]
         counts["eng_conflicts"] += n["differs"]
+        counts["eng_stubs"] = counts.get("eng_stubs", 0) + n["stub"]
+        stubs = f"{n['stub']} replace a stub, " if n["stub"] else ""
         say(
-            f"    {label} -> {_printable(p.target, 200)}: {n['new']} new, {n['unchanged']} unchanged, {n['differs']} differ"
+            f"    {label} -> {_printable(p.target, 200)}: {n['new']} new, {stubs}{n['unchanged']} unchanged, {n['differs']} differ"
         )
         for f in sorted(p.files, key=lambda f: f.rel)[:40]:
             say(f"      {_ENG_STATE.get(f.state, f.state):<19} {_printable(f.rel, 200)}")
@@ -4015,6 +4103,7 @@ def _apply_engineering(
 
     res = {
         "eng_written": 0,
+        "eng_replaced": 0,
         "eng_unchanged": 0,
         "eng_incoming": 0,
         "eng_failed": 0,
@@ -4031,8 +4120,8 @@ def _apply_engineering(
         for f in p.files:  # looked at again: it may have changed since the plan
             problem = problem or project.write_path_problem(p.target, f.rel) or ""
             if not problem:
-                states[f.rel] = _state_of(p.target / f.rel, f.data, p.target, cap)
-        if not problem and any(s == "new" for s in states.values()):
+                states[f.rel] = _eng_state(p.target, f, cap)
+        if not problem and any(s in ("new", "stub") for s in states.values()):
             prep = gitexclude.prepare_private(p.target)
             problem = "" if prep.ok else prep.reason
         if problem:
@@ -4040,14 +4129,28 @@ def _apply_engineering(
             say(f"  REFUSED {label}: {_printable(problem, 200)}; nothing was written there")
             continue
         assert loc is not None
+        wrote = False
         for f in p.files:
             st = states[f.rel]
             try:
                 if st == "unchanged":
                     res["eng_unchanged"] += 1
                 elif st == "new":
+                    try:
+                        _create_new(p.target / f.rel, f.data, "600")
+                        res["eng_written"] += 1
+                        wrote = True
+                    except (
+                        FileExistsError
+                    ):  # made since the plan (a session, `eng handoff write`): kept
+                        _save_incoming(review_root, f"engineering/{p.slug}/{f.rel}", f.data)
+                        res["eng_incoming"] += 1
+                elif (
+                    st == "stub" and _eng_state(p.target, f, cap) == "stub"
+                ):  # still unedited: looked at once more
                     _atomic_write(p.target / f.rel, f.data, "600")
-                    res["eng_written"] += 1
+                    res["eng_replaced"] += 1
+                    wrote = True
                 else:
                     _save_incoming(review_root, f"engineering/{p.slug}/{f.rel}", f.data)
                     res["eng_incoming"] += 1
@@ -4056,7 +4159,10 @@ def _apply_engineering(
                 say(
                     f"  FAILED {label} {_printable(f.rel, 120)}: {_printable(getattr(exc, 'strerror', None) or exc, 120)}"
                 )
-        enroll.registry_add(p.target, loc.common_dir)
+        if wrote or enroll.registry_has(
+            p.target
+        ):  # a clone that received nothing does not join the next export
+            enroll.registry_add(p.target, loc.common_dir)
     return res
 
 
@@ -4166,9 +4272,15 @@ def import_state(opts: ImportOptions, cfg, backend: Backend | None = None, *, ou
     )
     if eng:
         say(
-            f"  private plans: {eres['eng_written']} restored, {eres['eng_unchanged']} unchanged, {eres['eng_incoming']} kept as "
-            f"incoming copies (the file here differs), {eres['eng_skipped']} work tree(s) without a local clone, {eres['eng_failed']} failed"
+            f"  private plans: {eres['eng_written']} restored, {eres['eng_replaced']} replaced a stub, {eres['eng_unchanged']} unchanged, "
+            f"{eres['eng_incoming']} kept your file (the incoming copy is in the review folder), "
+            f"{eres['eng_skipped']} work tree(s) without a local clone, {eres['eng_failed']} failed"
         )
+        if eres["eng_written"] or eres["eng_replaced"]:
+            say(
+                "  to refresh the handoff of a restored work tree from its restored state: claude-hr-ctl eng handoff write "
+                "(run it inside that clone)"
+            )
     say(f"  applied from commit {commit} of {slug}")
     rdir = ""
     if res["review_copies"] or res["incoming"] or res["replaced"] or eres["eng_incoming"]:

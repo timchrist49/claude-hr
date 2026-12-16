@@ -220,3 +220,78 @@ def test_the_enrollment_texts_say_what_migrate_now_does(tmp_path):
         and "claude-migrate skill" not in readme
     )
     assert "no review path" in readme and "untracked local files" in readme
+
+
+def test_the_texts_name_the_real_promote_command(tmp_path):
+    """A5: `eng promote` does not exist; the command is `eng lesson promote`."""
+    skill = Path(__file__).resolve().parents[1] / "plugins/hr-core/skills/claude-migrate/SKILL.md"
+    for text in (E._PRIVATE_HANDOFF_README, skill.read_text(encoding="utf-8")):
+        assert "claude-hr-ctl eng lesson promote" in text and "eng promote" not in text
+    assert ctl("eng", "lesson", "promote", "--help", cwd=tmp_path).returncode == 0
+    assert ctl("eng", "promote", "--help", cwd=tmp_path).returncode != 0
+
+
+# ---- 0.7.1 fixes: the membership test starts no stat, the hook registers once, every row has a stable id ----------------
+
+
+def test_registry_has_stats_no_registered_path(tmp_path, monkeypatch):
+    """A registered path on a dead share or a WSL distro must not stall every SessionStart (A4)."""
+    top = repo_with_origin(tmp_path, "app")
+    assert E.registry_add(top)
+    data = json.loads(E.registry_path().read_text(encoding="utf-8"))
+    data["worktrees"] += [
+        {
+            "path": f"\\\\unreachable-host\\share\\w{n}",
+            "first_seen": "2020-01-01T00:00:00Z",
+            "origin": None,
+        }
+        for n in range(499)
+    ]
+    E.registry_path().write_text(json.dumps(data), encoding="utf-8")
+
+    def boom(*_a, **_k):
+        raise AssertionError("registry_has statted a registered path")
+
+    monkeypatch.setattr(os.path, "isdir", boom)
+    monkeypatch.setattr(os.path, "exists", boom)
+    assert E.registry_has(top)
+    assert E.registry_has("\\\\unreachable-host\\share\\w7")
+    assert not E.registry_has(tmp_path / "unknown")
+
+
+def test_session_start_registers_an_already_private_tree_once(tmp_path):
+    """The upgrade path from 0.7.0: a private tree that is not in the registry is put there by SessionStart, and the second
+    SessionStart does not rewrite the file (A6)."""
+    from eng_helpers import hook
+
+    top = repo_with_origin(tmp_path, "app", f"https://alice:{PASSWORD}@github.com/acme/app.git")
+    assert E.enroll_private(top, apply=True).ok
+    E.registry_path().unlink()
+    first = hook("start", {"session_id": "s1", "source": "startup"}, cwd=top)
+    assert first.returncode == 0, first.stderr
+    (row,) = rows()
+    assert Path(row["path"]) == top and row["origin"] == "https://github.com/acme/app.git"
+    before = (E.registry_path().stat().st_mtime_ns, E.registry_path().read_bytes())
+    second = hook("start", {"session_id": "s2", "source": "resume"}, cwd=top)
+    assert second.returncode == 0, second.stderr
+    assert (E.registry_path().stat().st_mtime_ns, E.registry_path().read_bytes()) == before
+
+
+def test_a_row_keeps_its_id_when_it_moves_and_a_row_of_0_7_0_gets_one(tmp_path):
+    a, b = repo_with_origin(tmp_path, "a"), repo_with_origin(tmp_path, "b")
+    assert E.registry_add(a) and E.registry_add(b)
+    ids = {Path(r["path"]).name: r["id"] for r in rows()}
+    assert len(set(ids.values())) == 2
+    assert E.registry_add(a)  # moves to the end, keeps its id
+    assert {Path(r["path"]).name: r["id"] for r in rows()} == ids
+    data = json.loads(E.registry_path().read_text(encoding="utf-8"))
+    for r in data["worktrees"]:
+        del r["id"]  # what 0.7.0 wrote
+    E.registry_path().write_text(json.dumps(data), encoding="utf-8")
+    E.registry_ensure_ids()
+    again = {Path(r["path"]).name: r["id"] for r in rows()}
+    assert len(set(again.values())) == 2 and all(
+        isinstance(v, int) and v > 0 for v in again.values()
+    )
+    E.registry_ensure_ids()
+    assert {Path(r["path"]).name: r["id"] for r in rows()} == again
