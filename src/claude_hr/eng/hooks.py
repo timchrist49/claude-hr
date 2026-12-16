@@ -939,7 +939,9 @@ def _lesson_lines(top: Path, cfg, changed: list[str], text: str) -> list[str]:
             size += 1 + len(line)
         old = sum(1 for m in list(found)[: len(lines)] if m.lesson.legacy)
         if old:  # one more line, outside the budget: approved by the 0.7.0 rule, which a person has not sealed yet
-            lines.append(f"({old} approved under 0.7.0, not sealed: {CTL} eng lesson curate --seal-legacy)")
+            lines.append(
+                f"({old} approved under 0.7.0, not sealed: {CTL} eng lesson curate --seal-legacy)"
+            )
         return [head, *lines] if lines else []
     except Exception:  # noqa: BLE001 - lessons are a help, never a reason to lose the brief
         return []

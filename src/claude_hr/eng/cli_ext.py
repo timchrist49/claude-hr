@@ -2741,7 +2741,10 @@ def _register_lesson(sub: Any) -> None:
                 "--counter-case", required=True, choices=("passed", "failed"), dest="counter_case"
             )
             p.add_argument(
-                "--by", metavar="NAME", help="the person who ran the cases: stores the record"
+                "--by",
+                metavar="NAME",
+                help="the person who ran the cases: stores the record (self-reported, not a signature: "
+                "`specialist activate` is the person's decision)",
             )
             p.add_argument(
                 "--case-note", dest="case_note", metavar="T", help="the separate case, in words"

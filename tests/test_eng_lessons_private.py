@@ -305,6 +305,12 @@ def test_curate_seals_a_lesson_promoted_by_070_and_says_so(eng, tmp_path):
     )
     assert "curate --seal-legacy" in run.out and path.read_text(encoding="utf-8") == before
     assert "approved under 0.7.0, not sealed" in eng(top, "doctor").out  # and the doctor says so
+    open_item(top)
+    brief = session_text(
+        top, "s-legacy"
+    )  # and the SessionStart brief, which still names the lesson
+    assert f"- {lesson_id}:" in brief
+    assert "1 approved under 0.7.0, not sealed: " in brief and "curate --seal-legacy" in brief
     refused = eng(top, "lesson", "curate", "--seal-legacy", "no-such-lesson")
     assert refused.code == 2 and path.read_text(encoding="utf-8") == before
     run = eng(top, "lesson", "curate", "--seal-legacy", lesson_id)
@@ -313,6 +319,7 @@ def test_curate_seals_a_lesson_promoted_by_070_and_says_so(eng, tmp_path):
     again = eng(top, "lesson", "curate", "--seal-legacy")
     assert "sealed " not in again.out and "not sealed" not in again.out
     assert "not sealed" not in eng(top, "doctor").out
+    assert "not sealed" not in session_text(top, "s-sealed")
 
 
 # ---- E4, E2: specialists and proposals by command --------------------------------------------------------------------------
