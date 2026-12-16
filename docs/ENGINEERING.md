@@ -535,30 +535,69 @@ artifacts, not those.
 
 ### 12.1 What happened to the v8 worker
 
-The v8 worker (an input of this build, kept out of Git) was reproduced unmodified first: 16 of 16
-of its own tests pass on Linux (WSL Ubuntu 22.04, Python 3.12). Its code was reused where it fit and replaced where it had
-the gaps this build exists to close. The decisions are in [0001](decisions/0001-engineering-workflow-architecture.md).
+The v8 worker (an input of this build, kept out of Git) was reproduced unmodified first: the owner reports 16 of 16
+of its own tests passing on Linux (WSL Ubuntu 22.04, Python 3.12). That result is a statement: the repository holds no runner
+for the v8 suite and no transcript of the run (a build input is not tracked), so it cannot be checked from here. The code was
+reused where it fit and replaced where it had the gaps this build exists to close. The decisions are in
+[0001](decisions/0001-engineering-workflow-architecture.md); what was dropped, and why, is in
+[0002](decisions/0002-v8-parts-not-carried-into-v9.md) and [0003](decisions/0003-v8-skills-are-manual-only.md).
 
-| v8 test | What it proved | Where the v9 equivalent lives |
-|---|---|---|
-| `test_roles_skills_and_entry_points` | roles, skills and entry points exist | `tests/test_eng_plugin.py` |
-| `test_routing_cases` | the routing table | `tests/test_eng_gov.py` with `tests/fixtures/eng/routing-cases.json` (v8 cases kept) |
-| `test_hook_overrides` | a model override that disagrees is refused | `tests/test_eng_hooks.py`, `tests/test_eng_gov.py` |
-| `test_single_turn_model_evidence` | the resolved model is recorded | `tests/test_eng_gov.py` (`models`), `tests/test_eng_hooks.py` (`observe`) |
-| `test_exact_and_interactive_cli_contract` | the `eng` command contract | `tests/test_eng_cli.py`, `tests/test_eng_cli_ext.py` |
-| `test_required_evidence_and_failure` | a criterion without a check, or a failed one, blocks | `tests/test_eng_checks.py` |
-| `test_snapshot_and_revisions_invalidate_evidence` | an edit or a revised criterion makes evidence stale | `tests/test_eng_checks.py`, `tests/test_eng_core.py` |
-| `test_moving_tree_and_missing_runner` | a check that edits the tree, or cannot start, is not a pass | `tests/test_eng_checks.py` |
-| `test_nested_interruptions_and_reconciliation` | interrupt and resume with reconcile | `tests/test_eng_core.py`, `tests/test_eng_handoff.py` |
-| `test_shared_clone_worktree_binding` | two worktrees of one clone share the ledger | `tests/test_eng_core.py` |
-| `test_checkpoint_hook_keeps_only_named_work_metadata` | a checkpoint holds names, never content | `tests/test_eng_core.py`, `tests/test_eng_hooks.py` |
-| `test_project_rules_idempotent_and_collision_safe` | enrollment never overwrites and a second run changes nothing | `tests/test_eng_enroll.py` |
-| `test_pinned_session_addon_and_dirty_checkout`, `test_addon_manifest_and_token_accounting` | the add-on is pinned and its token cost counted | `tests/test_eng_pilot.py`, `tests/test_footprint.py`, `tests/test_eng_plugin.py` |
-| `test_side_by_side_install_and_tamper_detection` | a tampered package is refused | `tests/test_eng_pilot.py` |
-| `test_duplicate_ids_rollback_and_isolation` | duplicate IDs refused; an install rolls back | `tests/test_eng_plan.py`, `tests/test_eng_pilot.py` |
+**The 15 v8 tests.** "Covers" says whether the v9 tests prove the same assertion; "partly" names what they do not.
+
+| v8 test | What it proved | Where the v9 equivalent lives | Covers |
+|---|---|---|---|
+| `test_roles_skills_and_entry_points` | roles, skills, read-only tools and seven session presets | `tests/test_eng_plugin.py` (roles, models, tools, nine skills) | partly: the session presets were dropped (0002) |
+| `test_routing_cases` | the routing table | `tests/test_eng_gov.py` with `tests/fixtures/eng/routing-cases.json` (v8 cases kept) | yes |
+| `test_hook_overrides` | a model override that disagrees is refused | `tests/test_eng_hooks.py`, `tests/test_eng_gov.py` | yes |
+| `test_single_turn_model_evidence` | the resolved model is recorded | `tests/test_eng_gov.py` (`models`), `tests/test_eng_hooks.py` (`observe`) | yes |
+| `test_exact_and_interactive_cli_contract` | `eng exact` sends one tool-free brief and withholds a mismatched answer; `start --work` binds the session | `tests/test_eng_cli.py`, `tests/test_eng_cli_ext.py` (the command contract; `eng model exact EXPECTED RESULT` checks a saved result), `tests/test_eng_core.py::test_lookup_for_session` (a session finds its item without `start`) | partly: the live sender and `start` were dropped (0002) |
+| `test_required_evidence_and_failure` | a criterion without a check, or a failed one, blocks | `tests/test_eng_checks.py` | yes |
+| `test_snapshot_and_revisions_invalidate_evidence` | an edit or a revised criterion makes evidence stale | `tests/test_eng_checks.py`, `tests/test_eng_core.py` | yes |
+| `test_moving_tree_and_missing_runner` | a check that edits the tree, or cannot start, is not a pass | `tests/test_eng_checks.py` | yes |
+| `test_nested_interruptions_and_reconciliation` | interrupt and resume with reconcile | `tests/test_eng_core.py`, `tests/test_eng_handoff.py`, `tests/test_eng_interrupt.py` | yes |
+| `test_shared_clone_worktree_binding` | two worktrees of one clone share the ledger | `tests/test_eng_core.py` | yes |
+| `test_checkpoint_hook_keeps_only_named_work_metadata` | a checkpoint holds names, never content | `tests/test_eng_core.py`, `tests/test_eng_hooks.py`, `tests/test_eng_interrupt.py` (a sentinel in the payload never reaches the ledger) | yes |
+| `test_project_rules_idempotent_and_collision_safe` | project rule files are written once, never over local content | `tests/test_eng_enroll.py` (enrollment: never overwrites, a second run changes nothing) | partly: the v8 rule texts are not shipped (0002) |
+| `test_pinned_session_addon_and_dirty_checkout`, `test_addon_manifest_and_token_accounting` | an add-on loads only at PATH@SHA from a clean checkout, duplicate namespaces are refused, its token cost is counted | `tests/test_claude_setup.py::test_ponytail_stays_pinned_at_the_last_version_before_the_band_mod` (the pin lives in the marketplace file), `tests/test_footprint.py`, `tests/test_eng_plugin.py` (token cost) | partly: no add-on loader, so no dirty-checkout or duplicate-namespace check (0002) |
+| `test_side_by_side_install_and_tamper_detection` | a tampered package is refused | `tests/test_eng_pilot.py::test_a_tampered_or_added_member_is_refused_by_the_manifest`; since 0.7.1 the health item `installed copy` and `apply` over an edited copy (`installed-modified`) cover an installed file that was edited | yes (the second half since 0.7.1) |
+| `test_duplicate_ids_rollback_and_isolation` | duplicate work IDs are refused; an install rolls back and leaves other state alone | `tests/test_eng_core.py::test_duplicate_id_leaves_no_partial_row`, `tests/test_eng_pilot.py` (rollback, interrupted apply) | yes |
 
 The two gaps v8 did not cover are tested by name in `tests/test_eng_checks.py` and by `tests/test_eng_e2e.py`: a green unit test
 must not hide a failed archive build, and a second clone must recover the first clone's objective and next action.
+
+**The rest of the v8 package, part by part.** "Dropped" parts are recorded decisions, not omissions.
+
+| v8 part | v9 counterpart | Kept, changed or dropped, and why |
+|---|---|---|
+| skill `checkpoint` | `eng-checkpoint` | kept; manual-only as in v8 |
+| skill `debug` | `eng-debug` | changed: model-invocable in v8, manual-only now (0003) |
+| skill `engineering` | `eng-plan` and the SessionStart guidance (`src/claude_hr/data/eng/engineering.md`) | changed: manual-only (0003); the guidance is injected by the hook |
+| skill `github` | `eng-github` | kept; manual-only as in v8 |
+| skill `project-context` | `eng-handoff` | changed: model-invocable in v8, manual-only now (0003) |
+| skill `review` | `eng-review` | changed: manual-only (0003) |
+| skill `verify` | `eng-verify` | changed: manual-only (0003) |
+| (none in v8) | `eng-tidy`, `eng-lesson` | added by v9 |
+| agents `architect`, `builder`, `planner`, `reviewer`, `scout`, `tester` | the same six names, same models (section 6) | kept; effort levels added; `requirements-analyst` and `plan-reviewer` added (an independent implementation, see [0004](decisions/0004-integrations-and-attribution.md)) |
+| hooks `SessionStart`, `PreToolUse` (Agent, Task), `Interrupt`, `PreCompact` | the same four events (section 8) | changed: `sh` pre-check that fails open instead of `python3` (v8 ran on Linux only); five events added (UserPromptSubmit, SessionEnd, PostToolUse, PostToolUseFailure, Stop) |
+| `eng doctor` | `eng doctor`, `eng pilot health` | kept |
+| `eng route` | `eng route` | kept (v8 cases kept) |
+| `eng compare` | `eng model compare` | kept |
+| `eng inspect-model` | `eng model exact EXPECTED RESULT` | kept (checks a saved result) |
+| `eng exact` (live sender) | none | dropped (0002): the saved-result check stays, and `qualification.md` documents one `claude -p` call to make by hand |
+| `eng routes` | none | dropped (0002): it listed the session presets |
+| `eng addons` | none | dropped (0002): no add-on loader; the pins moved to the marketplace file |
+| `eng start` (`--work`, `--addon`, presets) | the claude-hr launcher; session lookup by repository and worktree | dropped (0002) |
+| `eng project-rules` | `eng enroll` (the configuration), no rule texts | dropped (0002) |
+| `eng work new`, `check`, `finish`, `show`, `list`, `interrupt`, `resume`, `cancel`, `revise`, `note` | `eng work new`, `eng check record`, `eng work finish`, `show`, `list`, `interrupt`, `eng resume`, `eng work cancel`, `revise`, `note` | kept; ported to the content-fingerprint ledger |
+| `lib/ledger.py` | `eng/ledger.py`, `fingerprint.py`, `state.py` | rewritten (0001) |
+| `lib/routing.py`, `routing.json` | `eng/routing.py`, `src/claude_hr/data/eng/routing.json` | kept; the `sessions` block stays as documentation, nothing reads it (0002) |
+| `lib/models.py`, `lib/metrics.py` | `eng/models.py` | kept |
+| `hooks/events.py` | `eng/hooks.py` (`claude-hr-hook eng ...`) | rewritten (0001) |
+| `install.py`, `MANIFEST.sha256` | `install.sh`, `install.ps1`, `eng/pilot.py` | replaced (0001); the manifest check is kept and the installed copy is checked too |
+| `project-rules/` (a CI rule for workflow files, a rule for writing tests) | none | dropped (0002): the CI part is covered by the audit checks in `audit.py`, the test-writing guidance is not carried |
+| `integrations.lock.json`, `INTEGRATIONS.md` | `docs/ADDONS.md`, [0004](decisions/0004-integrations-and-attribution.md) | replaced |
+| `eval/` (qualification, routing cases, fixture) | `src/claude_hr/data/eng/qualification.md`, `tests/fixtures/eng/` | kept |
+| `tests/test_worker.py`, `TEST-RESULTS.md` | the table above | the 16 v8 passes are a statement, not a stored result (above) |
 
 ### 12.2 Rules that came out of the security reviews
 
