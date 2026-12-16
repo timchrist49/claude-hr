@@ -52,9 +52,12 @@ from migrate_helpers import (
     changed_paths,
     do_import,
     enc,
+    eng_index_of,
+    exported_from,
     forge,
     make_bare,
     make_dir_link,
+    make_worktree,
     push_tree,
     remote_log,
     remote_tree,
@@ -5273,3 +5276,607 @@ def test_the_comment_of_ro_env_claims_no_git_version_for_the_lazy_fetch_variable
     assert "2.34" not in text and "2.44" not in text
     assert "an older git ignores a variable it does not know" in text
     assert "GIT_ALLOW_PROTOCOL=none" in text and "protocol.*.allow=never" in text
+
+
+# ======================================================================================================================
+# the private plans of the work trees claude-hr enrolled privately travel with the export (0.7.1)
+# ======================================================================================================================
+APP_ORIGIN = (
+    "https://alice:" + FAKE_URL_PASSWORD + "@github.com/acme/app.git"
+)  # the work tree of machine A
+APP_CLONE_ORIGIN = (
+    "git@github.com:acme/app.git"  # the same repository, written the other way, on machine B
+)
+PLAN_P1 = "# Plan one\n- step one\n"
+STATE_JSON = '{"work": []}\n'
+DECISION = "# Decision one\nWe chose A.\n"
+ENG = "state/engineering"
+
+
+def eng_world(w):
+    """Machine A with two privately enrolled work trees: `app` (an origin with a password in it) and `solo` (no origin)."""
+    app = make_worktree(
+        w.a,
+        "app",
+        origin=APP_ORIGIN,
+        files={".claude/hr/plans/p1.md": PLAN_P1, ".claude/hr/handoff/state.json": STATE_JSON},
+    )
+    solo = make_worktree(w.a, "solo", files={".claude/hr/decisions/d1.md": DECISION})
+    return app, solo
+
+
+def eng_projects(files: dict[str, bytes]) -> dict[str, dict]:
+    return {p["name"]: p for p in eng_index_of(files)["projects"]}
+
+
+def all_text(files: dict[str, bytes]) -> str:
+    return b"\n".join(files.values()).decode("utf-8", "replace")
+
+
+def new_clone(machine: Machine, name: str, origin: str | None = None) -> Path:
+    """A git clone of the same repository on another machine that claude-hr never ran in (not enrolled, not registered)."""
+    top = make_repo(machine.home / "work" / name)
+    if origin:
+        git(top, "remote", "add", "origin", origin)
+    return top
+
+
+def registered_paths() -> list[Path]:
+    from claude_hr.eng import enroll
+
+    return [Path(r["path"]) for r in enroll.registry_read()]
+
+
+def test_the_plans_of_two_work_trees_travel_to_another_machine(world):
+    app, solo = eng_world(world)
+    run = world.export()
+    assert run.report.ok
+    tree = remote_tree(world.bare)
+    projects = eng_projects(tree.files)
+    assert set(projects) == {"app", "solo"}
+    assert projects["app"]["origin"] == "https://github.com/acme/app.git", "the password is gone"
+    assert projects["solo"]["origin"] is None
+    assert projects["app"]["slug"] == migrate.eng_slug("https://github.com/acme/app.git", "app")
+    assert projects["solo"]["slug"] == migrate.eng_slug(None, "solo")
+    assert FAKE_URL_PASSWORD not in all_text(tree.files)
+    for p in projects.values():
+        top = {"app": app, "solo": solo}[p["name"]]
+        for rel in p["files"]:
+            assert tree.files[f"{ENG}/{p['slug']}/{rel}"] == (top / rel).read_bytes()
+    assert ".claude/hr/plans/p1.md" in projects["app"]["files"]
+    assert ".claude/hr-eng.toml" in projects["app"]["files"]
+    assert "private engineering files" in run.text
+    assert all(f.startswith(("state/", "README", "RESTORE", MARKER)) for f in tree.files)
+
+    b = world.machine_b()
+    app_b = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)  # claude-hr ran in it: registered
+    solo_b = new_clone(b, "solo-new")  # no origin: named with --engineering-map
+    maps = (f"{projects['solo']['slug']}={solo_b}",)
+    before = b.snapshot()
+    plan = world.importing(b, engineering_maps=maps)
+    assert plan.report.ok and "no local clone" not in plan.text
+    assert b.snapshot() == before, (
+        "the plan changes nothing (the exclude file of the clone included)"
+    )
+    assert projects["app"]["slug"] in plan.text and "new" in plan.text
+    assert not (app_b / ".claude/hr/plans/p1.md").exists()
+
+    applied = world.importing(b, apply=True, engineering_maps=maps)
+    assert applied.report.ok, applied.text
+    assert (app_b / ".claude/hr/plans/p1.md").read_text(encoding="utf-8") == PLAN_P1
+    assert (app_b / ".claude/hr/handoff/state.json").read_text(encoding="utf-8") == STATE_JSON
+    assert (solo_b / ".claude/hr/decisions/d1.md").read_text(encoding="utf-8") == DECISION
+    assert (solo_b / ".claude/hr-eng.toml").is_file()
+    for top in (app_b, solo_b):
+        assert git(top, "status", "--porcelain") == "", "nothing of it shows in git"
+    assert solo_b in registered_paths() and app_b in registered_paths()
+    assert applied.report.counts["eng_written"] >= 3 and applied.report.counts["eng_failed"] == 0
+
+
+def test_a_second_export_of_the_same_plans_pushes_nothing(world):
+    eng_world(world)
+    first = world.export()
+    assert first.report.counts["pushed"] == 1
+    second = world.export()
+    assert second.report.counts["pushed"] == 0 and "nothing changed" in second.text
+
+
+def test_an_export_without_the_flag_has_no_engineering_area_and_import_works_unchanged(world):
+    eng_world(world)
+    run = world.export(no_engineering=True)
+    tree = remote_tree(world.bare)
+    assert run.report.ok and not [p for p in tree.files if p.startswith(ENG)]
+    assert "private engineering" not in run.text
+    b = world.machine_b()
+    new_clone(b, "app", APP_CLONE_ORIGIN)
+    applied = world.importing(b, apply=True)
+    assert applied.report.ok and "private plans" not in applied.text
+    assert (b.claude / "agents" / "reviewer.md").is_file()
+    with pytest.raises(migrate.MigrateError, match="does not hold"):
+        world.importing(b, engineering_maps=("0123456789ab=" + str(b.home),))
+
+
+def test_a_secret_in_a_plan_is_withheld_and_never_exported(world):
+    app, _solo = eng_world(world)
+    (app / ".claude/hr/lessons").mkdir(parents=True, exist_ok=True)
+    (app / ".claude/hr/lessons/l1.md").write_text(f"token {FAKE_GH}\n", encoding="utf-8")
+    run = world.export()
+    tree = remote_tree(world.bare)
+    assert run.report.ok
+    assert FAKE_GH not in all_text(tree.files) and FAKE_GH not in run.text
+    project = eng_projects(tree.files)["app"]
+    assert ".claude/hr/lessons/l1.md" not in project["files"]
+    assert ".claude/hr/plans/p1.md" in project["files"], "the other files still travel"
+    assert run.report.counts["withheld"] == 1
+    manifest = tree.files["state/MANIFEST.txt"].decode()
+    assert "l1.md" in manifest and "github-token" in manifest
+    assert "l1.md" in run.text
+
+
+def test_a_secret_in_the_hr_eng_toml_is_withheld_too(world):
+    app, _solo = eng_world(world)
+    cfg = app / ".claude/hr-eng.toml"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + f"# {FAKE_GH}\n", encoding="utf-8")
+    world.export()
+    tree = remote_tree(world.bare)
+    assert FAKE_GH not in all_text(tree.files)
+    assert ".claude/hr-eng.toml" not in eng_projects(tree.files)["app"]["files"]
+
+
+def test_a_file_over_the_size_cap_is_skipped_and_a_total_over_the_cap_refuses(world):
+    app, _solo = eng_world(world)
+    (app / ".claude/hr/plans/big.md").write_bytes(b"x" * 2048)
+    run = world.export(cfg=world.a.cfg(max_file_kb=1))
+    tree = remote_tree(world.bare)
+    assert ".claude/hr/plans/big.md" not in eng_projects(tree.files)["app"]["files"]
+    assert (
+        "big.md" in tree.files["state/MANIFEST.txt"].decode() and run.report.counts["skipped"] >= 1
+    )
+    (app / ".claude/hr/plans/big.md").unlink()
+    for n in range(3):
+        (app / f".claude/hr/plans/m{n}.md").write_bytes(b"y" * 700_000)
+    before = world.remote_state()
+    with pytest.raises(migrate.MigrateError, match="over the limit"):
+        world.export(cfg=world.a.cfg(max_total_mb=1))
+    assert world.remote_state() == before
+
+
+def test_a_symbolic_link_inside_the_private_folder_is_not_exported(world, tmp_path):
+    app, _solo = eng_world(world)
+    outside = tmp_path / "outside.md"
+    outside.write_text("# outside\n", encoding="utf-8")
+    try:
+        os.symlink(outside, app / ".claude/hr/plans/link.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot make a symbolic link here")
+    run = world.export()
+    tree = remote_tree(world.bare)
+    assert "# outside" not in all_text(tree.files)
+    assert ".claude/hr/plans/link.md" not in eng_projects(tree.files)["app"]["files"]
+    assert "link.md" in tree.files["state/MANIFEST.txt"].decode() and run.report.ok
+
+
+def test_a_private_folder_that_is_a_link_is_left_out_entirely(world, tmp_path):
+    app, _solo = eng_world(world)
+    outside = tmp_path / "outside-folder"
+    (outside / "plans").mkdir(parents=True)
+    (outside / "plans" / "p.md").write_text("# not yours\n", encoding="utf-8")
+    import shutil
+
+    shutil.rmtree(app / ".claude" / "hr")
+    if not make_dir_link(app / ".claude" / "hr", outside):
+        pytest.skip("cannot make a directory link here")
+    (app / ".claude" / "hr-eng.toml").unlink()
+    run = world.export()
+    tree = remote_tree(world.bare)
+    assert "# not yours" not in all_text(tree.files)
+    assert set(eng_projects(tree.files)) == {"solo"}
+    assert "engineering/app" in tree.files["state/MANIFEST.txt"].decode() and run.report.ok
+
+
+def test_only_registered_work_trees_with_the_exclude_block_are_exported(world):
+    app, solo = eng_world(world)
+    # never enrolled by claude-hr: a hand-made .claude/hr is not carried
+    stray = make_repo(world.a.home / "work" / "stray")
+    (stray / ".claude/hr/plans").mkdir(parents=True)
+    (stray / ".claude/hr/plans/s.md").write_text("# stray\n", encoding="utf-8")
+    # registered, but git would now show the folder (the block is gone)
+    (solo / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
+    run = world.export()
+    tree = remote_tree(world.bare)
+    assert set(eng_projects(tree.files)) == {"app"}
+    assert "# stray" not in all_text(tree.files)
+    assert "engineering/solo" in tree.files["state/MANIFEST.txt"].decode() and run.report.ok
+
+
+def test_a_work_tree_that_was_deleted_is_not_exported_and_not_an_error(world):
+    app, solo = eng_world(world)
+    import shutil
+
+    shutil.rmtree(solo, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+    run = world.export()
+    assert run.report.ok and set(eng_projects(remote_tree(world.bare).files)) == {"app"}
+
+
+def test_two_work_trees_with_the_same_origin_export_one(world):
+    eng_world(world)
+    make_worktree(
+        world.a,
+        "app-second",
+        origin="git@github.com:acme/app.git",
+        files={".claude/hr/plans/q.md": "# q\n"},
+    )
+    run = world.export()
+    tree = remote_tree(world.bare)
+    assert len(eng_projects(tree.files)) == 2
+    assert "same origin" in tree.files["state/MANIFEST.txt"].decode() and run.report.ok
+
+
+def test_without_a_local_clone_the_import_says_so_and_skips_it(world):
+    eng_world(world)
+    world.export()
+    b = world.machine_b()
+    clone = new_clone(
+        b, "app", APP_CLONE_ORIGIN
+    )  # a clone, but claude-hr never ran in it: not registered
+    for apply in (False, True):
+        run = world.importing(b, apply=apply)
+        assert run.report.ok
+        assert (
+            "no local clone found for app: clone it, run claude-hr once in it, then import again"
+            in run.text
+        )
+        assert "no local clone found for solo:" in run.text
+    assert not (clone / ".claude").exists() and not list((b.home / "work").glob("*/.claude"))
+    assert registered_paths() == []
+
+
+def test_a_clone_with_another_origin_is_not_taken_for_the_same_repository(world):
+    eng_world(world)
+    world.export()
+    b = world.machine_b()
+    other = make_worktree(b, "app", origin="git@github.com:someone-else/app.git")
+    run = world.importing(b, apply=True)
+    assert "no local clone found for app" in run.text
+    assert not (other / ".claude/hr/plans/p1.md").exists()
+
+
+def test_two_registered_clones_of_the_same_repository_need_a_named_one(world):
+    eng_world(world)
+    world.export()
+    b = world.machine_b()
+    one = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    two = make_worktree(b, "app-2", origin="https://github.com/Acme/App")
+    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    run = world.importing(b, apply=True)
+    assert "several local clones" in run.text and run.report.ok
+    assert (
+        not (one / ".claude/hr/plans/p1.md").exists()
+        and not (two / ".claude/hr/plans/p1.md").exists()
+    )
+    named = world.importing(b, apply=True, engineering_maps=(f"{slug}={two}",))
+    assert (
+        named.report.ok and (two / ".claude/hr/plans/p1.md").read_text(encoding="utf-8") == PLAN_P1
+    )
+    assert not (one / ".claude/hr/plans/p1.md").exists()
+
+
+def test_a_file_that_is_already_there_is_kept_and_the_incoming_copy_goes_to_the_review_folder(
+    world,
+):
+    eng_world(world)
+    world.export()
+    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    b = world.machine_b()
+    app_b = make_worktree(
+        b, "app", origin=APP_CLONE_ORIGIN, files={".claude/hr/plans/p1.md": "# my own plan\n"}
+    )
+    plan = world.importing(b)
+    assert "differs->kept" in plan.text
+    run = world.importing(
+        b, apply=True, overwrite=True
+    )  # even --overwrite never replaces a private plan
+    assert run.report.ok, run.text
+    assert (app_b / ".claude/hr/plans/p1.md").read_text(encoding="utf-8") == "# my own plan\n"
+    incoming = list(b.migrate_dir.glob(f"*/incoming/engineering/{slug}/.claude/hr/plans/p1.md"))
+    assert len(incoming) == 1 and incoming[0].read_text(encoding="utf-8") == PLAN_P1
+    assert (app_b / ".claude/hr/handoff/state.json").read_text(encoding="utf-8") == STATE_JSON
+    assert run.report.counts["eng_incoming"] == 1
+    again = world.importing(b, apply=True)
+    assert (
+        again.report.ok
+        and (app_b / ".claude/hr/plans/p1.md").read_text(encoding="utf-8") == "# my own plan\n"
+    )
+
+
+def test_a_work_tree_with_a_tracked_file_at_the_private_paths_is_refused(world):
+    eng_world(world)
+    world.export()
+    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    b = world.machine_b()
+    clone = new_clone(b, "app", APP_CLONE_ORIGIN)
+    (clone / ".claude").mkdir()
+    (clone / ".claude" / "hr-eng.toml").write_text("tracked by them\n", encoding="utf-8")
+    git(clone, "add", "-f", ".claude/hr-eng.toml")
+    git(clone, "commit", "-qm", "theirs")
+    before = b.snapshot()
+    run = world.importing(b, apply=True, engineering_maps=(f"{slug}={clone}",))
+    assert not run.report.ok and "REFUSED" in run.text and "tracked" in run.text
+    assert not (clone / ".claude/hr").exists()
+    assert (clone / ".claude/hr-eng.toml").read_text(encoding="utf-8") == "tracked by them\n"
+    after = b.snapshot()
+    assert {k: v for k, v in after.items() if "/work/" in "/" + k} == {
+        k: v for k, v in before.items() if "/work/" in "/" + k
+    }
+
+
+def test_the_import_refuses_when_git_does_not_confirm_the_ignore(world):
+    eng_world(world)
+    world.export()
+    slug = migrate.eng_slug(None, "solo")
+    b = world.machine_b()
+    clone = new_clone(b, "solo")
+    (clone / ".gitignore").write_text("!/.claude/hr/\n!/.claude/hr-eng.toml\n", encoding="utf-8")
+    exclude_before = (clone / ".git" / "info" / "exclude").read_bytes()
+    run = world.importing(b, apply=True, engineering_maps=(f"{slug}={clone}",))
+    assert not run.report.ok and "REFUSED" in run.text and "nothing was written there" in run.text
+    assert not (clone / ".claude").exists()
+    assert (clone / ".git" / "info" / "exclude").read_bytes() == exclude_before, (
+        "the block was taken out again"
+    )
+
+
+def test_a_target_that_is_not_a_git_work_tree_is_refused(world, tmp_path):
+    eng_world(world)
+    world.export()
+    slug = migrate.eng_slug(None, "solo")
+    b = world.machine_b()
+    plain = b.home / "work" / "plain"
+    plain.mkdir(parents=True)
+    inside = new_clone(b, "inside")
+    (inside / "sub").mkdir()
+    for folder in (plain, inside / "sub", b.home / "work" / "missing"):
+        run = world.importing(b, apply=True, engineering_maps=(f"{slug}={folder}",))
+        assert not run.report.ok and "refused" in run.text.lower(), (folder, run.text)
+        assert not (folder / ".claude").exists()
+    assert not (inside / ".claude").exists()
+
+
+def test_a_link_in_the_way_of_a_destination_refuses_the_work_tree_and_writes_nothing(
+    world, tmp_path
+):
+    eng_world(world)
+    world.export()
+    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    b = world.machine_b()
+    clone = new_clone(b, "app", APP_CLONE_ORIGIN)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (clone / ".claude").mkdir()
+    if not make_dir_link(clone / ".claude" / "hr", elsewhere):
+        pytest.skip("cannot make a directory link here")
+    run = world.importing(b, apply=True, engineering_maps=(f"{slug}={clone}",))
+    assert not run.report.ok and "symbolic link or junction" in run.text
+    assert list(elsewhere.iterdir()) == [], "nothing was written through the link"
+    assert not (clone / ".claude" / "hr-eng.toml").exists()
+    exclude = (clone / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "claude-hr:begin" not in exclude
+
+
+def forged_with_index(world, edit):
+    """The repository of `world` replaced by a copy whose engineering index `edit` changes (a function of the parsed JSON)."""
+    run = world.last
+    exported = exported_from(world, run)
+
+    def mutate(entries, modes):
+        index = json.loads(entries[f"{ENG}/index.json"])
+        edit(index, entries)
+        entries[f"{ENG}/index.json"] = (json.dumps(index) + "\n").encode()
+
+    forge(world.backend, exported, mutate)
+
+
+HOSTILE_PATHS = {
+    "dotdot": "../../outside.md",
+    "dotdot below hr": ".claude/hr/../../outside.md",
+    "absolute": "/tmp/outside.md",
+    "drive letter": "C:/outside.md",
+    "backslash": ".claude\\hr\\x.md",
+    "dot git": ".claude/hr/.git/config",
+    "git short name": ".claude/hr/GIT~1/config",
+    "not below hr": ".claude/settings.json",
+    "other top folder": "docs/plan.md",
+    "empty component": ".claude/hr//x.md",
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("rel", list(HOSTILE_PATHS.values()), ids=list(HOSTILE_PATHS))
+@pytest.mark.parametrize("planted", [False, True], ids=["listed only", "file in the repository"])
+def test_a_hostile_path_in_the_index_refuses_the_whole_import_and_writes_nothing(
+    world, rel, planted
+):
+    eng_world(world)
+    world.export()
+
+    def edit(index, entries):
+        slug = index["projects"][0]["slug"]
+        index["projects"][0]["files"].append(rel)
+        if (
+            planted and rel and not rel.startswith("/") and "//" not in rel
+        ):  # git cannot hold an empty name
+            entries[f"{ENG}/{slug}/{rel}"] = b"planted\n"
+
+    forged_with_index(world, edit)
+    b = world.machine_b()
+    make_worktree(b, "app", origin=APP_CLONE_ORIGIN)  # registered: the files would go here
+    before = b.snapshot()
+    with pytest.raises(migrate.MigrateError, match="unsafe path"):
+        world.importing(b, apply=True)
+    assert b.snapshot() == before
+
+
+HOSTILE_SLUGS = {
+    "dotdot": "..",
+    "escape": "../../x",
+    "slash": "ab/cd",
+    "not hex": "zzzzzzzzzzzz",
+    "upper case": "ABCDEF012345",
+    "short": "abc",
+    "long": "0" * 40,
+    "backslash": "..\\..\\x",
+    "drive": "C:",
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("slug", list(HOSTILE_SLUGS.values()), ids=list(HOSTILE_SLUGS))
+def test_a_hostile_slug_in_the_index_refuses_the_import(world, slug):
+    eng_world(world)
+    world.export()
+
+    def edit(index, entries):
+        old = index["projects"][0]["slug"]
+        index["projects"][0]["slug"] = slug
+        if migrate.hostile_path_reason(f"{ENG}/{slug}/x") is None:
+            # the files really sit under that name: only the check of the slug itself can stop this
+            for path in [p for p in entries if p.startswith(f"{ENG}/{old}/")]:
+                entries[f"{ENG}/{slug}/" + path[len(f"{ENG}/{old}/") :]] = entries.pop(path)
+
+    forged_with_index(world, edit)
+    b = world.machine_b()
+    make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    before = b.snapshot()
+    with pytest.raises(migrate.MigrateError):
+        world.importing(b, apply=True)
+    assert b.snapshot() == before
+
+
+@pytest.mark.parametrize(
+    "edit, pattern",
+    [
+        (lambda i, e: i.update(schema=2), "malformed"),
+        (lambda i, e: i.update(projects="x"), "malformed"),
+        (lambda i, e: i["projects"].append(dict(i["projects"][0])), "twice"),
+        (lambda i, e: i["projects"][0].update(files="x"), "malformed"),
+        (lambda i, e: i["projects"][0].update(name=5), "malformed"),
+        (lambda i, e: i["projects"][0]["files"].append(".claude/hr/ghost.md"), "does not hold"),
+        (lambda i, e: i["projects"][0].update(files=i["projects"][0]["files"] * 2), "same place"),
+    ],
+    ids=["schema", "projects", "twice", "files", "name", "ghost", "duplicate"],
+)
+def test_a_malformed_index_refuses_the_import(world, edit, pattern):
+    eng_world(world)
+    world.export()
+    forged_with_index(world, edit)
+    b = world.machine_b()
+    before = b.snapshot()
+    with pytest.raises(migrate.MigrateError, match=pattern):
+        world.importing(b, apply=True)
+    assert b.snapshot() == before
+
+
+def test_a_link_in_the_engineering_area_of_the_repository_refuses_the_import(world):
+    eng_world(world)
+    world.export()
+    exported = exported_from(world, world.last)
+    slug = eng_projects(exported.files)["app"]["slug"]
+
+    def mutate(entries, modes):
+        entries[f"{ENG}/{slug}/.claude/hr/plans/p1.md"] = Link("/etc/passwd")
+
+    forge(world.backend, exported, mutate)
+    b = world.machine_b()
+    before = b.snapshot()
+    with pytest.raises(migrate.MigrateError, match="not a plain file"):
+        world.importing(b, apply=True)
+    assert b.snapshot() == before
+
+
+def test_a_file_of_the_engineering_area_that_the_index_does_not_list_is_never_restored(world):
+    app_b = None
+    eng_world(world)
+    world.export()
+    exported = exported_from(world, world.last)
+    slug = eng_projects(exported.files)["app"]["slug"]
+
+    def mutate(entries, modes):
+        entries[f"{ENG}/{slug}/.claude/hr/plans/extra.md"] = b"unlisted\n"
+
+    forge(world.backend, exported, mutate)
+    b = world.machine_b()
+    app_b = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    run = world.importing(b, apply=True)
+    assert run.report.ok
+    assert (app_b / ".claude/hr/plans/p1.md").is_file() and not (
+        app_b / ".claude/hr/plans/extra.md"
+    ).exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["nothex=/x", "0123456789ab", "=/x", "0123456789ab=", "../../x=/y", "0123456789AB=/x"],
+)
+def test_a_malformed_engineering_map_is_refused(world, bad):
+    eng_world(world)
+    world.export()
+    b = world.machine_b()
+    with pytest.raises(migrate.MigrateError, match="--engineering-map"):
+        world.importing(b, engineering_maps=(bad,))
+
+
+def test_the_same_slug_twice_in_the_map_is_refused(world, tmp_path):
+    eng_world(world)
+    world.export()
+    b = world.machine_b()
+    slug = migrate.eng_slug(None, "solo")
+    with pytest.raises(migrate.MigrateError, match="--engineering-map"):
+        world.importing(b, engineering_maps=(f"{slug}={tmp_path}", f"{slug}={tmp_path}"))
+
+
+def test_the_command_line_has_the_two_flags_and_hands_them_on(monkeypatch):
+    parser = argparse.ArgumentParser()
+    migrate.register_parser(parser)
+    seen = {}
+    monkeypatch.setattr(
+        migrate, "export_state", lambda opts, cfg, **kw: seen.setdefault("e", opts) and None
+    )
+    monkeypatch.setattr(
+        migrate, "import_state", lambda opts, cfg, **kw: seen.setdefault("i", opts) and None
+    )
+    monkeypatch.setattr(migrate, "_run_command", lambda fn: (fn(), 0)[1])
+    args = parser.parse_args(["export", "a/b", "--no-engineering"])
+    assert (
+        args.no_engineering is True and parser.parse_args(["export", "a/b"]).no_engineering is False
+    )
+    args.fn(args, None)
+    assert seen["e"].no_engineering is True
+    args = parser.parse_args(
+        [
+            "import",
+            "a/b",
+            "--engineering-map",
+            "0123456789ab=/x",
+            "--engineering-map",
+            "ba9876543210=/y",
+        ]
+    )
+    args.fn(args, None)
+    assert seen["i"].engineering_maps == ("0123456789ab=/x", "ba9876543210=/y")
+    assert parser.parse_args(["import", "a/b"]).engineering_map == []
+
+
+def test_the_help_and_the_skill_describe_the_private_plans():
+    root = Path(__file__).resolve().parents[1]
+    skill = (root / "plugins/hr-core/skills/claude-migrate/SKILL.md").read_text(encoding="utf-8")
+    for phrase in (
+        ".claude/hr/",
+        "--no-engineering",
+        "--engineering-map",
+        "no local clone found",
+        "never overwritten",
+    ):
+        assert phrase in skill, phrase
+    doc = migrate.__doc__ or ""
+    assert "--no-engineering" in doc and "--engineering-map" in doc and "state/engineering/" in doc
+    assert "engineering" in migrate.README and "--engineering-map" in migrate.RESTORE

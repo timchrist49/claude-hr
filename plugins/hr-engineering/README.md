@@ -36,8 +36,9 @@ written to a tracked file of a client's repository:
 - It does not enroll a folder that is not clearly one project: the home folder, a file system root, the temporary folder, a folder of
   several repositories, or a repository that has its own `docs/handoff/CURRENT.md` (an owner's repository with tracked plans keeps
   working, and can join explicitly with `claude-hr-ctl eng enroll --apply`, which commits nothing by itself).
-- The private plans live only in that clone on that machine. claude-hr does not back them up, and neither `migrate export` nor the
-  `claude-migrate` skill carries `.claude/hr/`. `git clean -fdx` and a fresh clone lose the folder; `git add -f` can still add it, because the exclude file is a seat
+- The private plans live in that clone on that machine. claude-hr does not back them up on its own: `migrate export` (the
+  `claude-migrate` skill) carries `.claude/hr/` into the private repository you name, and `migrate import` puts it back into a clone
+  of the same repository. `git clean -fdx` and a fresh clone lose the folder; `git add -f` can still add it, because the exclude file is a seat
   belt and not a lock. The folder belongs to one work tree: a linked worktree enrolls itself (the ledger in `.git` is shared). Windows
   git and WSL git cannot read each other's worktree git directories: enrollment then refuses and writes nothing.
 
