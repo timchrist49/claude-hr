@@ -1097,3 +1097,46 @@ def test_hydrate_refuses_hostile_types_as_state_invalid(tmp_path, over, field_na
                 {"schema": 1, "work": [], "models": [{"role": "r", "input_tokens": float("inf")}]},
             )
         assert err.value.code == "state-invalid"
+
+
+# ---- fix round 3 (f3): a required check is never dropped from the judged list ----------------------------------------------
+
+UNUSUAL = [
+    "Build & test",
+    "Build \U0001f680 test",
+    "build – linux",
+    "m" + "x" * 150,
+    "a#b=c",
+    "it's",
+]
+
+
+def test_required_checks_from_protection_keep_every_name():
+    from claude_hr.eng.sync import required_checks_for
+
+    remote = FixtureRemote(REPO)
+    remote.set_required("main", ["lint", *UNUSUAL, "x\x1b[2J"])
+    names, source, dropped = required_checks_for(remote)
+    assert source == "protection" and dropped == 0
+    assert set(names) == {"lint", *UNUSUAL, "x\x1b[2J"}
+    assert required_checks_for(remote, ("only this",))[:2] == (("only this",), "configured")
+
+
+@pytest.mark.parametrize("bad", UNUSUAL)
+def test_an_unusual_required_name_that_fails_or_is_missing_never_gives_success(bad):
+    remote, store = FixtureRemote(REPO), MemoryStore()
+    sha = _pr_head(remote, store)
+    remote.set_checks(sha, [RemoteCheck("lint", "success")])
+    missing = _sync(remote, store, revision=2, required_checks=("lint", bad))
+    assert missing.delivery["ci"]["state"] == "pending"
+    remote.set_checks(sha, [RemoteCheck("lint", "success"), RemoteCheck(bad, "failure")])
+    failed = _sync(remote, store, revision=3, required_checks=("lint", bad))
+    assert failed.delivery["ci"]["state"] == "failure"
+    assert all(
+        ord(c) < 128 for c in failed.delivery["ci"]["detail"]
+    )  # shown escaped, compared exactly
+    remote.set_checks(sha, [RemoteCheck("lint", "success"), RemoteCheck(bad, "success")])
+    assert (
+        _sync(remote, store, revision=4, required_checks=("lint", bad)).delivery["ci"]["state"]
+        == "success"
+    )

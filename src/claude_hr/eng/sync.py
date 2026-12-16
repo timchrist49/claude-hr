@@ -56,7 +56,6 @@ from typing import Any, Protocol
 
 from .errors import EngError
 from .model import DELIVERY_STAGES, WORK_ID, short
-from .project import CHECK_NAME
 from .remote import Conflict, Offline, Remote, RemoteError, RemoteIssue, RemotePR
 from .state import has_absolute_path, scan_secrets
 
@@ -758,19 +757,16 @@ def _fact(state: str, ref: str = "", detail: str = "") -> dict[str, str]:
 
 
 def _plain_names(names: Iterable[Any]) -> tuple[tuple[str, ...], int]:
-    """(the check names that are plain text, how many were dropped): the one validator every required-check name passes,
-    whether it came from the configuration file or from GitHub (a name is printed and compared, so it must be plain)."""
-    kept: list[str] = []
-    dropped = 0
-    for n in names:
-        text = str(n)
-        if not text:
-            continue
-        if CHECK_NAME.match(text):
-            kept.append(text)
-        else:
-            dropped += 1
-    return tuple(dict.fromkeys(kept)), dropped
+    """(the required check names without duplicates, how many were dropped). Never a name is dropped: a required check
+    that is not judged would let a failing one report success, so every non-empty name is compared exactly as GitHub
+    writes it ('&', non-ASCII, long). Only the printing is made safe (`_safe_name`). The count stays 0 (kept for callers)."""
+    return tuple(dict.fromkeys(str(n) for n in names if str(n))), 0
+
+
+def _safe_name(name: str, limit: int = 80) -> str:
+    """A check name for the screen or a stored detail: control and invisible characters dropped, non-ASCII shown as an
+    escape (\\u00e9, \\U0001f600), at most `limit` characters. Comparison always uses the exact name."""
+    return short(name, limit).encode("ascii", "backslashreplace").decode("ascii")
 
 
 def required_checks_for(
@@ -779,8 +775,8 @@ def required_checks_for(
     """(names, source, dropped) of the checks a commit needs before CI is `success`: the project's `[github]
     required_checks` (source "configured"), else what protection or the rulesets of `base` (the default branch when
     empty) require (source "protection"; read through the optional `required_checks` of the remote, any failure is
-    "unknown"), else ((), "none"): then no list is known and CI cannot say a missing check is missing. `dropped` counts
-    the names that were not plain text (see `_plain_names`) and so are left out."""
+    "unknown"), else ((), "none"): then no list is known and CI cannot say a missing check is missing. `dropped` is 0:
+    no name is left out (see `_plain_names`)."""
     names, dropped = _plain_names(configured)
     if names:
         return names, "configured", dropped
@@ -972,13 +968,15 @@ def _ci_fact(sha: str, checks: list, required_checks: Sequence[str]) -> dict[str
         ]
         passed = len(names) - len(failed) - len(waiting)
         if failed:
-            detail = ", ".join(f"{n} ({by_name[n].state})" for n in failed)
+            detail = ", ".join(f"{_safe_name(n)} ({by_name[n].state})" for n in failed)
             return _fact("failure", sha, "required check did not pass: " + detail)
         if waiting:
             missing = [n for n in waiting if n not in by_name]
-            detail = f"{passed}/{len(names)} required checks passed; waiting: " + ", ".join(waiting)
+            detail = f"{passed}/{len(names)} required checks passed; waiting: " + ", ".join(
+                _safe_name(n) for n in waiting
+            )
             if missing:
-                detail += " (not reported yet: " + ", ".join(missing) + ")"
+                detail += " (not reported yet: " + ", ".join(_safe_name(n) for n in missing) + ")"
             return _fact("pending", sha, detail)
         return _fact("success", sha, f"{len(names)}/{len(names)} required checks passed")
     note = "no required checks configured ([github] required_checks)"
@@ -986,10 +984,10 @@ def _ci_fact(sha: str, checks: list, required_checks: Sequence[str]) -> dict[str
         return _fact("unknown", sha, f"no checks reported for this commit; {note}")
     bad = sorted(c.name for c in checks if c.state in ("failure", "cancelled"))
     if bad:
-        return _fact("failure", sha, "check failed: " + ", ".join(bad))
+        return _fact("failure", sha, "check failed: " + ", ".join(_safe_name(n) for n in bad))
     if any(c.state in _RUNNING for c in checks):
         return _fact("pending", sha, f"checks still running; {note}")
-    odd = sorted(f"{c.name} ({c.state})" for c in checks if c.state != "success")
+    odd = sorted(f"{_safe_name(c.name)} ({c.state})" for c in checks if c.state != "success")
     if odd:
         return _fact("unknown", sha, f"{note}; not a success: " + ", ".join(odd))
     return _fact("success", sha, f"{len(checks)} reported checks passed; {note}")

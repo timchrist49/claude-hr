@@ -1095,13 +1095,36 @@ def ci_command(args: Any) -> int:
             except (Offline, RemoteError):
                 return None
 
-        def own_pr(item: dict) -> Any:
-            """The pull request of THIS item (its sync link, else the one on the checked-out branch when that is the item's
-            own branch), never another item's: an item without one reports `no pull request`."""
+        open_ids = [i["id"] for i in items]
+        if args.work and s.led is not None:
+            open_ids = [i["id"] for i in s.led.list_work(states=WORK_STATES, here_only=True)]
+        sole = open_ids[0] if len(open_ids) == 1 else ""
+
+        def own_pr(item: dict) -> tuple[Any, str]:
+            """(the pull request of THIS item, why this commit says nothing about the item). The PR is its sync link, else
+            the one on the checked-out branch when that is the item's own branch or the item is the only open one here;
+            never another item's. The reason is non-empty when the item's PR could not be read now (a failed read is not
+            `no pull request`) or belongs to another commit or branch: the item then keeps what it had."""
             number = (s.store.get_link(item["id"]) or {}).get("pr")
             if number:
-                return _read_remote(s, {"pr": number})[1]
-            return branch_pr() if branch and item.get("branch") == branch else None
+                pr = _read_remote(s, {"pr": number})[1]
+                if pr is None:
+                    return None, f"its pull request #{number} could not be read now"
+                if pr.head_sha not in ("", sha) and pr.head != branch:
+                    return (
+                        pr,
+                        f"its pull request #{number} is at {pr.head_sha[:12]}, not at this commit",
+                    )
+                return pr, ""
+            mine = item.get("branch")
+            if branch and branch != "HEAD" and (mine == branch or item["id"] == sole):
+                try:
+                    return s.remote.find_pr(branch), ""
+                except (Offline, RemoteError):
+                    return None, "GitHub could not be reached for the pull request of this branch"
+            if mine and mine != branch:
+                return None, f"its branch is {_short(mine, 60)}, not {_short(branch or 'HEAD', 60)}"
+            return None, ""
 
         readings: dict[Any, tuple[dict, tuple[str, ...], str, int]] = {}
 
@@ -1123,10 +1146,15 @@ def ci_command(args: Any) -> int:
             return readings[key]
 
         stored: dict[str, list[str]] = {}
+        kept: dict[str, str] = {}
         shown = None
         shown_pr = False
         for item in items:
-            pr = own_pr(item)
+            pr, why = own_pr(item)
+            if why:  # nothing this commit says is about the item: it keeps what it had
+                kept[item["id"]] = why
+                stored[item["id"]] = []
+                continue
             got = reading(pr)
             if shown is None or (pr is not None and not shown_pr):
                 shown, shown_pr = (
@@ -1151,22 +1179,27 @@ def ci_command(args: Any) -> int:
         lines += [
             "required checks: "
             + (
-                f"{', '.join(_short(n, 80) for n in required)} ({source})"
+                f"{', '.join(sync._safe_name(n) for n in required)} ({source})"
                 if required
                 else "none known"
             )
             + (f"; {dropped} name(s) ignored: not plain text" if dropped else ""),
             _delivery_line(facts),
         ]
-        if items:
-            lines.append("stored in the ledger for " + ", ".join(i["id"] for i in items))
-        else:
+        lines += [f"{i}: not this commit, nothing stored ({why})" for i, why in kept.items()]
+        if len(kept) < len(items):
+            lines.append(
+                "stored in the ledger for "
+                + ", ".join(i["id"] for i in items if i["id"] not in kept)
+            )
+        elif not items:
             lines.append("no open work item here: nothing was stored")
         report = {
             "commit": sha,
             "delivery": facts,
             "stored": stored,
-            "required_checks": list(required),
+            "not_this_commit": {i: _short(why, 200) for i, why in kept.items()},
+            "required_checks": [sync._safe_name(n, 200) for n in required],
             "required_source": source,
             "required_dropped": dropped,
         }

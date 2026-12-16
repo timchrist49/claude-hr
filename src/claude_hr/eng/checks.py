@@ -1278,10 +1278,23 @@ def requirement_findings(ledger, plan, top=None) -> list[Blocker]:
     auth = _authoritative_plan(top) if top is not None else None
     unlinked_here = not auth or _same_plan(auth, path)
     named = set()
-    for it in ledger.list_work(here_only=False):
+    items = ledger.list_work(here_only=False)
+    by_id = {it["id"]: it for it in items}
+
+    def plan_of(
+        it: dict,
+    ) -> str:  # a child that links no plan belongs to the plan of its nearest linked ancestor
+        seen: set[str] = set()
+        while it and not it.get("plan") and it.get("parent") and it["id"] not in seen:
+            seen.add(it["id"])
+            it = by_id.get(it["parent"])
+        return (it or {}).get("plan") or ""
+
+    for it in items:
         if it["state"] == "cancelled":
             continue
-        mine = (_same_plan(it["plan"], path) if it.get("plan") else unlinked_here) or not path
+        linked = plan_of(it)
+        mine = (_same_plan(linked, path) if linked else unlinked_here) or not path
         if mine:
             named |= {c["req"] for c in it["criteria"] if c.get("req")}
     path = path or "PLAN"

@@ -818,19 +818,23 @@ WITHHELD = "[withheld]"
 _FREE_TEXT_KEYS = ("objective", "next_action")
 
 
-def generated_text(text: Any, *, ids: bool = True) -> tuple[str, bool]:
+def generated_text(text: Any, *, ids: Iterable[str] = ()) -> tuple[str, bool]:
     """(`text` made safe to write into a tracked plan, whether it was withheld). The ledger's words are data: one line, no
     pipe that splits a table cell (the table renderer escapes it), no backtick, `[`/`]` or `<` that makes a link, a path
-    reference or markup, and (`ids`) no token that looks like a requirement ID. A secret shape or a machine path
-    (the same scans as state.json and CURRENT.md) replaces the whole text by WITHHELD."""
+    reference or markup, and no token that equals one of `ids` (the requirement IDs of this plan: R1 becomes R-1; other
+    words such as EC2, UTF8 or W12 stay as they are). A secret shape or a machine path (the same scans as state.json and
+    CURRENT.md) replaces the whole text by WITHHELD."""
     from .state import has_absolute_path, scan_secrets
 
     raw = _norm(text)
     if scan_secrets(raw) or has_absolute_path(raw):
         return WITHHELD, True
     out = raw.replace("`", "'").replace("[", "(").replace("]", ")").replace("<", "&lt;")
-    if ids:  # R1 -> R-1: check_plan reads IDs from the plan, a ledger sentence must not name one
-        out = _ID_TOKEN.sub(lambda m: re.sub(r"([A-Z]+)(\d+)", r"\1-\2", m[0]), out)
+    known = set(ids)
+    if known:  # R1 -> R-1: check_plan reads IDs from the plan, a ledger sentence must not name one
+        out = _ID_TOKEN.sub(
+            lambda m: re.sub(r"([A-Z]+)(\d+)", r"\1-\2", m[0]) if m[0] in known else m[0], out
+        )
     return out, False
 
 
@@ -846,10 +850,16 @@ def refresh_plan(
     out = copy.deepcopy(plan)
     out.withheld = 0
     by_id = {w.get("id"): i for i, w in enumerate(out.work_items)}
+    named = (
+        {r.id for r in plan.requirements}
+        | {d for r in plan.requirements for d in r.deliverables}
+        | _added_ids(plan)
+        | _deferred_ids(plan)
+    )
     for row in work_rows:
         clean = {k: _norm(row.get(k, "")) for k in WORK_KEYS}
         for key in _FREE_TEXT_KEYS:
-            clean[key], hit = generated_text(clean[key])
+            clean[key], hit = generated_text(clean[key], ids=named)
             out.withheld += hit
         if clean["id"] in by_id:
             out.work_items[by_id[clean["id"]]] = clean
@@ -862,7 +872,7 @@ def refresh_plan(
     lines = []
     for text in evidence_lines:
         if _norm(text):
-            line, hit = generated_text(text, ids=False)  # `covers R1` names requirements on purpose
+            line, hit = generated_text(text)  # `covers R1` names requirements on purpose
             out.withheld += hit
             lines.append(line)
     block = [EVIDENCE_OPEN, *lines, EVIDENCE_CLOSE]

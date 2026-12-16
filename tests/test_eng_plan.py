@@ -737,9 +737,10 @@ def test_refresh_plan_neutralises_withholds_and_touches_nothing_else(tmp_path):
     w1 = by["W1"]
     assert "`" not in w1["objective"] + w1["next_action"]
     assert "](" not in w1["objective"] and "<!--" not in w1["objective"]
-    assert not P._ID_TOKEN.search(
-        w1["objective"] + " " + w1["next_action"]
-    )  # no requirement ID to read
+    real = {r.id for r in plan.requirements}
+    assert real and not real & set(
+        P._ID_TOKEN.findall(w1["objective"] + " " + w1["next_action"])
+    )  # no requirement ID of this plan to read (R10 is not one: it stays)
     assert "ghp_" not in text and "Users" not in text and "/home/" not in text
     assert (
         "covers R1: 1 of 1; https://github.com/a/b/pull/9" in text
@@ -750,3 +751,18 @@ def test_refresh_plan_neutralises_withholds_and_touches_nothing_else(tmp_path):
     )
     assert _outside_generated(text) == _outside_generated(original)
     assert P.render_plan(P.refresh_plan(reparsed, rows, lines)) == text  # idempotent
+
+
+def test_refresh_plan_changes_only_the_requirement_ids_of_this_plan(tmp_path):
+    """R2-FD-4: EC2, UTF8, SHA256, S3 and a work ID such as W12 are ordinary words and stay as the ledger wrote them."""
+    plan = clean_plan(tmp_path)
+    rows = [
+        {"id": "W12", "state": "active", "parent": "", "objective": "ship UTF8 and SHA256 to S3, covers R1",
+         "next_action": "deploy to EC2 after W12 merges; R2 follows"},
+    ]  # fmt: skip
+    out = P.refresh_plan(plan, rows, [])
+    (row,) = out.work_items
+    assert row["objective"] == "ship UTF8 and SHA256 to S3, covers R-1"
+    assert row["next_action"] == "deploy to EC2 after W12 merges; R-2 follows"
+    assert P.generated_text("D1 and R1 and X9", ids={"R1"}) == ("D1 and R-1 and X9", False)
+    assert P.generated_text("R1") == ("R1", False)  # no ID given: nothing is rewritten

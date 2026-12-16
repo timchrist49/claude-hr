@@ -828,7 +828,10 @@ def test_plan_refresh_cannot_break_the_plan_or_its_checks_with_hostile_ledger_te
     rows = {w["id"]: w for w in plan.work_items}
     assert set(rows) == {"H", "W"} and rows["W"]["next_action"] == "[withheld]"
     for cell in (rows["H"]["objective"], rows["H"]["next_action"]):
-        assert "`" not in cell and "](" not in cell and "R1" not in cell and "R2" not in cell
+        assert "`" not in cell and "](" not in cell and "R1" not in cell
+    assert rows["H"]["next_action"].endswith(
+        "then R2"
+    )  # R2 is no requirement of this plan: it is an ordinary word
     work_section = text.split("## Work items")[1].split("\n## ")[0]
     assert "src/feature.py" in rows["H"]["objective"] and "<!--" not in work_section
     assert P.check_plan(root, plan, brief_bytes=BRIEF.encode()) == []  # no PLAN_REF_BROKEN
@@ -862,6 +865,34 @@ def test_a_criterion_of_another_plans_same_looking_id_does_not_cover_this_plans_
     # an item of the same plan covers it
     led.new_work("A2", "second piece", [{"text": "two", "req": "R2"}], plan=rel_a)
     assert C.finish(led, "A1").ok
+
+
+def test_a_child_that_links_no_plan_covers_for_the_plan_of_its_parent(tmp_path, opened):
+    """R2-FD-3: `eng work new W1C --parent W1` stores no plan; its criterion still counts for the plan of W1 although
+    another plan is the authoritative one."""
+    root = _enrolled_plain(tmp_path, "child")
+    rel_a = make_plan(root)
+    rel_b = "docs/plans/2026-12-20-newer.md"
+    newer = (root / rel_a).read_text(encoding="utf-8")
+    newer = newer.replace("2026-12-13", "2026-12-20").replace(
+        "status: draft", "status: in-progress"
+    )
+    write(root, rel_b, newer)
+    assert C._authoritative_plan(root) == rel_b
+    led = opened(root)
+    led.new_work("W1", "x", [{"text": "one", "req": "R1"}], plan=rel_a)
+    led.new_work("W1C", "child", [{"text": "two", "req": "R2"}], parent="W1")
+    assert led.get("W1C")["plan"] == ""
+    pass_all(led, "W1C", ("C1",))
+    assert C.finish(led, "W1C").ok
+    pass_all(led, "W1", ("C1",))
+    assert C.finish(led, "W1").ok
+    # an unlinked item with no parent still belongs to the authoritative plan (B), not to A
+    led.new_work("LOOSE", "z", [{"text": "three", "req": "R2"}])
+    led.cancel("W1C", note="not needed")  # the child that covered R2 is gone
+    assert [b.subject for b in C.requirement_findings(led, P.load_plan(root, rel_a), root)] == [
+        "R2"
+    ]
 
 
 def test_the_stop_hook_names_the_coverage_fix_and_says_finish_may_block_for_more(tmp_path, opened):
