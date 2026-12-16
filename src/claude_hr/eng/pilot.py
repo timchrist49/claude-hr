@@ -68,6 +68,12 @@ OLD_STEPS = ("profile",)  # journals of 0.4 to 0.6 may end at this step; it is r
 LAUNCHERS = ("claude-hr", "claude-hr-ctl", "claude-hr-hook")
 ENG_PLUGIN = "hr-engineering@claude-hr"
 OMNI_LAUNCHER = "claudehr-omni"  # only hashed and reported: nothing here runs or changes it
+ROUTING_WORDS = (
+    "BASE_URL",
+    "GATEWAY",
+    "OMNI",
+    "PROXY",
+)  # an env key of settings.json with one of these looks like routing
 KEEP_SNAPSHOTS = 3
 CRASH_ENV = "CLAUDE_HR_PILOT_CRASH_AT"
 SANDBOX_ENV = "CLAUDE_HR_PILOT_SANDBOX"
@@ -176,6 +182,7 @@ class PreviewReport:
     replaces: list[str]
     leaves: list[str]
     omni: dict[str, str]
+    reapplies: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -190,7 +197,9 @@ class PreviewReport:
             out.append("this digest is already installed: apply would do nothing")
         out.append("apply would replace:")
         out += [f"  - {r}" for r in self.replaces]
-        out.append("apply leaves untouched:")
+        out.append("apply re-applies (the normal installer runs claude-hr setup):")
+        out += [f"  - {r}" for r in self.reapplies]
+        out.append("apply never touches:")
         out += [f"  - {r}" for r in self.leaves]
         if self.omni:
             out += [f"  {OMNI_LAUNCHER}: {p} sha256 {h}" for p, h in sorted(self.omni.items())]
@@ -242,6 +251,9 @@ class RollbackReport:
     restored: list[str] = field(default_factory=list)
     recovered: list[str] = field(default_factory=list)
     commands: list[str] = field(default_factory=list)
+    left: list[str] = field(
+        default_factory=list
+    )  # what a rollback does not undo, and the commands to do it by hand
 
     @property
     def exit_code(self) -> int:
@@ -258,6 +270,8 @@ class RollbackReport:
             out.append(self.message)
         else:
             out.append(("rolled back: " if self.ok else "ROLLBACK FAILED: ") + self.message)
+        if self.ok:
+            out += self.left
         return "\n".join(out) + "\n"
 
 
@@ -520,6 +534,85 @@ def _omni(P: _Paths) -> dict[str, str]:
             except (OSError, PilotError):
                 found.setdefault(str(p), "unreadable")
     return found
+
+
+def _routing(P: _Paths) -> dict:
+    """What a routed worker depends on, without reading a secret: the NAMES (never the values) of the settings.json env keys
+    that look like routing (ROUTING_WORDS), the sha256 of every launcher or user unit file with 'omni' in its name (the exact
+    claudehr-omni launcher is _omni's), and the names of the user systemd units with 'proxy' or 'omni' in theirs. Looked at
+    only: nothing here runs, starts, stops or changes any of it."""
+    env = _read_json(P.claude_home / "settings.json").get("env")
+    keys = sorted(
+        str(k)
+        for k in (env if isinstance(env, dict) else {})
+        if any(w in str(k).upper() for w in ROUTING_WORDS)
+    )
+    unit_dirs = [P.user_home / ".config" / "systemd" / "user"]
+    xdg = P.env.get("XDG_CONFIG_HOME") or ""
+    if xdg and os.path.isabs(xdg):
+        unit_dirs.append(Path(xdg) / "systemd" / "user")
+    hashes: dict[str, str] = {}
+    units: set[str] = set()
+    seen: set[str] = set()
+    for d in [*P.search_dirs(), P.hr_home / "bin", *unit_dirs]:
+        key = os.path.normcase(os.path.abspath(d))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            low = name.lower()
+            if d in unit_dirs and ("proxy" in low or "omni" in low):
+                units.add(name)
+            if "omni" in low and low.split(".")[0] != OMNI_LAUNCHER:
+                p = Path(d, name)
+                try:
+                    if p.is_file():
+                        hashes.setdefault(str(p), _sha256_file(p))
+                except (OSError, PilotError):
+                    hashes.setdefault(str(p), "unreadable")
+    return {"env_keys": keys, "files": hashes, "units": sorted(units)}
+
+
+def _routing_changes(before: dict, now: dict) -> list[str]:
+    out: list[str] = []
+    for key, label in (("env_keys", "settings.json env key"), ("units", "unit")):
+        a, b = set(before.get(key) or []), set(now.get(key) or [])
+        out += [f"{label} {n} is gone" for n in sorted(a - b)]
+        out += [f"{label} {n} is new" for n in sorted(b - a)]
+    fa, fb = before.get("files") or {}, now.get("files") or {}
+    for p in sorted(set(fa) | set(fb)):
+        if fa.get(p) != fb.get(p):
+            out.append(f"{p} is {'gone' if p not in fb else 'new' if p not in fa else 'changed'}")
+    return out
+
+
+def _modified_files(P: _Paths, manifest: object) -> list[str]:
+    """The files of the installed source folder that differ from the package manifest {relative name: sha256}: changed,
+    replaced by a link, or missing. A file that is not in the manifest is not a change. Reads only; a name that could leave
+    the folder is counted as changed, never opened."""
+    if not isinstance(manifest, dict):
+        return []
+    bad: list[str] = []
+    for rel, want in sorted(manifest.items()):
+        try:
+            _check_rel(str(rel))
+            p = P.repo / str(rel)
+            ok = not p.is_symlink() and p.is_file() and _sha256_file(p, MAX_MEMBER_BYTES) == want
+        except (OSError, PilotError):
+            ok = False
+        if not ok:
+            bad.append(str(rel))
+    return bad
+
+
+def _names(items: list[str], limit: int = 10) -> str:
+    return ", ".join(items[:limit]) + (
+        f" and {len(items) - limit} more" if len(items) > limit else ""
+    )
 
 
 # ---- build --------------------------------------------------------------------------------------------------------------
@@ -888,6 +981,16 @@ def _verify_manifest(top: Path) -> int:
     return len(listed)
 
 
+def _source_manifest(top: Path) -> dict[str, str]:
+    """{name: sha256} of every file of the package source, as the installer copies it into the repo folder."""
+    out: dict[str, str] = {}
+    for line in (top / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines():
+        digest, _sep, rel = line.partition("  ")
+        if rel.startswith("source/"):
+            out[rel[len("source/") :]] = digest
+    return out
+
+
 def _read_build(top: Path) -> dict:
     info = _read_json(top / "BUILD.json")
     ok = (
@@ -954,10 +1057,18 @@ def preview(
         "worker stops following release tags and stays on this digest",
         f"the claude-hr tool environment in {P.tool_dir} and its commands {', '.join(LAUNCHERS)}",
     ]
+    modified = _modified_files(P, record.get("manifest"))
+    if modified:
+        replaces.append(
+            f"your edits to the installed copy: {_names(modified)}; apply refuses to replace them without --force-replace"
+        )
+    reapplies = [
+        f"managed settings.json keys, the CLAUDE.md block and the plugins in {P.claude_home}, Headroom and the scheduled "
+        "jobs, as claude-hr setup does (your own settings keep their values); rollback does not undo them"
+    ]
     leaves = [
-        f"{P.config} (pilot.py never writes it; it is copied into the snapshot)",
-        f"Claude Code's settings, memory and projects in {P.claude_home}",
-        "every project folder and its files",
+        f"your project folders, memory, transcripts and credentials, and {P.config} (copied into the snapshot; the "
+        "installer adds a line to it only when you chose a lite Headroom footprint)",
         f"the {OMNI_LAUNCHER} launcher: only looked at and hashed"
         + ("" if _omni(P) else " (none found on this machine)"),
     ]
@@ -977,6 +1088,7 @@ def preview(
         replaces=replaces,
         leaves=leaves,
         omni=_omni(P),
+        reapplies=reapplies,
     )
 
 
@@ -992,7 +1104,9 @@ def _snapshot_numbers(P: _Paths) -> list[int]:
         return []
 
 
-def _health(P: _Paths, expected: str) -> HealthReport:
+def _health(P: _Paths, expected: str, manifest: dict | None = None) -> HealthReport:
+    """`manifest` {name: sha256} of the installed source folder; None: the one in the install record (an apply that has not
+    recorded yet, and the recovery of one, hand over theirs)."""
     items: list[HealthItem] = []
     env = P.child_env()
     installed, detail = _installed_version(P)
@@ -1089,6 +1203,43 @@ def _health(P: _Paths, expected: str) -> HealthReport:
                     f"changed since snapshot {numbers[-1]}: {', '.join(changed)}",
                 )
             )
+    if not numbers:
+        items.append(HealthItem("routing", True, "no snapshot to compare with"))
+    else:
+        known = _read_json(P.snapshots / str(numbers[-1]) / "meta.json").get("routing")
+        if not isinstance(known, dict):
+            items.append(
+                HealthItem("routing", True, f"snapshot {numbers[-1]} holds no routing record")
+            )
+        else:
+            diff = _routing_changes(known, _routing(P))
+            items.append(
+                HealthItem(
+                    "routing",
+                    not diff,
+                    f"unchanged since snapshot {numbers[-1]} ({len(known.get('env_keys') or [])} env key name(s), "
+                    f"{len(known.get('files') or {})} omni file(s), {len(known.get('units') or [])} unit(s))"
+                    if not diff
+                    else f"changed since snapshot {numbers[-1]}: {'; '.join(diff)}",
+                )
+            )
+    if manifest is None:
+        manifest = _read_json(P.installed).get("manifest")
+    if not isinstance(manifest, dict) or not manifest:
+        items.append(
+            HealthItem("installed copy", True, "no file list is recorded for the installed package")
+        )
+    else:
+        bad = _modified_files(P, manifest)
+        items.append(
+            HealthItem(
+                "installed copy",
+                not bad,
+                f"{len(manifest)} files match the package manifest"
+                if not bad
+                else f"installed copy was modified: {_names(bad)}",
+            )
+        )
     return HealthReport(items, expected)
 
 
@@ -1324,6 +1475,8 @@ def _take_snapshot(P: _Paths, digest: str) -> int:
         "installed_version": installed,
         "install_record": _read_json(P.installed) or None,
         "launcher_hashes": _omni(P),
+        "routing": _routing(P),
+        "enabled_plugins": sorted(k for k, v in _enabled_plugins(P).items() if v is True),
     }
     (part / "meta.json").write_text(_dumps(meta), encoding="utf-8")
     _replace(part, P.snapshots / str(n))
@@ -1406,7 +1559,9 @@ def _prune_snapshots(P: _Paths) -> None:
 
 def _finish_apply(P: _Paths, journal: _Journal) -> None:
     d = journal.data
-    record = {k: d.get(k) for k in ("digest", "version", "commit", "package", "snapshot")}
+    record = {
+        k: d.get(k) for k in ("digest", "version", "commit", "package", "snapshot", "manifest")
+    }
     _write_atomic(P.installed, _dumps(record).encode("utf-8"))
     journal.finish("done")
     _rmtree(P.staging)
@@ -1464,7 +1619,7 @@ def _recover(P: _Paths, run: _Run) -> list[str]:
             f"undid the apply interrupted at '{last}': " + "; ".join(_undo_apply(P, run, journal))
         ]
     if last == "health":
-        report = _health(P, str(data.get("version") or ""))
+        report = _health(P, str(data.get("version") or ""), data.get("manifest") or {})
         if report.ok:
             _finish_apply(P, journal)
             return ["finished the apply interrupted at 'health': the install is healthy"]
@@ -1524,8 +1679,10 @@ def apply(
     profile: str | None = None,
     env: dict[str, str] | None = None,
     installer_runner: Runner | None = None,
+    force_replace: bool = False,
 ) -> ApplyReport:
-    """Install the package through the normal installer, with a snapshot to fall back to.
+    """Install the package through the normal installer, with a snapshot to fall back to. An installed copy that differs from
+    the manifest recorded by the last apply (somebody edited it) is refused unless `force_replace`; the snapshot keeps the edit.
 
     `installer_runner(argv, env, cwd) -> exit code` runs the installer and the tool commands (default: subprocess). Refusals
     before anything changed raise PilotError; a failure after the snapshot restores it and returns status 'restored'."""
@@ -1545,8 +1702,16 @@ def apply(
     with _Lock(P.lock):
         recovered = _recover(P, run)
         record = _read_json(P.installed)
-        # the same digest, still the version it installed: nothing to do
-        if record.get("digest") == expected:
+        modified = _modified_files(P, record.get("manifest"))
+        if modified and not force_replace:
+            raise PilotError(
+                f"the installed copy in {P.repo} was modified: {_names(modified)}",
+                code="installed-modified",
+                hint="apply replaces the installed copy: pass --force-replace to go on (the snapshot keeps your edit), "
+                "or put the files back",
+            )
+        # the same digest, still the version it installed (and not edited since): nothing to do
+        if record.get("digest") == expected and not modified:
             installed, _ = _installed_version(P)
             if installed and installed == record.get("version"):
                 return ApplyReport(
@@ -1582,7 +1747,13 @@ def apply(
             _rmtree(P.staging)
             journal.finish("refused")
             raise
-        journal.data.update(version=info["version"], commit=info["commit"], package=info["package"])
+        manifest = _source_manifest(top)
+        journal.data.update(
+            version=info["version"],
+            commit=info["commit"],
+            package=info["package"],
+            manifest=manifest,
+        )
         journal.step("snapshot")
         n = _take_snapshot(P, expected)
         journal.data["snapshot"] = n
@@ -1596,7 +1767,7 @@ def apply(
                 failure = f"the installer exited with {rc}"
             else:
                 journal.step("health")
-                report = _health(P, info["version"])
+                report = _health(P, info["version"], manifest)
                 if not report.ok:
                     failure = "the health check failed: " + "; ".join(
                         f"{i.name}: {i.reason}" for i in report.items if not i.ok
@@ -1639,6 +1810,41 @@ def apply(
         )
 
 
+def _left_as_is(P: _Paths, meta: dict) -> list[str]:
+    """What a rollback leaves as it is, with the commands to undo each by hand. The plugin names are the enabled plugins that
+    the snapshot (taken before the apply) did not have; unknown when the snapshot is gone or older than this field."""
+    before = meta.get("enabled_plugins")
+    if isinstance(before, list):
+        added = sorted(k for k, v in _enabled_plugins(P).items() if v is True and k not in before)
+        names = ", ".join(added) if added else "none found"
+    else:
+        added, names = [], "names not recorded: see `claude plugin list`"
+    headroom = ""
+    try:
+        text = (P.snapshots / str(meta.get("n")) / "tools.txt").read_text(encoding="utf-8")
+        m = re.search(r"^headroom-ai v?(\d+\.\d+\.\d+\S*)", text, re.M)
+        headroom = f" (before the apply: {m.group(1)})" if m else ""
+    except OSError:
+        pass
+    lines = [
+        "left as it is (rollback restores the code only): managed settings and CLAUDE.md block, plugins the newer setup "
+        f"added ({names}), Headroom version{headroom}, scheduled jobs",
+        "to undo by hand:",
+    ]
+    lines += [f"  claude plugin uninstall {n} --scope user" for n in added] or [
+        "  claude plugin uninstall NAME --scope user    (one per plugin added by the newer setup)"
+    ]
+    lines += [
+        "  claude-hr-ctl setup --skip settings claude-md plugins    (a later setup then leaves the managed settings, "
+        "the CLAUDE.md block and the plugins alone)",
+        "  claude-hr-ctl uninstall    (removes ALL managed settings keys, the CLAUDE.md block, plugins and jobs; "
+        "your own settings stay)",
+        "  claude-hr-ctl headroom install --version VERSION    (the Headroom version above)",
+        "  claude-hr-ctl schedule remove    (the scheduled jobs; claude-hr-ctl schedule install writes them again)",
+    ]
+    return lines
+
+
 def _rollback_locked(P: _Paths, run: _Run) -> RollbackReport:
     numbers = _snapshot_numbers(P)
     if not numbers:
@@ -1663,8 +1869,9 @@ def _rollback_locked(P: _Paths, run: _Run) -> RollbackReport:
         journal.finish("failed")
         return RollbackReport(False, n, str(exc), [], [], run.commands)
     journal.finish("done")
+    left = _left_as_is(P, _read_json(P.snapshots / str(n) / "meta.json"))
     return RollbackReport(
-        True, n, f"the previous install from snapshot {n}", restored, [], run.commands
+        True, n, f"the previous install from snapshot {n}", restored, [], run.commands, left
     )
 
 
@@ -1695,6 +1902,7 @@ def rollback(
                 [],
                 recovered,
                 run.commands,
+                _left_as_is(P, {}),
             )
         report = _rollback_locked(P, run)
         report.recovered = recovered
@@ -1724,6 +1932,11 @@ def _parser():
         s.add_argument("--sha256", required=True, help="the digest, received out of band")
         if name == "apply":
             s.add_argument("--profile", help="ignored since 0.7.0")
+            s.add_argument(
+                "--force-replace",
+                action="store_true",
+                help="replace an installed copy that was edited since the last apply (the snapshot keeps the edit)",
+            )
     sub.add_parser("health", help="check the installed claude-hr")
     s = sub.add_parser("rollback", help="restore the newest snapshot")
     s.add_argument("--profile-only", action="store_true", help="ignored since 0.7.0")
@@ -1742,7 +1955,12 @@ def main(argv: list[str] | None = None) -> int:
         elif a.command == "preview":
             result = preview(a.package, expected_sha256=a.sha256)
         elif a.command == "apply":
-            result = apply(a.package, expected_sha256=a.sha256, profile=a.profile)
+            result = apply(
+                a.package,
+                expected_sha256=a.sha256,
+                profile=a.profile,
+                force_replace=a.force_replace,
+            )
         elif a.command == "health":
             result = health()
         else:

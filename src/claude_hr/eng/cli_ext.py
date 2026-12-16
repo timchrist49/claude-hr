@@ -2328,7 +2328,9 @@ def pilot_apply(args: Any) -> int:
     )
     if args.profile is not None:
         sys.stderr.write(pilot.PROFILE_NOTE + "\n")
-    result = pilot.apply(args.package, expected_sha256=args.sha256)
+    result = pilot.apply(
+        args.package, expected_sha256=args.sha256, force_replace=bool(args.force_replace)
+    )
     _C.emit(bool(args.json), result.to_dict(), result.render().rstrip("\n"))
     return int(result.exit_code)
 
@@ -2374,6 +2376,11 @@ def _register_pilot(sub: Any) -> None:
         "--sha256", required=True, metavar="DIGEST", help="the digest, received out of band"
     )
     p.add_argument("--profile", metavar="NAME", help="ignored since 0.7.0")
+    p.add_argument(
+        "--force-replace",
+        action="store_true",
+        help="replace an installed copy that was edited since the last apply (the snapshot keeps the edit)",
+    )
     _leaf(
         inner,
         "health",
