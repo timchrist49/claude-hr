@@ -63,6 +63,15 @@ class Exercise(F.LaterSteps):
         """`claude-hr-ctl eng <cmd>` as a subprocess (the real entry point); cmd is shell text."""
         return self.d.ctl(*shlex.split(cmd), cwd=top or self.top, **kw)
 
+    def plan_review(self, top: Path | None = None) -> None:
+        """The independent plan review a plan of three requirements is due for (the exercise has no live Claude Code to
+        dispatch the plan-reviewer, so it records the review with the documented evidence for a review held elsewhere)."""
+        note = "plan-reviewer read the plan in a fresh context"
+        self.c(
+            f"review record {WORK} --subject plan --verdict approved --independent-evidence '{note}'",
+            top,
+        )
+
     def e(self, cmd: str, top: Path | None = None, **kw) -> F.Run:
         """The same command in-process (claude_hr.eng.cli.main), for set-up."""
         return self.d.eng(*shlex.split(cmd), cwd=top or self.top, **kw)
@@ -415,6 +424,13 @@ class Exercise(F.LaterSteps):
         data = self.stop()
         ok = "decision" not in data and "eng-lesson" in data.get("systemMessage", "")
         self.check("the Stop hook now lets the stop through (nothing blocks)", ok, data)
+        # the plan was revised in step 2 (material), so the review findings now ask for the plan's own statement that the
+        # requirements are done: the checks pass, so the person says so (this is what the finding's own text asks for)
+        for req in ("R1", "R2", "R3"):
+            self.c(
+                f"plan set {self.plan_rel} {req} --disposition done --evidence 'criteria C1..C3 pass'"
+            )
+        self.plan_review()
         r = self.c(f"work finish {WORK}", quiet=False, limit=1)
         ok = r.code == 0 and "locally_checked" in r.out
         self.check("finish exits 0: locally_checked", ok, r.out)
@@ -622,6 +638,9 @@ class Exercise(F.LaterSteps):
             self.check(label, ok, r.out[:300])
             self.c(f"check run --work {WORK} --tier full", two)
             self.record_criteria(top=two)
+            self.plan_review(
+                two
+            )  # a review is a local fact like the evidence: the clone's own plan review
             r = self.c(f"work finish {WORK}", two, quiet=False, limit=1)
             label = "rerunning the checks in the clone makes them current: finish exits 0"
             self.check(label, r.code == 0, r.out)

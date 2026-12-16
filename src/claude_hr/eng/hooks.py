@@ -657,7 +657,10 @@ def _auto_enroll(payload: dict, env) -> tuple[Path | None, str]:
     notice = recipe_notice(
         top_dir
     )  # "" when the tree has a recipe; never raises, starts no process
-    return top_dir, f"{line}\nNote: {notice}." if notice else line  # its own line: the first line stays the one tests and people read
+    return (
+        top_dir,
+        f"{line}\nNote: {notice}." if notice else line,
+    )  # its own line: the first line stays the one tests and people read
 
 
 def _register_private(top_dir: Path) -> None:
