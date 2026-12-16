@@ -589,17 +589,17 @@ class Exercise(F.LaterSteps):
             with self.ledger(two) as led:
                 g1, ci = led.get(WORK), led.delivery(WORK).get("ci", {})
                 items = {w["id"] for w in led.list_work(states=STATES)}
-            ok = g1["issue"] and g1["pr"] and ci.get("state") == "success"
+            ok = (
+                g1["issue"] and g1["pr"] and not ci
+            )  # CI is per commit: it is read again, never shared in state.json
             ok = ok and {WORK, CHILD} <= items
-            label = (
-                "the rebuilt ledger holds the open items, the linked issue and PR and the CI state"
-            )
+            label = "the rebuilt ledger holds the open items and the linked issue and PR, and no stored CI state"
             self.check(label, ok, (g1["issue"], g1["pr"], ci, items))
             ok = Path(F.DECISION).name in (two / self.plan_rel).read_text(encoding="utf-8")
             self.check("the plan the brief names links the decision record", ok)
-            ok = g1["issue"] in brief and g1["pr"] in brief and "success" in brief
-            ok = ok and "0001" in brief
-            label = "the brief itself shows the linked issue and PR, the CI state and the decisions"
+            ok = g1["issue"] in brief and g1["pr"] in brief and "success" not in brief
+            ok = ok and "look it up on the PR" in brief and "0001" in brief
+            label = "the brief itself shows the linked issue and PR, where to look CI up, and the decisions"
             self.check(label, ok, brief[-200:])
             line = next((ln for ln in brief.splitlines() if ln.startswith("Invalidated:")), "")
             label = (
