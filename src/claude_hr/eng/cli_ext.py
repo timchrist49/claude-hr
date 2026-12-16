@@ -1165,6 +1165,7 @@ def ci_command(args: Any) -> int:
             "stored": stored,
             "required_checks": list(required),
             "required_source": source,
+            "required_dropped": dropped,
         }
         _C.emit(s.ctx, report, lines)
         return 1 if ci.get("state") == "failure" else 0

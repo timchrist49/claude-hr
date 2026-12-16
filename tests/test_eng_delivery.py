@@ -793,6 +793,11 @@ def test_a_release_is_judged_against_the_pull_requests_base_branch(tmp_path):
         git_release_tags(top, on_release, "no/such") == []
     )  # a base this clone lacks: not main by default
     assert git_release_tags(top, on_release, "bad..name") == []
+    on_main = head(top)
+    git(top, "tag", "v3.0.0")
+    assert git_release_tags(top, on_main) == ["v3.0.0"]
+    assert git_release_tags(top, on_main, "main") == ["v3.0.0"]
+    assert git_release_tags(top, on_main, "no/such") == []  # not even a tag that main does contain
 
 
 def test_the_pull_request_head_wins_over_a_candidate_stored_earlier(eng, gh, tmp_path):
@@ -878,12 +883,18 @@ def test_required_check_names_from_protection_are_plain_text_or_dropped_and_coun
     eng, gh, tmp_path
 ):
     top = enrolled(tmp_path)
-    gh.protection = ["build (ubuntu-latest, 3.12)", "x\x1b[2J", "evil‮name", "ok_name"]
+    gh.protection = [
+        "build (ubuntu-latest, 3.12)",
+        "x\x1b[2J",
+        "evil" + chr(0x202E) + "name",
+        "ok_name",
+    ]
     gh.run_ok(head(top), "ok_name")
     run = eng(top, "ci", "--json")
     report = json.loads(run.out)
     assert report["required_checks"] == ["build (ubuntu-latest, 3.12)", "ok_name"]
-    assert "\x1b" not in run.out and "‮" not in run.out
+    assert report["required_dropped"] == 2
+    assert "\x1b" not in run.out and chr(0x202E) not in run.out
     text = eng(top, "ci")
     assert "\x1b" not in text.out and "2 name(s) ignored" in text.out
 
