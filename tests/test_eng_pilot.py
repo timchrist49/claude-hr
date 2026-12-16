@@ -508,9 +508,24 @@ def test_preview_changes_nothing_and_says_what_apply_would_do(sb, pkg):
     assert str(sb.repo) in r.replaces[0] and ".git goes into the snapshot" in r.replaces[0]
     assert str(sb.tooldir) in r.replaces[1] and len(r.replaces) == 2
     assert "profile" not in r.render()
-    assert str(sb.config) in r.leaves[0] and str(sb.claude) in r.leaves[1]
+    # the normal installer runs setup: what it re-applies and what it never touches are two separate, true statements
+    assert len(r.reapplies) == 1 and str(sb.claude) in r.reapplies[0]
+    for word in (
+        "managed settings.json keys",
+        "CLAUDE.md block",
+        "plugins",
+        "Headroom",
+        "scheduled jobs",
+    ):
+        assert word in r.reapplies[0], word
+    assert "rollback does not undo them" in r.reapplies[0]
+    assert "your project folders, memory, transcripts and credentials" in r.leaves[0]
+    assert str(sb.config) in r.leaves[0] and "claudehr-omni" in r.leaves[1]
+    text = r.render()
+    assert "apply leaves untouched" not in text and "Claude Code's settings" not in text
+    assert text.index("apply re-applies") < text.index("apply never touches:")
     assert r.omni == {str(sb.omni): sha(sb.omni.read_bytes())}
-    assert "Nothing was changed." in r.render()
+    assert "Nothing was changed." in text
 
 
 # ---- apply, health, rollback --------------------------------------------------------------------------------------------
@@ -547,8 +562,11 @@ def test_apply_health_second_apply_and_rollback(sb, pkg):
         "engineering plugin",
         "claude",
         "claudehr-omni",
+        "routing",
+        "installed copy",
     ]
-    assert h.ok and h.exit_code == 0 and "unchanged since snapshot 1" in h.items[-1].reason
+    assert h.ok and h.exit_code == 0
+    assert "unchanged since snapshot 1" in {i.name: i for i in h.items}["claudehr-omni"].reason
 
     again = pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner)
     assert again.status == "already installed" and again.exit_code == 0 and len(runner.calls) == 1
@@ -977,6 +995,36 @@ def test_the_sandbox_install_scripts_parse():
         assert run.returncode == 0, run.stdout + run.stderr
 
 
+def test_ci_runs_the_real_pilot_package_through_the_sandbox_script():
+    """The release is the artifact: a CI job builds the pilot package from the checked-out commit and drives the real installer
+    through every pilot command (the pytest tests above use stand-ins)."""
+    import re
+
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job = ci.split("  pilot-e2e:", 1)[1]
+    assert "bash tests/pilot/sandbox-install.sh" in job and "fetch-depth: 0" in job
+    assert (
+        "@anthropic-ai/claude-code" in job
+    )  # the health check and the installer need a real claude
+    for use in re.findall(r"uses:\s*(\S+)", job):
+        assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", use), (
+            f"pin {use} to a commit like the other jobs"
+        )
+    script = (REPO_ROOT / "tests" / "pilot" / "sandbox-install.sh").read_text(encoding="utf-8")
+    for step in (
+        'pilot.py" build',
+        'cmp -s "$PKG"',
+        "sha256sum -c",
+        '"$PILOT" preview',
+        '"$PILOT" apply',
+        '"$PILOT" health',
+        '"$PILOT" rollback',
+        "--force-replace",
+        "installed-modified",
+    ):
+        assert step in script, step
+
+
 # ---- findings of the security review ------------------------------------------------------------------------------------
 def test_a_build_needs_the_committed_pilot_py_and_notes(tmp_path):
     repo = make_repo(
@@ -1140,3 +1188,333 @@ def test_a_profile_only_rollback_from_the_command_line_is_a_clean_noop_in_json_m
     assert pilot.PROFILE_NOTE in cap.err
     data = json.loads(cap.out)
     assert data["ok"] and data["snapshot"] is None and "nothing to do" in data["message"]
+
+
+# ---- the routed worker: names and hashes of what it depends on, never a value ---------------------------------------------
+SECRET_URL = "https://gateway.example.invalid/sk-never-print-this-1234"
+SECRET_KEY = "sk-omni-secret-value-5678"
+
+
+def routed_worker(sb: Sandbox) -> dict[str, Path]:
+    """A worker that routes through a gateway: routing-looking env keys (with secret values), a user unit and a launcher with
+    'omni' in the name, a proxy unit."""
+    data = sb.settings()
+    data["env"] = {
+        "ANTHROPIC_BASE_URL": SECRET_URL,
+        "OMNI_API_KEY": SECRET_KEY,
+        "HTTPS_PROXY": SECRET_URL,
+        "UNRELATED": "plain",
+    }
+    write(sb.claude, "settings.json", json.dumps(data))
+    units = sb.home / ".config" / "systemd" / "user"
+    return {
+        "omni_unit": write(units, "omniroute-gateway.service", "[Service]\nExecStart=/bin/true\n"),
+        "proxy_unit": write(units, "headroom-proxy.service", "[Service]\nExecStart=/bin/true\n"),
+        "plain_unit": write(units, "something-else.service", "[Service]\n"),
+        "launcher": write(sb.toolbin, "omniroute-launch", "#!/bin/sh\n# routed\n"),
+    }
+
+
+def _items(sb: Sandbox) -> dict[str, pilot.HealthItem]:
+    return {i.name: i for i in pilot.health(sb.env).items}
+
+
+def test_the_snapshot_records_routing_names_and_hashes_and_never_a_value(sb, pkg):
+    files = routed_worker(sb)
+    before = {k: (p.read_bytes(), p.stat().st_mtime_ns) for k, p in files.items()}
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    meta_text = (sb.hr / "pilot" / "snapshots" / "1" / "meta.json").read_text(encoding="utf-8")
+    routing = json.loads(meta_text)["routing"]
+    assert routing["env_keys"] == ["ANTHROPIC_BASE_URL", "HTTPS_PROXY", "OMNI_API_KEY"]
+    assert routing["units"] == ["headroom-proxy.service", "omniroute-gateway.service"]
+    assert routing["files"] == {
+        str(files["omni_unit"]): sha(files["omni_unit"].read_bytes()),
+        str(files["launcher"]): sha(files["launcher"].read_bytes()),
+    }
+    assert SECRET_URL not in meta_text and SECRET_KEY not in meta_text
+    assert SECRET_URL not in pilot.health(sb.env).render()
+    # apply leaves every one of them as it was
+    assert before == {k: (p.read_bytes(), p.stat().st_mtime_ns) for k, p in files.items()}
+    item = _items(sb)["routing"]
+    assert item.ok and "unchanged since snapshot 1" in item.reason
+
+
+def _add_key(sb, files):
+    data = sb.settings()
+    data["env"]["GATEWAY_TOKEN"] = SECRET_KEY
+    write(sb.claude, "settings.json", json.dumps(data))
+
+
+def _drop_key(sb, files):
+    data = sb.settings()
+    del data["env"]["OMNI_API_KEY"]
+    write(sb.claude, "settings.json", json.dumps(data))
+
+
+def _edit_unit(sb, files):
+    files["omni_unit"].write_text("[Service]\nExecStart=/bin/false\n", encoding="utf-8")
+
+
+def _new_proxy_unit(sb, files):
+    write(files["proxy_unit"].parent, "my-proxy.service", "x")
+
+
+@pytest.mark.parametrize(
+    "change, expect",
+    [
+        (_add_key, "settings.json env key GATEWAY_TOKEN is new"),
+        (_drop_key, "settings.json env key OMNI_API_KEY is gone"),
+        (_edit_unit, "omniroute-gateway.service is changed"),
+        (lambda sb, f: f["launcher"].unlink(), "omniroute-launch is gone"),
+        (lambda sb, f: f["proxy_unit"].unlink(), "unit headroom-proxy.service is gone"),
+        (_new_proxy_unit, "unit my-proxy.service is new"),
+    ],
+    ids=[
+        "key-added",
+        "key-removed",
+        "unit-edited",
+        "launcher-gone",
+        "proxy-unit-gone",
+        "proxy-unit-new",
+    ],
+)
+def test_health_fails_when_the_routing_differs_from_the_snapshot(sb, pkg, change, expect):
+    files = routed_worker(sb)
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    assert pilot.health(sb.env).ok
+    change(sb, files)
+    h = pilot.health(sb.env)
+    item = {i.name: i for i in h.items}["routing"]
+    assert not h.ok and not item.ok and expect in item.reason.replace(os.sep, "/"), item.reason
+    assert SECRET_URL not in h.render() and SECRET_KEY not in h.render()
+
+
+def test_an_installer_that_changes_the_routing_is_undone(sb, pkg):
+    routed_worker(sb)
+
+    class Drifting(FakeRunner):
+        def __call__(self, argv, env, cwd):
+            rc = super().__call__(argv, env, cwd)
+            if rc == 0 and ("-Local" in argv or "--local" in argv):
+                data = self.s.settings()
+                data["env"]["ANTHROPIC_BASE_URL"] = "https://elsewhere.example.invalid"
+                data["env"]["OMNI_NEW"] = "1"
+                write(self.s.claude, "settings.json", json.dumps(data))
+            return rc
+
+    r = pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=Drifting(sb))
+    assert r.status == "restored" and "routing: changed since snapshot 1" in r.message
+    assert "OMNI_NEW is new" in r.message and "elsewhere" not in r.message
+
+
+def test_a_snapshot_without_a_routing_record_is_not_a_failure(sb, pkg):
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    _edit_json(sb.hr / "pilot" / "snapshots" / "1" / "meta.json", lambda d: d.pop("routing"))
+    item = _items(sb)["routing"]
+    assert item.ok and "no routing record" in item.reason
+
+
+# ---- the installed copy against the package manifest (v8's tamper test) ----------------------------------------------------
+def test_health_reports_a_modified_or_missing_file_of_the_installed_copy(sb, pkg):
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    assert _items(sb)["installed copy"].ok
+    readme = sb.repo / "README.md"
+    original = readme.read_bytes()
+    readme.write_text("# edited by the owner\n", encoding="utf-8")
+    spaced = sb.repo / "dir with space" / "file name.txt"
+    spaced.unlink()
+    h = pilot.health(sb.env)
+    item = {i.name: i for i in h.items}["installed copy"]
+    assert not h.ok and not item.ok
+    assert item.reason == "installed copy was modified: README.md, dir with space/file name.txt"
+    # a file the package never had is not a change; the two put back make it healthy again
+    readme.write_bytes(original)
+    spaced.write_bytes(b"spaces survive\n")
+    (sb.repo / "extra.txt").write_text("not in the package\n", encoding="utf-8")
+    assert pilot.health(sb.env).ok
+
+
+def test_a_link_in_place_of_an_installed_file_counts_as_modified(sb, pkg, tmp_path):
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    outside = tmp_path / "outside.md"
+    outside.write_bytes(
+        (sb.repo / "README.md").read_bytes()
+    )  # same bytes: only the link gives it away
+    (sb.repo / "README.md").unlink()
+    try:
+        (sb.repo / "README.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are not available here")
+    reason = _items(sb)["installed copy"].reason
+    assert "installed copy was modified: README.md" in reason
+
+
+def test_a_recorded_name_that_could_leave_the_folder_is_never_opened(sb, pkg, tmp_path):
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    (sb.hr / "secret.txt").write_text("x", encoding="utf-8")  # what "../secret.txt" would name
+    record = sb.hr / "pilot" / "installed.json"
+    _edit_json(record, lambda d: d["manifest"].update({"../secret.txt": sha(b"x")}))
+    reason = _items(sb)["installed copy"].reason
+    assert "installed copy was modified:" in reason and "../secret.txt" in reason
+
+
+def test_apply_over_an_edited_installed_copy_refuses_unless_forced(sb, pkg, tmp_path):
+    runner = FakeRunner(sb)
+    assert pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner).ok
+    second = pilot.build(tmp_path / "source repo", tmp_path / "out 2", number=2)
+    readme = sb.repo / "README.md"
+    readme.write_text("# edited by the owner\n", encoding="utf-8")
+    calls = len(runner.calls)
+    for package in (pkg, second):  # the same digest and another one
+        with pytest.raises(pilot.PilotError) as e:
+            pilot.apply(
+                package.path, expected_sha256=package.sha256, env=sb.env, installer_runner=runner
+            )
+        assert code_of(e) == "installed-modified" and "README.md" in str(e.value)
+        assert "--force-replace" in str(e.value)
+    assert len(runner.calls) == calls, "nothing ran"
+    assert readme.read_text(encoding="utf-8") == "# edited by the owner\n", "the edit was kept"
+    assert not (sb.hr / "pilot" / "snapshots" / "2").exists(), "no snapshot was taken either"
+    shown = pilot.preview(second.path, expected_sha256=second.sha256, env=sb.env)
+    assert "README.md" in shown.replaces[-1] and "--force-replace" in shown.replaces[-1]
+
+    forced = pilot.apply(
+        second.path,
+        expected_sha256=second.sha256,
+        env=sb.env,
+        installer_runner=runner,
+        force_replace=True,
+    )
+    assert forced.status == "installed" and forced.snapshot == 2, forced.render()
+    snap_readme = sb.hr / "pilot" / "snapshots" / "2" / "repo" / "README.md"
+    assert snap_readme.read_text(encoding="utf-8") == "# edited by the owner\n"
+    assert readme.read_text(encoding="utf-8") == "# fixture claude-hr\n"
+    assert pilot.health(sb.env).ok
+
+
+def test_force_replace_repairs_an_edited_copy_of_the_same_digest(sb, pkg):
+    runner = FakeRunner(sb)
+    assert pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner).ok
+    (sb.repo / "README.md").write_text("# edited\n", encoding="utf-8")
+    again = pilot.apply(
+        pkg.path,
+        expected_sha256=pkg.sha256,
+        env=sb.env,
+        installer_runner=runner,
+        force_replace=True,
+    )
+    assert again.status == "installed" and len(runner.calls) == 2, again.render()
+    assert (sb.repo / "README.md").read_text(encoding="utf-8") == "# fixture claude-hr\n"
+    assert pilot.health(sb.env).ok
+
+
+def test_the_apply_command_line_and_the_cli_pass_force_replace(monkeypatch, tmp_path):
+    from claude_hr.eng import cli, cli_ext
+
+    seen: list[dict] = []
+
+    class Done:
+        exit_code = 0
+
+        def render(self):
+            return "done\n"
+
+        def to_dict(self):
+            return {}
+
+    monkeypatch.setattr(pilot, "apply", lambda package, **kw: seen.append(kw) or Done())
+    monkeypatch.setattr(cli_ext, "_refuse_from_tool_env", lambda standalone: None)
+    digest = "0" * 64
+    assert pilot.main(["apply", "p.tar.gz", "--sha256", digest]) == 0
+    assert pilot.main(["apply", "p.tar.gz", "--sha256", digest, "--force-replace"]) == 0
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["pilot", "apply", "p.tar.gz", "--sha256", digest]) == 0
+    assert cli.main(["pilot", "apply", "p.tar.gz", "--sha256", digest, "--force-replace"]) == 0
+    assert [kw["force_replace"] for kw in seen] == [False, True, False, True]
+
+
+# ---- what a rollback leaves as it is ------------------------------------------------------------------------------------------
+def test_a_rollback_says_what_it_leaves_and_how_to_undo_each_by_hand(sb, pkg):
+    class AddsAPlugin(FakeRunner):
+        def __call__(self, argv, env, cwd):
+            rc = super().__call__(argv, env, cwd)
+            if rc == 0 and ("-Local" in argv or "--local" in argv):
+                data = self.s.settings()
+                data["enabledPlugins"]["ponytail@claude-hr"] = True
+                write(self.s.claude, "settings.json", json.dumps(data))
+            return rc
+
+    runner = AddsAPlugin(sb)
+    assert pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner).ok
+    settings_before = (sb.claude / "settings.json").read_bytes()
+    calls = len(runner.calls)
+    rb = pilot.rollback(env=sb.env, installer_runner=runner)
+    assert rb.ok
+    lines = rb.render().splitlines()
+    head = lines[-7]
+    assert head.startswith(
+        "left as it is (rollback restores the code only): managed settings and CLAUDE.md block, plugins"
+    )
+    assert "plugins the newer setup added (ponytail@claude-hr)" in head
+    assert head.endswith("Headroom version, scheduled jobs")
+    assert lines[-6] == "to undo by hand:"
+    assert lines[-5] == "  claude plugin uninstall ponytail@claude-hr --scope user"
+    assert "claude-hr-ctl setup --skip settings claude-md plugins" in lines[-4]
+    assert "claude-hr-ctl uninstall" in lines[-3]
+    assert "claude-hr-ctl headroom install --version VERSION" in lines[-2]
+    assert "claude-hr-ctl schedule remove" in lines[-1]
+    assert rb.to_dict()["left"] == lines[-7:]
+    # it only says so: no plugin or setting is touched
+    assert (sb.claude / "settings.json").read_bytes() == settings_before
+    assert [c[1:3] for c in runner.calls[calls:]] == [["tool", "install"]]
+
+
+def test_a_rollback_of_an_old_snapshot_does_not_guess_plugin_names(sb, pkg):
+    runner = FakeRunner(sb)
+    assert pilot.apply(pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=runner).ok
+    _edit_json(
+        sb.hr / "pilot" / "snapshots" / "1" / "meta.json", lambda d: d.pop("enabled_plugins")
+    )
+    text = pilot.rollback(env=sb.env, installer_runner=runner).render()
+    assert "names not recorded: see `claude plugin list`" in text
+    assert "claude plugin uninstall NAME --scope user" in text
+
+
+def test_a_failed_rollback_prints_no_left_as_it_is_block():
+    rb = pilot.RollbackReport(False, 1, "boom", left=["left as it is (x)"])
+    assert "left as it is" not in rb.render()
+
+
+# ---- a pilot worker has no .git, so the real updater leaves claude-hr itself alone ------------------------------------------------
+def test_the_real_updater_skips_self_update_on_a_pilot_worker(sb, pkg, monkeypatch):
+    from claude_hr import config, updater
+
+    assert pilot.apply(
+        pkg.path, expected_sha256=pkg.sha256, env=sb.env, installer_runner=FakeRunner(sb)
+    ).ok
+    assert not (sb.repo / ".git").exists()  # what the installer leaves of a --local copy
+    monkeypatch.setenv("CLAUDE_HR_HOME", str(sb.hr))
+    monkeypatch.setenv("CLAUDE_HR_USER_HOME", str(sb.home))
+    commands: list[list[str]] = []
+
+    def fake_run(argv, *a, **kw):  # the only door to git, the network and uv
+        commands.append(list(map(str, argv)))
+        return subprocess.CompletedProcess(argv, 1, "", "no network in this test")
+
+    monkeypatch.setattr(updater.procutil, "run", fake_run)
+    res = updater.Updater(config.load(), force=True).update_self()
+    assert res.state == "skipped" and res.detail == "not a managed checkout (dev install?)"
+    assert commands == [], "no fetch, no tag listing, no reinstall"
+    assert res.target == ""

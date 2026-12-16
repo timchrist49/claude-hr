@@ -62,3 +62,23 @@ jobs:
         run: docker build -f tests/docker/Dockerfile.linux -t claude-hr-linux-test tests/docker
       - name: Fresh install + behaviour tests
         run: docker run --rm -v "$PWD:/src:ro" -e SRC_DIR=/src claude-hr-linux-test bash /src/tests/docker/run-linux-e2e.sh
+
+  # The real artifact: the pilot package built from the checked-out commit (twice: byte-identical), verified with sha256sum,
+  # unpacked and run through preview, apply with the REAL installer into a sandbox, health, a second apply (no-op) and
+  # rollback, an apply crashed at every step, and an edited installed copy (tests/pilot/sandbox-install.sh). Any step fails the job.
+  pilot-e2e:
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the tags: the sandbox starts from an older release and the pilot replaces it
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22"   # only to install Claude Code, which the installer and the health check need
+      - name: Claude Code (the pilot health check runs it)
+        run: npm install --global @anthropic-ai/claude-code
+      - name: Pilot package from this commit, real installer in a sandbox
+        run: bash tests/pilot/sandbox-install.sh
