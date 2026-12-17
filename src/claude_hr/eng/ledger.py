@@ -1943,9 +1943,15 @@ class Ledger:
     def _reclaim_stale_claims(path: Path) -> None:
         """Put back (or, when a newer pick exists, remove) the claims of hooks that died after claiming the note."""
         try:
-            for claim in path.parent.glob(path.name + ".claimed.*"):
+            prefix = path.name + ".claimed."
+            for name in os.listdir(
+                path.parent
+            ):  # cheaper than a glob: this runs in every hook that opens the ledger
+                if not name.startswith(prefix):
+                    continue
+                claim = path.parent / name
                 try:
-                    stamp = int(claim.name.rsplit(".", 1)[1].split("-", 1)[0])
+                    stamp = int(name[len(prefix) :].split("-", 1)[0])
                     if 0 <= _now() - stamp < CLAIM_STALE:
                         continue  # a taker is probably still at work
                     if _is_link(claim) or os.path.lexists(path):
