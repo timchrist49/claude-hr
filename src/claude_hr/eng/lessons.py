@@ -869,10 +869,9 @@ def render_lesson(lesson: Lesson) -> str:
 # in the Log because the Log is trimmed to its newest lines. Limit: the digest is not a signature. An editor who can also
 # recompute it can forge a record; what stops that is the permission prompt on `promote` and on edits to the lessons folder.
 _SEALED_SECTIONS = ("Symptom", "Failed approach", "Procedure", "Applies", "Does not apply")
-_PROMOTER = re.compile(
-    r"^- (\S+) (?:promoted by|shared \((?:client|shared)\) authorized by) "
-    r"(.+?)(?= \(trials passed|\Z| as guidance only)"
-)
+# Only the 0.7.0 `promoted by` line can prove a record-less approval. A share line (`shared (client) authorized by`) is
+# written by 0.7.1 together with a record and is typed as easily by hand, so it never approves on its own.
+_PROMOTER = re.compile(r"^- (\S+) promoted by (.+?)(?= \(trials passed|\Z| as guidance only)")
 
 
 _DEMOTED = re.compile(
@@ -911,10 +910,10 @@ def demotion_record(lesson: Lesson, stamp: str) -> dict[str, Any] | None:
 
 
 def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
-    """(person, stamp) of the newest Log line a 0.7.0 promote (or a share) wrote, when the person is a person.
+    """(person, stamp) of the newest `promoted by` Log line a 0.7.0 promote wrote, when the person is a person.
 
     A line in the 0.7.1 form (`(trials passed: ...)`) is no 0.7.0 approval: 0.7.1 also writes a record, so a lesson
-    that has the line and no record had its record taken out by hand."""
+    that has the line and no record had its record taken out by hand. A share line never counts (see _PROMOTER)."""
     for line in reversed(lesson.sections["Log"].split("\n")):
         if _DEMOTED.match(line):
             return None  # demoted after it was promoted: the promotion no longer stands
@@ -922,7 +921,7 @@ def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
         if m:
             if line[m.end() :].startswith(" (trials passed"):
                 return None
-            if line.split(" ", 2)[2].startswith("promoted by") and LessonStore._gate(lesson):
+            if LessonStore._gate(lesson):
                 return None  # 0.7.0 promoted only after both trials: a file whose trials say otherwise was not
             try:
                 return _person(m.group(2), "approver", "self-approval"), m.group(1)

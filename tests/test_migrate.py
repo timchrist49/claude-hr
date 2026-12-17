@@ -5309,6 +5309,11 @@ def eng_projects(files: dict[str, bytes]) -> dict[str, dict]:
     return {p["name"]: p for p in eng_index_of(files)["projects"]}
 
 
+def slug_of(world, name: str) -> str:
+    """The slug the last export of `world` gave the work tree `name` (a hash plus the registry id)."""
+    return eng_projects(remote_tree(world.bare).files)[name]["slug"]
+
+
 def all_text(files: dict[str, bytes]) -> str:
     return b"\n".join(files.values()).decode("utf-8", "replace")
 
@@ -5336,8 +5341,10 @@ def test_the_plans_of_two_work_trees_travel_to_another_machine(world):
     assert set(projects) == {"app", "solo"}
     assert projects["app"]["origin"] == "https://github.com/acme/app.git", "the password is gone"
     assert projects["solo"]["origin"] is None
-    assert projects["app"]["slug"] == migrate.eng_slug("https://github.com/acme/app.git", "app")
-    assert projects["solo"]["slug"] == migrate.eng_slug(None, "solo")
+    assert projects["app"]["slug"] == migrate.eng_slug("https://github.com/acme/app.git", "app", 1)
+    assert projects["solo"]["slug"] == migrate.eng_slug(
+        None, "solo", 2
+    )  # the registry ids, in order of enrolment
     assert FAKE_URL_PASSWORD not in all_text(tree.files)
     for p in projects.values():
         top = {"app": app, "solo": solo}[p["name"]]
@@ -5551,7 +5558,7 @@ def test_two_registered_clones_of_the_same_repository_need_a_named_one(world):
     b = world.machine_b()
     one = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
     two = make_worktree(b, "app-2", origin="https://github.com/Acme/App")
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     run = world.importing(b, apply=True)
     assert "several local clones" in run.text and run.report.ok
     assert (
@@ -5570,7 +5577,7 @@ def test_a_file_that_is_already_there_is_kept_and_the_incoming_copy_goes_to_the_
 ):
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     b = world.machine_b()
     app_b = make_worktree(
         b, "app", origin=APP_CLONE_ORIGIN, files={".claude/hr/plans/p1.md": "# my own plan\n"}
@@ -5596,7 +5603,7 @@ def test_a_file_that_is_already_there_is_kept_and_the_incoming_copy_goes_to_the_
 def test_a_work_tree_with_a_tracked_file_at_the_private_paths_is_refused(world):
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     b = world.machine_b()
     clone = new_clone(b, "app", APP_CLONE_ORIGIN)
     (clone / ".claude").mkdir()
@@ -5617,7 +5624,7 @@ def test_a_work_tree_with_a_tracked_file_at_the_private_paths_is_refused(world):
 def test_the_import_refuses_when_git_does_not_confirm_the_ignore(world):
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug(None, "solo")
+    slug = slug_of(world, "solo")
     b = world.machine_b()
     clone = new_clone(b, "solo")
     (clone / ".gitignore").write_text("!/.claude/hr/\n!/.claude/hr-eng.toml\n", encoding="utf-8")
@@ -5633,7 +5640,7 @@ def test_the_import_refuses_when_git_does_not_confirm_the_ignore(world):
 def test_a_target_that_is_not_a_git_work_tree_is_refused(world, tmp_path):
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug(None, "solo")
+    slug = slug_of(world, "solo")
     b = world.machine_b()
     plain = b.home / "work" / "plain"
     plain.mkdir(parents=True)
@@ -5651,7 +5658,7 @@ def test_a_link_in_the_way_of_a_destination_refuses_the_work_tree_and_writes_not
 ):
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     b = world.machine_b()
     clone = new_clone(b, "app", APP_CLONE_ORIGIN)
     elsewhere = tmp_path / "elsewhere"
@@ -5962,7 +5969,7 @@ def test_an_entry_without_an_origin_goes_to_the_one_registered_tree_of_that_fold
     slug = eng_index_of(remote_tree(world.bare).files)["projects"][0]["slug"]
     b = world.machine_b()
     assert "no local clone found for tools" in world.importing(b).text
-    tools_b = make_worktree(b, "tools", origin="git@github.com:acme/tools.git")
+    tools_b = make_worktree(b, "tools")  # no origin either
     assert world.importing(b, apply=True).report.ok
     assert (tools_b / ".claude/hr/decisions/d1.md").read_text(encoding="utf-8") == DECISION
     twin = make_worktree(b, "x/tools")  # now two registered trees have the name
@@ -5973,11 +5980,55 @@ def test_an_entry_without_an_origin_goes_to_the_one_registered_tree_of_that_fold
     assert not (twin / ".claude/hr/decisions/d1.md").exists()
 
 
+def test_an_entry_without_an_origin_never_goes_into_a_clone_that_has_one(world):
+    """R3-FA-2 / SEC2-A-1: a local-only `app` of machine A is not the client's `app` clone of machine B."""
+    make_worktree(
+        world.a,
+        "app",
+        files={
+            ".claude/hr/plans/p1.md": PLAN_P1,
+            ".claude/hr-eng.toml": '[github]\nrepo = "me/app"\n',
+        },
+    )
+    world.export()
+    slug = slug_of(world, "app")
+    b = world.machine_b()
+    client = make_worktree(b, "app", origin="git@github.com:client/app.git")
+    stub = (client / ".claude/hr-eng.toml").read_bytes()
+    plan = world.importing(b)
+    assert "no local clone found for app" in plan.text and str(client) not in plan.text
+    run = world.importing(b, apply=True)
+    assert run.report.ok and "no local clone found for app" in run.text
+    assert not (client / ".claude/hr/plans/p1.md").exists()
+    assert (client / ".claude/hr-eng.toml").read_bytes() == stub
+    named = world.importing(
+        b, apply=True, engineering_maps=(f"{slug}={client}",)
+    )  # the person's own choice
+    assert named.report.ok and (client / ".claude/hr/plans/p1.md").exists()
+
+
+def test_two_exports_are_never_guessed_into_one_clone(world):
+    """SEC2-A-1: an export with an origin that was named by hand and one without that matches by folder name must not meet."""
+    make_worktree(world.a, "app", files={".claude/hr/plans/y.md": "# y\n"})  # no origin
+    make_worktree(world.a, "x/app", origin=APP_ORIGIN, files={".claude/hr/plans/x.md": "# x\n"})
+    world.export()
+    projects = eng_index_of(remote_tree(world.bare).files)["projects"]
+    slug_x = next(p["slug"] for p in projects if p["origin"])
+    slug_y = next(p["slug"] for p in projects if not p["origin"])
+    b = world.machine_b()
+    clone = make_worktree(b, "app")  # registered without an origin: Y matches it by name
+    run = world.importing(b, apply=True, engineering_maps=(f"{slug_x}={clone}",))
+    assert "another exported work tree would go into the same clone" in run.text
+    assert f"--engineering-map {slug_y}=PATH" in run.text
+    assert (clone / ".claude/hr/plans/x.md").exists()  # what the person named is applied
+    assert not (clone / ".claude/hr/plans/y.md").exists()  # the guess is not
+
+
 def test_the_plan_says_how_to_enroll_by_hand_and_how_to_name_the_folder(world):
     """A9: with auto-enrollment off 'run claude-hr once' cannot work; the way out is in the message, with an origin too."""
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     b = world.machine_b()
     new_clone(b, "app", APP_CLONE_ORIGIN)
     run = world.importing(b)
@@ -6010,7 +6061,7 @@ def test_a_freshly_enrolled_clone_gets_the_handoff_of_the_old_machine_not_the_st
         },
     )
     world.export()
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     b = world.machine_b()
 
     class Later(dt.date):
@@ -6029,19 +6080,127 @@ def test_a_freshly_enrolled_clone_gets_the_handoff_of_the_old_machine_not_the_st
     run = world.importing(b, apply=True)
     assert run.report.ok, run.text
     assert (app_b / ".claude/hr/handoff/CURRENT.md").read_text(encoding="utf-8") == a_current
-    assert (app_b / ".claude/hr-eng.toml").read_text(encoding="utf-8") == a_toml
+    # SEC2-A-2: the boundary file is never replaced, not even an unedited stub: it waits in the review folder
+    assert (app_b / ".claude/hr-eng.toml").read_text(encoding="utf-8") != a_toml
     assert (app_b / ".claude/hr/lessons/README.md").read_text(encoding="utf-8") == "my own readme\n"
     assert "replaced a stub" in run.text and "kept your file" in run.text
-    assert "claude-hr-ctl eng handoff write" in run.text
-    assert run.report.counts["eng_replaced"] >= 2 and run.report.counts["eng_failed"] == 0
-    names = {
-        p.name for p in b.migrate_dir.glob(f"*/incoming/engineering/{slug}/**/*") if p.is_file()
-    }
-    assert names == {"README.md"}, (
-        "only the edited file has an incoming copy; replaced stubs are not kept"
+    assert (
+        "eng handoff write" not in run.text
+    )  # R3-FA-1: it would write an empty ledger over the restored state.json
+    assert "claude-hr-ctl eng recover" in run.text
+    assert run.report.counts["eng_replaced"] >= 1 and run.report.counts["eng_failed"] == 0
+    incoming = [p for p in b.migrate_dir.glob(f"*/incoming/engineering/{slug}/**/*") if p.is_file()]
+    assert {p.name for p in incoming} == {"README.md", "hr-eng.toml"}, (
+        "the edited file and the boundary file have an incoming copy; replaced stubs are not kept"
     )
+    toml_copy = next(p for p in incoming if p.name == "hr-eng.toml")
+    assert toml_copy.read_text(encoding="utf-8") == a_toml
+    assert "is the project's boundary file" in run.text and str(toml_copy) in run.text
+    assert str(app_b / ".claude/hr-eng.toml") in run.text  # the exact copy command
     again = world.importing(b, apply=True)
     assert again.report.ok and again.report.counts["eng_replaced"] == 0
+
+
+def test_a_second_clone_that_appears_later_changes_no_slug(world):
+    """R3-FA-3: the slug of a work tree is its hash and its registry id, whoever else is registered."""
+    make_worktree(world.a, "one/app", origin=APP_ORIGIN, files={".claude/hr/plans/a.md": "# a\n"})
+    world.export()
+    first = slug_map(remote_tree(world.bare).files)
+    (slug,) = first.values()
+    assert slug.startswith(migrate.eng_slug(APP_ORIGIN, "app") + "-")
+    make_worktree(world.a, "two/app", origin=APP_ORIGIN, files={".claude/hr/plans/c.md": "# c\n"})
+    world.export()
+    second = slug_map(remote_tree(world.bare).files)
+    assert len(second) == 2 and first.items() <= second.items()
+    assert migrate._ENG_SLUG.fullmatch(migrate.eng_slug(None, "x")) and migrate._ENG_SLUG.fullmatch(
+        slug
+    )
+
+
+def test_an_import_reads_the_slug_shape_of_an_older_export(world):
+    """A 0.7.0 export has 12-digit slugs only: the plain shape still imports."""
+    make_worktree(world.a, "tools", files={".claude/hr/decisions/d1.md": DECISION})
+    world.export()
+    old = slug_of(world, "tools")
+    assert "-" in old
+    exported = exported_from(world, world.last)
+    plain = old.split("-")[0]
+
+    def to_old(entries, modes):
+        for path in list(entries):
+            if f"{ENG}/{old}/" in path or path == ENG + "/index.json":
+                data = entries.pop(path)
+                new_path = path.replace(f"/{old}/", f"/{plain}/")
+                if path == ENG + "/index.json":
+                    data = data.replace(old.encode(), plain.encode())
+                entries[new_path] = data
+
+    forge(world.backend, exported, to_old)
+    b = world.machine_b()
+    tools_b = make_worktree(b, "tools")
+    run = world.importing(b, apply=True)
+    assert run.report.ok and plain in run.text and "-" not in plain
+    assert (tools_b / ".claude/hr/decisions/d1.md").read_text(encoding="utf-8") == DECISION
+
+
+def test_a_stub_that_a_session_edits_while_the_import_runs_is_kept(world, monkeypatch):
+    """The stub check and the replace are two steps: what changed in between is kept, its incoming copy goes to review."""
+    import tempfile
+
+    make_worktree(
+        world.a,
+        "app",
+        origin=APP_ORIGIN,
+        files={".claude/hr/handoff/CURRENT.md": "# Handoff\n\nreal state of machine A\n"},
+    )
+    world.export()
+    b = world.machine_b()
+    app_b = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    current = app_b / ".claude/hr/handoff/CURRENT.md"
+    real = tempfile.mkstemp
+    fired: list[str] = []
+
+    def edit_then_make(*a, **kw):
+        if not fired and Path(kw.get("dir", "")) == current.parent:
+            fired.append("edited")
+            current.write_text(
+                current.read_text(encoding="utf-8") + "my session's note\n", encoding="utf-8"
+            )
+        return real(*a, **kw)
+
+    monkeypatch.setattr(tempfile, "mkstemp", edit_then_make)
+    run = world.importing(b, apply=True)
+    assert fired and run.report.ok, run.text
+    assert current.read_text(encoding="utf-8").endswith("my session's note\n")
+    assert "real state of machine A" not in current.read_text(encoding="utf-8")
+    assert "changed while importing" in run.text
+    assert list(b.migrate_dir.glob("*/incoming/engineering/*/.claude/hr/handoff/CURRENT.md"))
+
+
+def test_handoff_write_after_an_import_keeps_the_restored_work_items(world, monkeypatch):
+    """R3-FA-1: B ran claude-hr in the clone first (an empty ledger), then imported; `eng handoff write` must not empty it."""
+    from claude_hr.eng import cli as eng_cli
+    from claude_hr.eng.ledger import Ledger
+
+    app_a = make_worktree(world.a, "app", origin=APP_ORIGIN)
+    monkeypatch.chdir(app_a)
+    assert (
+        eng_cli.main(["work", "new", "W1", "--objective", "greet", "--criterion", "it works"]) == 0
+    )
+    assert eng_cli.main(["handoff", "write"]) == 0
+    world.export()
+    b = world.machine_b()
+    app_b = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    with Ledger.open(app_b, create=True):
+        pass  # what SessionStart's auto-enrolment leaves: a ledger with no work items
+    run = world.importing(b, apply=True)
+    assert run.report.ok and "eng handoff write" not in run.text, run.text
+    state = app_b / ".claude/hr/handoff/state.json"
+    assert "W1" in state.read_text(encoding="utf-8")
+    monkeypatch.chdir(app_b)
+    assert eng_cli.main(["handoff", "write"]) == 0
+    assert [w["id"] for w in json.loads(state.read_text(encoding="utf-8"))["work"]] == ["W1"]
+    assert "W1" in (app_b / ".claude/hr/handoff/CURRENT.md").read_text(encoding="utf-8")
 
 
 def test_a_file_made_between_the_plan_and_the_write_is_never_replaced(world, monkeypatch):
@@ -6051,7 +6210,7 @@ def test_a_file_made_between_the_plan_and_the_write_is_never_replaced(world, mon
 
     eng_world(world)
     world.export()
-    slug = migrate.eng_slug("https://github.com/acme/app.git", "app")
+    slug = slug_of(world, "app")
     b = world.machine_b()
     clone = new_clone(b, "app", APP_CLONE_ORIGIN)
     real = gitexclude.prepare_private
@@ -6077,7 +6236,7 @@ def test_a_clone_that_received_nothing_does_not_join_the_registry(world):
     export of this machine does not carry a client repository the user never enrolled."""
     make_worktree(world.a, "solo", files={".claude/hr/decisions/d1.md": DECISION})
     world.export()
-    slug = migrate.eng_slug(None, "solo")
+    slug = slug_of(world, "solo")
     b = world.machine_b()
     clone = new_clone(b, "solo-new")
     for rel in eng_index_of(remote_tree(world.bare).files)["projects"][0]["files"]:
@@ -6093,5 +6252,6 @@ def test_the_restore_texts_ask_for_version_0_7_1(world):
     run = world.export()
     restore = remote_tree(world.bare).files["RESTORE.md"].decode()
     assert "0.7.1 or newer" in restore and "0.5.0" not in restore
-    assert "eng enroll --private --apply" in restore and "eng handoff write" in restore
+    assert "eng enroll --private --apply" in restore and "eng recover" in restore
+    assert "eng handoff write" not in restore and "not even an unedited stub" in restore
     assert "0.7.1 or newer" in run.text
