@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   unit:
-    timeout-minutes: 45
+    timeout-minutes: 120  # the 0.7.1 suite runs about 7700 tests: Windows needs well over the old 45 minutes
     strategy:
       fail-fast: false
       matrix:
