@@ -1094,39 +1094,72 @@ def ci_command(args: Any) -> int:
                 return None
             try:
                 return s.remote.find_pr(branch)
-            except (Offline, RemoteError):
+            except (
+                Offline,
+                RemoteError,
+                ValueError,
+            ):  # ValueError: a branch name gh is not asked for
                 return None
 
-        open_ids = [i["id"] for i in items]
-        if args.work and s.led is not None:
-            open_ids = [i["id"] for i in s.led.list_work(states=WORK_STATES, here_only=True)]
-        sole = open_ids[0] if len(open_ids) == 1 else ""
+        # the one open item (active or paused; finished items stay locally_checked and do not count) may take the pull
+        # request of the checked-out branch when nothing else names it; `--work ID` is that naming
+        sole = ""
+        if s.led is not None and not args.work:
+            live = s.led.list_work(states=("active", "paused"), here_only=True)
+            sole = live[0]["id"] if len(live) == 1 else ""
 
-        def own_pr(item: dict) -> tuple[Any, str]:
-            """(the pull request of THIS item, why this commit says nothing about the item). The PR is its sync link, else
-            the one on the checked-out branch when that is the item's own branch or the item is the only open one here;
-            never another item's. The reason is non-empty when the item's PR could not be read now (a failed read is not
-            `no pull request`) or belongs to another commit or branch: the item then keeps what it had."""
+        def own_pr(item: dict) -> tuple[Any, str, bool]:
+            """(the pull request of THIS item, why this commit says nothing about the item, whether the pull request is
+            another commit's). The PR is its sync link; else the one on the checked-out branch when that is the item's own
+            recorded branch, or the person named the item with --work, or it is the only open item here with no recorded
+            branch; never another item's. The reason is non-empty when the item's PR could not be read now (a failed read
+            is not `no pull request`), belongs to another commit (the third value: its merge, release and deploy are
+            still read from it) or the item's branch is another one: the item then keeps what it had."""
             number = (s.store.get_link(item["id"]) or {}).get("pr")
             if number:
                 pr = _read_remote(s, {"pr": number})[1]
                 if pr is None:
-                    return None, f"its pull request #{number} could not be read now"
+                    return None, f"its pull request #{number} could not be read now", False
                 if pr.head_sha not in ("", sha) and pr.head != branch:
                     return (
                         pr,
                         f"its pull request #{number} is at {pr.head_sha[:12]}, not at this commit",
+                        True,
                     )
-                return pr, ""
-            mine = item.get("branch")
-            if branch and branch != "HEAD" and (mine == branch or item["id"] == sole):
+                return pr, "", False
+            mine = item.get("branch") or ""
+            named = bool(args.work)
+            if mine and mine != branch and not named:
+                return (
+                    None,
+                    f"its branch is {_short(mine, 60)}, not {_short(branch or 'HEAD', 60)}",
+                    False,
+                )
+            if branch and branch != "HEAD" and (named or mine == branch or item["id"] == sole):
                 try:
-                    return s.remote.find_pr(branch), ""
+                    return s.remote.find_pr(branch), "", False
+                except ValueError:  # a branch name gh is not asked for: no pull request
+                    return None, "", False
                 except (Offline, RemoteError):
-                    return None, "GitHub could not be reached for the pull request of this branch"
-            if mine and mine != branch:
-                return None, f"its branch is {_short(mine, 60)}, not {_short(branch or 'HEAD', 60)}"
-            return None, ""
+                    return (
+                        None,
+                        "GitHub could not be reached for the pull request of this branch",
+                        False,
+                    )
+            return None, "", False
+
+        def own_stages(pr: Any) -> dict:
+            """merge, release and deploy of a pull request that is not at this commit: they come from the pull request,
+            not from HEAD (candidate and ci would describe another commit, so they are left out)."""
+            facts = sync.delivery_facts(
+                s.remote,
+                pr,
+                None,
+                (),
+                lambda sha_, b="": sync.git_release_tags(top, sha_, b),
+                commit="",
+            )
+            return {k: facts[k] for k in ("merge", "release", "deploy") if k in facts}
 
         readings: dict[Any, tuple[dict, tuple[str, ...], str, int]] = {}
 
@@ -1152,10 +1185,12 @@ def ci_command(args: Any) -> int:
         shown = None
         shown_pr = False
         for item in items:
-            pr, why = own_pr(item)
+            pr, why, other = own_pr(item)
             if why:  # nothing this commit says is about the item: it keeps what it had
                 kept[item["id"]] = why
-                stored[item["id"]] = []
+                stored[item["id"]] = (
+                    _store_delivery(s.led, item["id"], own_stages(pr)) if other else []
+                )
                 continue
             got = reading(pr)
             if shown is None or (pr is not None and not shown_pr):
@@ -1188,7 +1223,17 @@ def ci_command(args: Any) -> int:
             + (f"; {dropped} name(s) ignored: not plain text" if dropped else ""),
             _delivery_line(facts),
         ]
-        lines += [f"{i}: not this commit, nothing stored ({why})" for i, why in kept.items()]
+        for i, why in kept.items():
+            part = ", ".join(stored.get(i) or [])
+            lines.append(
+                f"{i}: not this commit, candidate and ci kept"
+                + (f"; {part} stored from its pull request" if part else "; nothing stored")
+                + f" ({why})"
+            )
+        if items and len(kept) == len(items):  # the facts above are the branch's, not an item's
+            lines.append(
+                "the ci, merge and release above describe the checked-out branch only: no item took them"
+            )
         if len(kept) < len(items):
             lines.append(
                 "stored in the ledger for "
@@ -1200,6 +1245,7 @@ def ci_command(args: Any) -> int:
             "commit": sha,
             "delivery": facts,
             "stored": stored,
+            "branch_only": bool(items) and len(kept) == len(items),
             "not_this_commit": {i: _short(why, 200) for i, why in kept.items()},
             "required_checks": [sync._safe_name(n, 200) for n in required],
             "required_source": source,

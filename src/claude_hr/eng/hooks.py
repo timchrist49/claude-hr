@@ -155,7 +155,9 @@ _STRICT_ANY_SENTENCE = re.compile(
 )
 # "urgent:" / "urgent," count with a request after them: not a single word or an enumeration ("urgent, high, low")
 _STRICT_URGENT_SEP = re.compile(r"urgent[ \t]*[:,]\s*(?!\w+\s*[,/|;:=])(\S.*)", re.S)
-_BLOCK_LINE = re.compile(r"[-*•+]\s|[\w.\-]{1,30}\s*:")  # a list item or "key:" line: the prompt is data, not a request
+_BLOCK_LINE = re.compile(
+    r"[-*•+]\s|[\w.\-]{1,30}\s*:"
+)  # a list item or "key:" line: the prompt is data, not a request
 STRICT_URGENT_WORDS = 3
 AUTO_CHILD_COOLDOWN = 600  # seconds between two children opened for one session
 STRICT_MAX_LINES = 3  # a longer prompt is a paste, not a request
