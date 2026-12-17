@@ -144,24 +144,33 @@ most 500 entries; an entry whose folder is gone disappears when the file is read
 breaks an enrollment and starts no git. `migrate export` (README, "Moving to a new machine") then collects, for every registered work tree that still
 exists, still has claude-hr's exclude block and has `.claude/hr/` or `.claude/hr-eng.toml`, the regular text files below
 `state/engineering/<slug>/` of the export, with an `index.json`. Every registered work tree gets its own slug: the first 12 hex digits of
-a SHA-256 of the normalized `owner/name` of `origin` (any host, case-insensitive; none when there is no origin) and the folder name, plus the
-registry id when another registered work tree has the same origin and folder name; no work tree is left out for sharing an origin. Each row of the registry carries an integer
+a SHA-256 of the normalized `owner/name` of `origin` (any host, case-insensitive; none when there is no origin) and the folder name, then `-`
+and the registry id of the work tree in hex (at least 4 digits). The id is always there, so a second clone that appears later changes
+nobody's slug, and no work tree is left out for sharing an origin; an export of 0.7.0, whose slug is the 12 digits alone, still imports. Each row of the registry carries an integer
 `id`, set at its first registration and kept when the row moves to the end; rows of 0.7.0 get theirs lazily, in file order, by the next
 registry write or the first export (so an export writes the registry file once, also on `--dry-run`). The export summary lists each work tree
 (name, cleaned origin, file count; the first 30) before you confirm, because plans that name a client leave the machine; `--no-engineering`
 leaves all of it out. The same secret scan and size caps as for other text apply, and a file that looks like it holds a credential is
 withheld and listed by pattern name. `migrate import` finds the target clone by origin among the registered work trees, or by
-`--engineering-map SLUG=PATH`; an export without an origin goes to the one registered work tree with the same folder name. Several clones for
-one export, or several exported trees for one clone, are never guessed: the plan names the slugs and asks for the map. A tree with no clone is skipped with
+`--engineering-map SLUG=PATH`; an export without an origin goes to the one registered work tree with the same folder name **that has no
+origin either** (or to the folder you name), never into a clone that has an origin. Several clones for one export, or several exported
+trees for one clone, are never guessed, whatever their origins say: the problem line names the slugs and asks for the map. A tree with no clone is skipped with
 `no local clone found for NAME: clone it and enroll it (run claude-hr once in it; with auto-enrollment off run claude-hr-ctl eng enroll
 --private --apply in it), then import again, or name the folder with --engineering-map SLUG=PATH`. With `--apply` it writes only into a git
 work tree, after `gitexclude.prepare_private` has written the exclude block and git has confirmed that both paths are ignored. A new file is
 created exclusively (`O_EXCL`, mode 600, a half-written file is removed), so one that appeared after the plan is kept and its incoming copy
-goes to `<review folder>/incoming/engineering/<slug>/`; an existing differing file stays the same way. The one exception is an unedited
-enrollment stub (the default `hr-eng.toml`, an empty `CURRENT.md`, the README files of handoff, lessons, plans and decisions, the plan
-template), which the incoming file replaces atomically, looked at again just before the write; the summary says `replaced a stub` or `kept
-your file`. After a restore run `claude-hr-ctl eng handoff write` in the clone. Links, unsafe paths and tracked files are refused or never
-touched. A malformed index, a slug that is not 12 lowercase hex digits, or a path that is absolute, has `..`, a drive letter or a backslash,
+goes to `<review folder>/incoming/engineering/<slug>/`; an existing differing file stays the same way. **`.claude/hr-eng.toml` from an
+archive is never written over an existing file, not even an unedited stub**: it is the project's boundary (providers, denied tools, GitHub
+repository, budgets), so it goes to the review folder and the import prints the exact `cp` (Windows: `copy`) command that puts it in place
+once you have read it. The one exception to "never overwrites" is an unedited enrollment stub that is not that file (an empty `CURRENT.md`,
+the README files of handoff, lessons, plans and decisions, the plan template), which the incoming file replaces atomically as a
+compare-and-swap: the stub is looked at again just before the replace, and a file that changed meanwhile is kept (`changed while importing:
+your file was kept`, the incoming copy goes to the review folder); the summary says `replaced a stub` or `kept your file`. The import
+does not advise `eng handoff write` (that would write the handoff of a clone whose ledger has not seen `state.json`): open a claude-hr
+session in the clone (SessionStart rebuilds the ledger from the restored `state.json`) or run `claude-hr-ctl eng recover`, then `eng status`.
+`eng handoff write` itself now loads an empty ledger from `state.json` first and refuses (exit 2, naming the IDs and `eng recover`) when
+`state.json` lists work items the ledger lacks, so it cannot overwrite them. Links, unsafe paths and tracked files are refused or never
+touched. A malformed index, a slug that is not 12 lowercase hex digits (or those and `-` and 4 to 8 hex digits), or a path that is absolute, has `..`, a drive letter or a backslash,
 names `.git`, or is not `.claude/hr-eng.toml` or below `.claude/hr/` refuses the whole import before anything is written. A clone joins the
 registry through an import only when a file was written or replaced there, or when it was registered already. The importing machine needs
 claude-hr 0.7.1 or newer (an older importer drops `state/engineering/` without a word); with auto-enrollment off, enroll the new clone by hand
@@ -246,16 +255,18 @@ private project and no review path carries them to the owner; migrate moves them
   open or in-progress; it flows through the plan blockers, so it gates root items); `REQUIREMENT_WITHOUT_CRITERION` (`checks.py`: a root
   item that links a plan with `--plan` is blocked while an open or in-progress requirement of that plan is named by no criterion
   (`TEXT::REQ::KIND`) of a work item **of that plan**, one that is not cancelled: it is judged per plan file, so another plan's `R2` does
-  not cover this plan's `R2`; an item with no plan link counts for the authoritative plan, or for any plan when the project has none; a
-  deferred, superseded or dropped requirement is exempt; an item without an explicit link is not judged by this rule, and `eng plan check`
+  not cover this plan's `R2`; an item that links no plan counts for the plan of its nearest ancestor that links one (a child made with
+  `eng work new --parent` and no `--plan` inherits it), and with no such ancestor for the authoritative plan, or for any plan when the
+  project has none; a deferred, superseded or dropped requirement is exempt; an item without an explicit link is not judged by this rule, and `eng plan check`
   prints it as a non-blocking `finding` line, also in `--json`; the blocker's fix names the commands: `eng work new ID --objective T --plan
   PATH --criterion 'TEXT::R2::acceptance'`, or `eng work revise` on the item that delivers it, or a deferral by the owner); the review
   findings `REVIEW_EVIDENCE_NOT_DONE` and `REVIEW_NO_NEXT_ACTION` (`oversight.py` computes them, `checks.py` applies them): they block a
   root item only when it links its plan with `--plan` **and** that plan was materially revised, that is a quarter of the requirement IDs
   changed or three revisions counted, from the plan revision of the item's last recorded plan review (`eng review record ID --subject plan
-  --verdict approved`, with a dispatched reviewer or `--independent-evidence`; it clears them for the plan as it is then, and a review
-  recorded before 0.7.1 counts as covering every revision so far), else from the plan revision of the item's first executed check (the
-  revision the item started from counts as one). Otherwise, and for an item with no plan link, they are printed as `warning:` lines. The
+  --verdict approved`, with a dispatched reviewer or `--independent-evidence`; only an approving review that is not `self_approved`, not
+  dated in the future and about this plan counts, and it clears them for the plan as it is then; a review recorded before 0.7.1 carries no
+  revision, counts as covering every revision so far and none after it), else from the plan revision of the item's first executed check
+  (the revision the item started from counts as one). Otherwise, and for an item with no plan link, they are printed as `warning:` lines. The
   scope-change review trigger counts revisions the same way. `REVIEW_UNCLAIMED_FILES` never blocks and is advice only: no requirement has a
   Files list, so on the finish path it does not fire. A recorded plan review also clears `REVIEW_REQUIRED` for the trigger; fix the plan
   with `eng plan set ... --disposition done --evidence TEXT` or write a next action. `REVIEW_REQUIRED` itself is in `model.BLOCKER_CODES`.
@@ -343,8 +354,9 @@ table: ID, Original deliverable, Source          captured once; never edited, on
   stored, or `#N` turned into `https://github.com/OWNER/NAME/pull|issues/N` when `[github] repo` is set). It never writes CI state and
   needs no plan revision. Only the Work items table and the Latest evidence block change; the rest of the file is written back byte for
   byte, and a second refresh changes nothing. The ledger's words are data and are made safe before they reach a tracked file: whitespace
-  is collapsed to one line, a backtick becomes a quote, `[` and `]` become `(` and `)`, `<` becomes `&lt;`, and a token that looks like a
-  requirement ID in an objective or next action becomes `R-1` style (the evidence lines keep `covers R1` on purpose), so a refresh can
+  is collapsed to one line, a backtick becomes a quote, `[` and `]` become `(` and `)`, `<` becomes `&lt;`, and in an objective or next
+  action a token that is a requirement, deliverable, added or deferred ID of this plan becomes `R-1` style (ordinary words such as `EC2`,
+  `UTF8`, `SHA256` and work IDs such as `W12` stay as the ledger wrote them; the evidence lines keep `covers R1` on purpose), so a refresh can
   never make `PLAN_REF_BROKEN` or invent a requirement reference. A cell or an evidence line that holds a secret shape or a machine
   path (the scans of `state.json` and CURRENT.md) is replaced as a whole by `[withheld]` and counted: the count is printed, and `withheld` is in
   the `--json` output only when it is above 0. Without a ledger it exits 2 (`nothing written` with exit 0 when no item is linked). It runs only when someone calls
@@ -444,10 +456,12 @@ neutral, and `success` with the detail `no required checks configured` only when
 required check is a failure here on purpose (a skipped required build must not leave a release open), which is stricter than GitHub's own
 merge rule that counts it as passing. `eng ci` prints `required checks: NAMES (configured|protection)` or `none known`, and with no list known
 and an `unknown` state a hint to list `[github] required_checks` or to protect the branch; its `--json` has `required_checks`,
-`required_source` and `required_dropped`; the latest re-run of a check wins. A check name must be printable ASCII (letters, digits, `_` and
-space `. / : ( ) [ ] , + -`; it starts with a letter, digit or `_` and has at most 100 characters): the config file refuses another name at
-load, and a name read from branch protection or rulesets that does not fit is dropped from the judged list and counted (`eng ci` prints `N
-name(s) ignored: not plain text`), so a check whose name cannot be shown can no longer hold CI pending. An `unknown` CI of another commit
+`required_source` and `required_dropped` (always 0: no name is left out); the latest re-run of a check wins. A configured check name
+is 0.7.0's: it starts with a letter, digit or `_` and may hold any text up to 200 characters in all (`Lint & Test` and a name with an en
+dash load) except control characters and invisible or bidirectional format characters, which the config file refuses at load. The names
+from branch protection and rulesets are never dropped: they are compared exactly with what the checks reported, so a required check
+that is not plain text can still hold CI pending; only what is shown (`eng ci` text and JSON, the CI detail) is made safe: control
+characters are removed, non-ASCII characters appear as `\uXXXX` and a long name is cut. An `unknown` CI of another commit
 replaces the CI fact stored for an older one; for the same commit (or none) an unknown never replaces a known state.
 
 **Release and deployment (0.7.1).** `eng ci`, `eng sync push` and `eng sync pull` also record, in the ledger (source `github`), the
@@ -458,10 +472,15 @@ tag as `ref`, and `published` or `draft` when GitHub also has a release for that
 branch does not contain is not a release, and the tag has to be local (`git fetch --tags`). `deploy` is the latest status of the newest GitHub
 deployment of that commit (`state`: the status, `ref`: the environment). An item with no pull request has no release or deploy fact (the
 ledger has no base commit to prove that the item changed one), so a direct push to the default branch gets none until a pull request
-exists; a value recorded earlier is kept, and one that an earlier build stored wrongly is not cleared. `eng ci` reads each item's own pull
-request (its sync link, or the pull request of the checked-out branch when that is the item's recorded branch) and never applies one item's
-pull request to another: an item without one has `merge=none` (`no pull request`) and no release or deploy. After a sync the candidate
-commit is the pull request's head, which wins over a stale candidate that `eng ci` stored; `eng ci` itself reads HEAD. `eng delivery show
+exists; a value recorded earlier is kept, and one that an earlier build stored wrongly is not cleared. `eng ci` reads HEAD, and applies it
+only to an item whose own pull request it can show is about HEAD. The item's pull request is its sync link or, for an item with no link,
+the pull request of the checked-out branch when that is the item's recorded branch or the item is the only open one here (a pull request
+opened with `gh` or the web page); the required checks are then those of that pull request's base. `eng ci` stores HEAD's candidate and
+CI for an item whose pull request is at HEAD (or on HEAD's branch) and for an item with no pull request and no other branch; any other
+item prints `ID: not this commit, nothing stored (REASON)` and keeps what it had (the JSON has `not_this_commit`), and so does an item
+whose linked pull request cannot be read now (GitHub unreachable): that is not recorded as `no pull request`. An item with no pull
+request has `merge=none` and no release or deploy. After a sync the candidate commit is the pull request's head, which wins over a
+stale candidate that `eng ci` stored. `eng delivery show
 [--work ID] [--json]` prints the five stages (candidate, ci, merge, release, deploy), `-` for an absent one, from the ledger.
 
 **Finding the record, milestones and the write switch (0.7.1).** To find the record of a work item that has no linked issue, `GhRemote.find_issue`
@@ -471,8 +490,11 @@ once per run and dropped silently when the token may not create labels; the work
 0.7.0 has no label: it is found by search or the list and gets the label with its next update (one more write, action `issue:label #N`). Search
 is limited to 30 calls a minute and indexed with a delay. A 429 or 5xx answer of the label lookup or of the search falls through to the next
 way; no answer at all (no network, a timeout) stops the search and the write is queued. A failure after the first page of the plain list also
-queues the write instead of falling through, because a second record would be made on a half-read list. A repository of more than 1000
-issues, with search unavailable, holding a record without a label that is older than the newest 1000 is not found. `--milestone NAME` (1 to 60 characters of letters,
+queues the write instead of falling through, because a second record would be made on a half-read list. **Limits:** the plain list
+reads at most 1000 issues, so in a repository of more than 1000 issues a record is found only through the label or the search: a
+retry after a lost create response, made while both of those fail (a rate limit or a server error), can open a second record, and
+a record without a label that is older than the newest 1000 is not found when search is unavailable. Making a failed label lookup queue the write
+would queue every write whenever the label lookup is rate limited, even in a small repository, which was judged worse. `--milestone NAME` (1 to 60 characters of letters,
 digits, space and `. _ : / -`) on `eng sync push`, `replay`, `resolve` and `discover` is shown in the record as `- Milestone: NAME`
 and stored on a ledger event `github-write` (on `discovery` for `discover`; `sync replay` records one event per work item, holding only that
 item's actions, and none for an item that wrote nothing); a write without it records none and removes the line at the next write. `[github] write = false` (rendered only when false; default true) makes those four commands refuse with `sync-write-off` (exit
@@ -514,7 +536,9 @@ rule (section 6). All of this was tested against a fake `gh` only (section 11).
   request for model `opus` or `fable` counts as a paid escalation (a `haiku` or `sonnet` request, or no request, never does); with a
   non-empty `[tools] deny` every such agent is refused because its tools are unknown, except the read-only `hr-core` agents `explorer`,
   `log-triage` and `security-reviewer` (tools Read, Grep, Glob), unless the deny list names one of those tools, so the baseline security
-  review keeps working; a committed `.claude/hr-eng.toml` with any `deny` entry therefore switches ordinary subagents off, which is the
+  review keeps working (the exemption trusts the `subagent_type` name `hr-core:explorer` and so on: whether a project agent file or
+  another marketplace's plugin can register an agent under one of those names was not settled without a live Claude Code, and such an agent
+  is outside what claude-hr checks); a committed `.claude/hr-eng.toml` with any `deny` entry therefore switches ordinary subagents off, which is the
   design (review that file like code). Counting: parallel workers are summed over every open work item of the tree and the hook's own flight
   record; paid escalations are those of the session's own work item (a session with no item: its own paid dispatches of the last 20
   minutes), so another item's consult does not use this one up; `eng route`, which has no item and no session, sums everything. The hook and
@@ -536,17 +560,19 @@ rule (section 6). All of this was tested against a fake `gh` only (section 11).
   unknown; never run in a hook). **Only GitHub writes** pin and check it: `eng sync push`, `replay`, `resolve` and `discover` call it after the
   cheap `[github] write` check; the first write that can read the account pins it in the ledger (`bind.gh_account`, trust on first use) and
   prints one line on stderr, before the write runs; with a pin, a write through the real `gh` transport refuses with `BINDING_MISMATCH` when
-  `gh` is signed in as another account, and also when `gh` cannot say which account it is (fail closed; the way out is to fix the `gh` login,
-  then `bind check`, or `bind check --pin-account`). With nothing pinned and nothing readable a write goes on. `sync status`, `pull` and `ci`
+  `gh` is signed in as another account, and with `ACCOUNT_UNREADABLE` when `gh` cannot say which account it is (fail closed: `gh` missing,
+  not signed in, offline or too slow; nothing is written and, also offline, nothing is queued; the way out is `gh auth status` and a retry,
+  or `bind check --pin-account`, which a person approves). With nothing pinned and nothing readable a write goes on. `sync status`, `pull` and `ci`
   never pin, never check and never start `gh` for this. A plain `eng bind check` only **reads** the pin (it writes none, and says `none
   pinned yet` when there is none); `--pin-account` pins, or re-pins, the account `gh` is signed in as now (it needs `gh` to know the account,
-  else it refuses with `no-account`). `eng bind check` and `eng status` print (JSON key `enforcement`) what is enforced and what is advice
+  else it refuses with `no-account`). The binding that `eng status` reports leaves out the packaged `[providers]` list unless the project
+  set it (as SessionStart and the dispatch hook do); `eng bind check` still compares with it. `eng bind check` and `eng status` print (JSON key `enforcement`) what is enforced and what is advice
   (`policy.ENFORCEMENT`, pinned by a test; decision [0006](decisions/0006-enforced-versus-advisory.md)):
 
   | Dimension | Level | How |
   |---|---|---|
   | client label | advisory | a label for lesson scoping and the handoff; nothing compares it with the session |
-  | repository and worktree | reported at session start | SessionStart names an origin or provider mismatch in one line (it does not compare the worktree: `eng bind check --work ID` does); nothing stops the session |
+  | repository and worktree | reported at session start | SessionStart names an origin, working-directory or provider mismatch in one line (the provider only when `[providers] allow` was changed; it does not compare the worktree: `eng bind check --work ID` does); nothing stops the session |
   | provider | asked at agent dispatch | when `[providers] allow` differs from the default (anthropic, headroom), an Agent/Task call on a route outside it asks a person first; the lead's own requests are not gated |
   | tools deny | only for delegated agents | any `[tools] deny` entry refuses every delegated agent whose tools are unknown (every agent that is not an hr-engineering role or a read-only hr-core agent); the lead's own tools are governed by Claude Code permission rules |
   | GitHub destination and account | enforced for GitHub writes | `eng sync` refuses a write when `[github] repo`, `origin` or the pinned gh account disagree, or the account cannot be read while one is pinned; the account is neither pinned nor checked by reads (status, pull, ci) |
@@ -580,21 +606,35 @@ rule (section 6). All of this was tested against a fake `gh` only (section 11).
   `plan-reviewer` or `architect` dispatch was seen for the item after its last opened, revised or resumed event (the dispatch hook
   records them; `checks.independent_dispatch_seen` counts dispatches of the item itself and of its ancestors, never of a sibling or child
   item, and the hook's flight record of a session attached to the item, to an ancestor, or to no item at all; a dispatch the hook asked
-  about counts only once an observe shows it ran). An item-less session of the same ledger that is attached to nothing still counts,
+  about counts only once an observe that did not fail shows it ran: a failed or interrupted call is no reviewer). An item-less session of the same ledger that is attached to nothing still counts,
   because the CLI has no session id. Otherwise the record is stored with the verdict `self_approved` (the claimed verdict is kept), clears
   nothing, cancels nothing, and the command says so. `--independent-evidence TEXT` (one line, at most 300 characters, no secret and no
   machine path) stands for the observation when the review was done outside Claude Code (what was reviewed, by whom, where); it is stored
   and shown. The verdict is trimmed and lower-cased and must be `approved`, `changes-requested` or `rejected`; `rejected` and
   `changes-requested` always record. The subjects are `check-definition`, `milestone`, `plan`, `conflicting-evidence` and
   `failed-hypotheses`: the last two are no longer answered by `--subject milestone` (the default reviewer for `failed-hypotheses`
-  is `hr-engineering:architect`). The trigger `plan-review-due` follows plan changes: it fires only for a plan the item itself links
-  (not the authoritative plan) that was created or revised after the plan revision that an independent plan review covered (a
-  `plan-reviewer` dispatch, or an approving `plan` review, each stores the plan revision it read) and after the revision the item started
-  from (revisions dated before the day the item was opened), whichever is newer; then it is due when the plan has three or more requirements and
-  neither a review nor the item's start covers any revision of it, or when the revisions since changed two or more requirement IDs. It is not a standing condition of an unchanged
-  plan; items that are not gated and hotfix children do not inherit it; the role is `plan-reviewer` and it is answered with `--subject
-  plan`. A plan review recorded as `self_approved` covers nothing. Self-approval is not forbidden, it is not counted: a person can still
-  record what they decided.
+  is `hr-engineering:architect`). **`plan-review-due`** follows plan changes and fires only for a plan the item itself links (not the
+  authoritative plan). A review **covers** a plan revision only when it is an approving `plan` review that is not `self_approved`, about
+  this plan, and names the revision its reviewer read; a `plan-reviewer` dispatch alone never covers anything, it only makes a later
+  approval independent. The plan path and that revision are stored with every review of the subjects `plan`, `scope-change`,
+  `plan-review-due` and `requirements-intake`: the revision of the newest counted `plan-reviewer` dispatch **for this plan** since the item's
+  last change (the dispatch hook stores the plan it was sent for), capped at the plan's current revision, or the current revision when
+  `--independent-evidence` is given; an approval recorded after the plan was revised covers only the revision the reviewer read, and the
+  command says so when it would store revision 0. A plan review is about the plan, so one independent review covers every work item that
+  links the same plan (the item that records it still needs its own observed dispatch, or `--independent-evidence`); a rejection recorded
+  on one of them keeps the others due, and a review of another plan covers nothing. The trigger is due when (a) the newest plan review of
+  the plan is a rejection or a request for changes (until a newer approving review covers the revision), (b) the plan has three or more
+  requirements and no covering review has read it, **whatever the plan's age**, or (c) the revisions after the covered revision (or after
+  the revision the item started from, whichever is newer) changed two or more requirement IDs; the day the item was opened only limits which
+  requirement changes count for (c) (revisions dated before it are the start; a date that cannot be read counts as before it). A review
+  recorded before 0.7.1 names no plan and covers the revisions dated on or before the day it was recorded. It is not a standing
+  condition of an unchanged, read plan; items that are not gated and hotfix children do not inherit it; the role is `plan-reviewer` and it
+  is answered with `--subject plan`, which works only when the plan-reviewer was dispatched after the item was linked to the plan
+  (`work new --plan`) or with `--independent-evidence`: a reviewer sent before the item exists is recorded against the authoritative plan
+  (path and revision, no content hash), so to cover another plan dispatch it after `work new --plan`. A rejection under any of the four
+  subject names cancels earlier approvals under the others, and `review_baseline` (the finish findings) counts only approving, not
+  `self_approved` reviews that are not dated in the future. Self-approval is not forbidden, it is not counted: a person can still record
+  what they decided.
 * **Failed hypotheses and file ownership.** `eng work hypothesis ID --text T --evidence E` records a failed hypothesis with its
   evidence before any escalation; the count feeds the budget and the architect trigger. `eng work claim ID --owner ROLE --path
   GLOB` records which role writes which paths; an overlapping claim by another owner of an open item is refused, so one writer
@@ -630,7 +670,12 @@ un-approves it for every project that reads it.
 
 *0.7.0 lessons.* A lesson promoted by 0.7.0 has a `promoted by NAME` Log line and no record. It is accepted as approved only while its
 Log line is in the 0.7.0 form (the 0.7.1 form of the line, `(trials passed`, without its record means the record was removed and reads as
-a candidate) **and** its own Trials still pass the promotion gate (a never-tried candidate with a forged line is a candidate). Such a lesson
+a candidate) **and** its own Trials still pass the promotion gate (a never-tried candidate with a forged line is a candidate); every
+record-less form of approval needs that Trials history. A `shared (client|shared) authorized by NAME` Log line never approves a record-less
+lesson on its own: 0.7.1 writes the promotion record (with its digest) into the copy when it shares, so such a copy is provable, while a
+share copy whose record was deleted and whose body was edited reads as a candidate and is listed as unpromoted. 0.7.0 shared copies keep
+working through their own `promoted by` line while their Trials history is kept; a 0.7.0 copy shared to `shared` (its Trials cleared by
+design) that carries only a share line reads as a candidate and needs `lesson promote` again by a person. Such a lesson
 keeps being retrieved and is listed everywhere as `approved under 0.7.0, not sealed` (`eng lesson curate`, `eng doctor` as the item
 `lessons-legacy`, and one extra line of the SessionStart brief outside its 300-character budget, `(N approved under 0.7.0, not sealed:
 claude-hr-ctl eng lesson curate --seal-legacy)`). **`eng lesson curate` is read-only** (it writes nothing); sealing is a person's act,
@@ -652,7 +697,9 @@ forge a record. What stands in the way is the permission prompt (the managed `as
 reviewed as a diff in a pull request, and an ask on every `docs/lessons` file of every repository on the machine was judged too broad. A
 project that relocated its lessons folder with `[layout]` is not covered by the Edit and Write rule either (the baseline does not know the
 layout). Likewise `**/.claude/hr-eng.toml`, which holds the boundary of section 6, asks before an edit or a write. A plain `lesson curate`
-is read-only and has no rule.
+is read-only and has no rule. The Trials gate and the digest stop accidental or naive hand approval of a lesson file; they are not a
+defence against an editor who also forges Trials lines (trial lines are plain text in the same file). The control is the permission prompt
+on edits of `.claude/hr/lessons/**`; Bash writes and the tracked `docs/lessons` store are not covered by it.
 
 **Specialists.** `eng lesson specialist draft --save` stores a draft; `eng lesson specialist qualify ... --by NAME --case-note T
 --counter-note T` (new flags; without `--by` the command only answers, as before) stores
@@ -714,32 +761,43 @@ holds IDs, paths, states and notes cut to 400 characters, never raw issue or PR 
 
 * **Typed priority switch.** The prompt (not a slash command) arrives while an open work item exists for this worktree and its first
   600 characters match: a leading `urgent`, `asap`, `hotfix`, `stop`, `wait`, `hold on`, `drop that`, `before that`, `new
-  priority`, `switch to`, `pause this`, or contain `urgent`, `asap`, `hotfix`, `emergency`, `incident`, or `production` or
+  priority`, `switch to`, `pause this`, `drop everything` (only before `and`, `now`, `else` or a colon), or contain `urgent`, `asap`, `hotfix`, `emergency`, `incident`, or `production` or
   `prod` followed by `is`/`down`/`broken`. The detector is keyword based: an urgent request without those words is neither
   checkpointed nor made a child, and a substantial unrelated request typed while an item is open is still mixed into that item. A false
   positive ("switch to the feature branch") costs one checkpoint (about one second) and one line of context; it opens no child, because only
   the strict rule below does. `CLAUDE_HR_ENGINEERING__NUDGE=0` turns off the whole reaction: the checkpoint, the line and the child, as well
   as the two nudges below.
-* **The auto-opened child (0.7.1).** Only an **explicit urgent request** opens a child: `urgent`, `hotfix`, `emergency`, `drop
-  everything`, `production is down` (or `broken`), `stop what you are doing`, or `switch to ... now`, at the start of the prompt or of a
-  sentence, outside quotes. It must not be a question (the prompt does not end with `?`), hold no fenced code, or be a paste of more than
-  3 non-empty lines or 2000 characters, and the session gets at most one child every 10 minutes. It also needs a session id and an
+* **The auto-opened child (0.7.1).** Only an **explicit urgent request** opens a child (the strict rule, `hooks.strict_priority_switch`),
+  and only one of these phrases, outside quotes, at the start of the prompt or of a sentence (a sentence starts after `.`, `!` or `;` and
+  white space, or a new line; a full stop does not count after `e.g.` or `i.e.`): `urgent` followed by `:`, `!`, `,`, a dash, a full stop
+  or one of `fix`, `issue`, `bug`, `outage`, `incident`, `please`; `hotfix` followed by `:`, `!`, `,`, `.` or a dash, or by `needed`,
+  `required`, `please` or `now`, or ending the prompt; `emergency` followed by one of those marks or ending the prompt; `drop everything`
+  only before `and`, `now`, `else` or a colon; `stop what you are doing`; `production is down` or `broken` (also `prod`); and `switch to ...
+  now` only with `right now`, or with `now` ending the clause (not `now that`). So `Urgent: the login is broken` and `OK. drop everything
+  and fix login` qualify, while `Urgent the login is broken` (no separator) and `switch to the feature branch` do not; the strict rule
+  does not need the older detector to hold, so a phrase after a first sentence counts. It must not be a slash command or a question (the
+  prompt does not end with `?`), hold no fenced code, or be a paste of more than 3 non-empty lines or 2000 characters, and the session
+  gets at most one child every 10 minutes. It also needs a session id and an
   attached item that is **active**, fewer than three ancestors, and `CLAUDE_HR_ENGINEERING__AUTO_CHILD` not `0` (config key
   `engineering.auto_child`, default on; the hooks read the environment only). Then the hook opens a linked child instead of only asking
   for one: ID `AUTO-<8 hex>`, one generic criterion (`The urgent request is resolved and checked (opened from a typed priority
   switch)`), the parent paused with its next action kept and a checkpoint, and the session attached to the child in the same transaction.
   The child's **objective is the fixed label `auto-opened: priority switch`**, never the prompt text, so the prompt reaches neither
-  `state.json`, CURRENT.md nor the GitHub issue (the prompt is only hashed into the child ID); `eng work revise` changes the criteria, not the
-  objective, so the label stays. The injected line names the child, says how to refine it (`eng work revise CHILD`) and to resume the
-  parent. The same request again in a session gives one child. Every other match of the detector keeps the checkpoint and the one line
+  `state.json`, CURRENT.md nor the GitHub issue; `eng work revise` changes the criteria, not the objective, so the label stays. The ID is
+  `AUTO-` and 8 hex digits of a **keyed** hash of the first line of the prompt: the key is a random secret that the ledger keeps in its
+  meta table (`auto_child_key`) and that no export, `state.json`, CURRENT.md or GitHub text ever carries, so a published ID cannot confirm
+  a guessed prompt. The same text in one ledger gives the same child (the same request again finds it and opens nothing); another ledger
+  gives another ID. The injected line names the child, says how to refine it (`eng work revise CHILD`) and says that the parent is
+  resumed automatically with its next action kept when the child is finished or cancelled; it does not name `eng resume`. Every other match of the detector keeps the checkpoint and the one line
   that asks the lead to run `eng work interrupt ITEM CHILD`; with `AUTO_CHILD=0` every switch is handled that way. While the child is open,
   PreCompact, Interrupt and Stop act on the child. **Hand-back:** when the child is finished (`locally_checked`) or cancelled its sessions go
   back to the parent. When the child was auto-opened and only it paused the parent, the parent is resumed automatically with its kept next
-  action (a `resumed` event and a revision; this runs in `eng work finish` and `eng work cancel`, never in a hook, with a git snapshot
-  inside that command). A parent that a person paused with `eng work interrupt` stays paused, and `eng work finish` and `eng work cancel`
-  print `P is still paused: claude-hr-ctl eng resume P --note T --next T`. The single generic criterion has no check until the model runs
+  action (a `resumed` event and a revision; this runs in `eng work finish` and `eng work cancel` after the commit of the finish or cancel,
+  never in a hook, with a git snapshot outside the write lock; when the automatic resume fails the finish or cancel still stands, the
+  parent stays paused and the command prints the resume command). A parent that a person paused with `eng work interrupt` stays paused, and
+  `eng work finish` and `eng work cancel` print `P is still paused: claude-hr-ctl eng resume P --note T --next T`. The single generic criterion has no check until the model runs
   `eng work revise CHILD`; a Stop claim on it is blocked with `CRITERION_NO_CHECK` (intended). A prompt that starts a sentence with
-  `Urgent ...` or `Hotfix ...` in ordinary prose can still match (`Urgent care is a field name.`): the cooldown, the question rule and the
+  `Urgent ...` or `Hotfix ...` in ordinary prose can still match (`Urgent bug reports are triaged weekly.`): the cooldown, the question rule and the
   paste rule limit the damage, and `eng work cancel CHILD` puts the parent back. The SessionStart `Assumptions:` line shows those of the
   newest interruption only until its parent is resumed; a resume without `--assumption` ends them.
   `eng work interrupt PARENT CHILD ... [--assumption T]` and `eng resume ID --note T --next T [--assumption T]` take a repeatable
@@ -751,8 +809,9 @@ holds IDs, paths, states and notes cut to 400 characters, never raw issue or PR 
 * **The pending attach.** `eng work interrupt` and `eng resume ID` (the pick, on an open leaf of this worktree with no open child; with
   or without `--note`) leave a small JSON note, `eng-pending/<hash of clone and worktree>.json` in claude-hr's state folder (30
   minutes, one per clone and worktree, read with a 4096-byte cap, links refused); the next hook of that work tree attaches its session to
-  the item, and the note is deleted only after the attach was written (a busy ledger leaves it for the next hook; an unusable note, such as
-  one that is stale, malformed or names a closed or foreign item, is deleted at once). If the state folder cannot be written the commands still
+  the item. The hook claims the note first by renaming it to `<note>.claimed` (only one hook can), deletes it after the attach was
+  committed and gives it back when the attach fails (a busy ledger loses nothing); an unusable note, such as one that is stale, malformed
+  or names a closed or foreign item, is deleted at once. If the state folder cannot be written the commands still
   succeed and the pick is simply not remembered. **Limit:** the CLI has no session id, so the pick of `eng resume ID` (and the child of `eng
   work interrupt`) attaches the first session whose hook runs in that work tree within 30 minutes; if you work in the same tree from two
   sessions at once, the other session may take it, and `eng resume ID` run again fixes that. `eng resume ID` without `--note` therefore
@@ -768,7 +827,9 @@ holds IDs, paths, states and notes cut to 400 characters, never raw issue or PR 
   heuristic on words and length, so a long one-line edit request can still trigger it (the cost is one line of context, once per session); a short question or edit does not.
   An ordinary prompt (a nudge, a correction, or neither) runs no git: the hook reads the ledger file directly and never creates one. In a
   work tree with no ledger the once-per-session mark of this line is a small marker file `eng-nudge/<hash of the session>` in claude-hr's
-  state folder (0 bytes, never pruned); the correction line needs an open item, so it stays silent with no ledger.
+  state folder (0 bytes, never pruned); the correction line needs an open item, so it stays silent with no ledger. The "no active work
+  item" line comes only when the ledger is **proven absent** (the git directory read without git and no ledger file there): in a
+  submodule, or in any layout the hook cannot read without git, it stays silent rather than claim there is no item.
 * **Capture nudges (0.7.1).** One `systemMessage` line, no model call and no git, at most once an hour per session, suggesting
   `/hr-engineering:eng-lesson` with the evidence reference (`WORK revision N`, or `ID check #SEQ`): after a correction phrase in the
   first 600 characters of a prompt (`no,` at the start or after a sentence, `wrong`, `that's not what`, `you forgot`, `still failing` or
@@ -1030,5 +1091,9 @@ These hold wherever the code touches them, and each has a test.
   `lesson curate ... --seal-legacy`, `bind check ... --pin-account` (the last two as globs, so the order of the flags does not matter),
   `tidy apply`, `review record`, `pilot apply`, `pilot rollback`, `check record` (each also as `claude-hr ctl`), and, since 0.7.1, Edit and
   Write of `**/.claude/hr-eng.toml` and `**/.claude/hr/lessons/**` (not `docs/lessons/` of a tracked project: a diff in a pull request
-  reviews it). `eng sync push`, `replay`, `discover` and `resolve` have no such rule: `[github] write = false` is the switch for them.
+  reviews it). The rules match the command line as typed (`claude-hr-ctl eng ...` or `claude-hr ctl eng ...`), and the `eng` parsers
+  accept no abbreviated flag (`bind check --pin` and `lesson curate --seal` are usage errors, exit 2, so an abbreviation cannot slip past a
+  rule that names `--pin-account` or `--seal-legacy`); another spelling of the same command, such as an absolute path to the executable,
+  a doubled space or a global option before `eng`, is not matched by any rule (a documented limit). No test keeps this list in step with
+  `baseline.py`. `eng sync push`, `replay`, `discover` and `resolve` have no such rule: `[github] write = false` is the switch for them.
 - The test seam `CLAUDE_HR_ENG_FIXTURE_REMOTE` is honoured only for a file in the system temp folder.

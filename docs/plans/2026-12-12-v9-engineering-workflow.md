@@ -158,7 +158,7 @@ any VM rollout are not.
   nights; the cause is unknown and the wait was not changed).
 
 ## Next action
-Release 0.7.1 is built; next is review, CI and the owner's go to merge and tag (work item R071). Then: L1 to L7 need a live worker
+Release 0.7.1 is built and reviewed; next is the final suite, CI and the owner's go to merge and tag (work item R071). Then: L1 to L7 need a live worker
 (what each needs is in [docs/QUALIFICATION.md](../QUALIFICATION.md)); each release reaches a worker only through a new pilot package
 (workers do not follow tags); the Headroom start-up stall has no known cause (since 0.5.1 the update report names the stage that failed).
 

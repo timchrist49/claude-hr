@@ -303,7 +303,9 @@ is part of the one setup and the first session in a git work tree enrols it priv
   specialist only with a stored qualification. Every Agent or Task call is judged: the Fable authorization always, and `max_parallel`,
   `max_escalations`, `[providers] allow` and `[tools] deny` for agents outside the plugin only when the project set them itself (a value equal
   to the packaged default counts as not set). An explicit urgent request ("urgent", "hotfix", "drop everything", "production is down") opens
-  a linked child item by itself (`CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` turns that off); its objective is a fixed label, never your text.
+  a linked child item by itself, only for those phrases at the start of a short prompt that is not a question (for example `Urgent: ...`, not
+  `Urgent the login ...`; at most one child per session every 10 minutes; `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` turns that off). Its
+  objective is a fixed label, never your text, and when it is finished or cancelled its parent is resumed automatically.
   CI, required checks, release and deployment are separate stages (`eng delivery show`), CI is never stored in a tracked
   file, and `eng bind check` prints what is enforced and what is only advice. Only GitHub writes pin and check the `gh` account. The details are in [ENGINEERING.md](docs/ENGINEERING.md),
   the decisions in [0002 to 0006](docs/decisions/), and what was checked and what was not in [QUALIFICATION.md](docs/QUALIFICATION.md).
@@ -338,12 +340,16 @@ skill `claude-migrate` (`/hr-core:claude-migrate OWNER/NAME`); without the skill
   the old machine (found through its registry, `state/eng-worktrees.json`; the folder must still exist and still carry claude-hr's exclude
   block) travel too, **by default and client clones included**, below `state/engineering/` of the export; `--no-engineering` leaves them out. The
   export summary lists each work tree (name, cleaned origin, file count) before you confirm. They go through the same secret scan and size
-  caps as the rest. The import plan lists each one with the local clone it would go to: the registered clone with the same `origin`, or the
-  folder you name with `--engineering-map SLUG=PATH` (the plan prints the slug; several clones or exports for one origin are never guessed); a clone
-  that is not found is skipped with `no local clone found for NAME: clone it and enroll it ...` and the way to name it. `--apply` writes only into
-  a git work tree after git confirms that the private paths are ignored, never overwrites an existing file (a differing one stays; the incoming
-  copy goes to the review folder; the exception is an unedited enrollment stub, such as the empty `CURRENT.md` a new clone wrote for itself, which
-  the incoming file replaces) and never touches a tracked file; afterwards run `claude-hr-ctl eng handoff write` in the clone. The new machine needs
+  caps as the rest. Every work tree has its own slug, which does not change when another clone appears. The import plan lists each one with the
+  local clone it would go to: the registered clone with the same `origin` (an export without an origin goes only to a registered clone that has
+  no origin either), or the folder you name with `--engineering-map SLUG=PATH` (the plan prints the slug; several clones or exports for one
+  origin are never guessed); a clone that is not found is skipped with `no local clone found for NAME: clone it and enroll it ...` and the way
+  to name it. `--apply` writes only into a git work tree after git confirms that the private paths are ignored, never overwrites an existing
+  file (a differing one stays; the incoming copy goes to the review folder; the exception is an unedited enrollment stub, such as the empty
+  `CURRENT.md` a new clone wrote for itself, which the incoming file replaces unless it changed meanwhile) and never touches a tracked file.
+  `.claude/hr-eng.toml` is never written over an existing file, not even an unedited one: the import prints the command that copies it from the
+  review folder once you have read it. Afterwards open a claude-hr session in the clone (it rebuilds the ledger from the carried `state.json`) or
+  run `claude-hr-ctl eng recover` there. The new machine needs
   claude-hr 0.7.1 or newer (an older importer drops the plans without a word). Not carried: the ledger (`eng recover` rebuilds it from the carried
   handoff `state.json`) and any `.claude/hr` that claude-hr did not create.
 - **Not moved:** session transcripts, background jobs, logins and credentials, logs, and any file that matches a secret pattern (withheld and listed by pattern name). `REPOS.md` does not list the private plans, because it reads `git status`, which does not show excluded files.

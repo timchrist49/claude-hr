@@ -113,6 +113,10 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   and the real path stays inside the repository; temporary files are created fresh (`mkstemp` or exclusive create), never at a name a
   repository could have committed as a link. Layout folders cannot be `.claude`, `.git` or contain wildcards (the one exception is `.claude/hr` and what is below it, the layout of a private project). The evidence ignore
   list can hide only Markdown files and `state.json` below a layout folder: code is always part of the fingerprint.
+- **What you type.** No prompt text is stored. The hooks keep no payload text of `Interrupt`, `PreCompact`, `SessionEnd` and `Stop`, and the
+  SessionEnd reason only when it is one of Claude Code's own. An explicit urgent request opens a child item (0.7.1) whose objective is the fixed
+  label `auto-opened: priority switch`, so the prompt reaches neither `state.json`, CURRENT.md nor a GitHub issue; the child's ID is `AUTO-`
+  and 8 hex digits of a hash keyed with a random secret that the ledger keeps and no export carries, so an ID cannot confirm a guessed prompt.
 - **Folder tidy** moves tracked, unprotected, link-free files only (never `.claude/`, `.github/`, the entry file, the handoff, the
   recipe, `hr-eng.toml`, CODEOWNERS), through a map whose whole content is hash-approved by a person, with the trusted build as the
   rollback trigger; undo recomputes what to restore from the journal and refuses anything it did not move.
@@ -123,7 +127,8 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   The test seam `CLAUDE_HR_ENG_FIXTURE_REMOTE` (a JSON file instead of `gh`) is honoured only for a file in the system temp folder and
   says so on stderr every time. Only GitHub **writes** (`sync push`, `replay`, `resolve`, `discover`, after the `[github] write` check)
   pin and check the `gh` account: the first write that can read it pins it (trust on first use, one line on stderr, before the write
-  runs), and with a pin a write refuses with `BINDING_MISMATCH` when `gh` is signed in as another account or cannot say which; the way out is
+  runs), and with a pin a write refuses with `BINDING_MISMATCH` when `gh` is signed in as another account and with `ACCOUNT_UNREADABLE`
+  when `gh` cannot say which (nothing is written and nothing is queued, also offline); the way out is `gh auth status` and a retry, or
   `bind check --pin-account`, which asks first. `sync status`, `pull` and `ci` never pin, check or start `gh` for this, and a plain `bind check`
   only reads the pin. The record is found through one repository label, `claude-hr-work`, which the tool creates (dropped without a
   word when the token may not create labels). Release and deploy facts come only through the item's own pull request.
@@ -134,7 +139,10 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
 - **Self-approval.** The baseline's `ask` rules stop a broad `Bash(claude-hr-ctl *)` allow rule from pre-approving `eng lesson
   promote`, `lesson trial` (0.7.1), `lesson share`, `lesson specialist activate`, `tidy apply`, `review record`, `pilot apply`, `pilot rollback` and
   `check record`, and, since 0.7.1, `lesson specialist qualify`, `lesson curate ... --seal-legacy` and `bind check ... --pin-account` (the
-  last two as globs, so the order of the flags does not matter; a plain `lesson curate` is read-only and has no rule), and they ask before
+  last two as globs, so the order of the flags does not matter; a plain `lesson curate` is read-only and has no rule; the rules match the
+  command line as typed, and the `eng` parsers accept no abbreviated flag, so `--pin` and `--seal` are usage errors; another spelling of
+  the same command, such as an absolute path to the executable, a doubled space or an option before `eng`, is not matched by any rule),
+  and they ask before
   Claude edits or writes `.claude/hr-eng.toml` (the boundary: `[providers]`, `[tools]`, budgets, Fable, `[github]`) and
   `.claude/hr/lessons/**`. There is **no** rule for `docs/lessons/**`: the baseline applies to every project on the machine, and a tracked
   lesson is reviewed as a diff in a pull request; a tracked project whose `[layout]` moved its lessons folder is not covered either. Only
@@ -142,7 +150,10 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   reviewer, plan-reviewer or architect dispatch was observed after the item last opened, revised or resumed, or when the person gave
   `--independent-evidence`, otherwise it is stored as `self_approved` and clears nothing. A lesson is approved only with its own promotion
   record (who, when, trials and a SHA-256 of its content): the digest is a consistency check, not a signature, and whoever can both edit the
-  file and recompute the digest can forge it, so the permission prompt on those edits is what protects it. A lesson approved under 0.7.0
+  file and recompute the digest can forge it, so the permission prompt on those edits is what protects it (and that does not cover Bash
+  writes or a tracked `docs/lessons` store). A lesson with no record is read as approved only with a 0.7.0 `promoted by` Log line **and**
+  a Trials history that passes the promotion gate; those trial lines are plain text in the same file, so the gate stops accidental or naive
+  hand approval, not an editor who also forges them. A lesson approved under 0.7.0
   has no digest: until a person seals it with `lesson curate --seal-legacy`, its approval is only as strong as its Log line and trials, and
   it is listed as `approved under 0.7.0, not sealed`. A specialist is activated only
   from a stored qualification, which the person who ran the cases reports (self-reported, not a signature); activation re-validates the whole
@@ -195,10 +206,15 @@ nothing is scheduled, and the repository is never guessed. The procedure is in [
   file count) before the confirmation, so the person sees which plans go, and `--no-engineering` leaves them all out. The registry keeps `origin`
   with credentials, query and fragment removed. `migrate import` writes the plans only into a git work tree that claude-hr enrolled or the person
   named with `--engineering-map`, only after git confirms that the private paths are ignored (it refuses when git cannot confirm, or tracks files
-  there), never through a link, and refuses a malformed index, a slug that is not 12 lowercase hex digits and any path that is absolute, has `..`,
-  a drive letter, a backslash or `.git`, or is not `.claude/hr-eng.toml` or below `.claude/hr/`, before it writes anything. It creates a new file
-  exclusively and never overwrites an existing one: a differing file stays and the incoming copy goes to the review folder. The exception is an
-  unedited enrollment stub (the default `hr-eng.toml`, an empty `CURRENT.md`, the README templates), which the incoming file replaces. Imported
+  there), never through a link, and refuses a malformed index, a slug that is not 12 lowercase hex digits (or those, `-` and 4 to 8 hex digits) and any
+  path that is absolute, has `..`, a drive letter, a backslash or `.git`, or is not `.claude/hr-eng.toml` or below `.claude/hr/`, before it writes
+  anything. It creates a new file exclusively and never overwrites an existing one: a differing file stays and the incoming copy goes to the
+  review folder. `.claude/hr-eng.toml`, which holds the project's boundary (providers, denied tools, GitHub repository, budgets), is **never**
+  written over an existing file, not even an unedited stub: the import prints the command that copies it from the review folder once the person
+  has read it. The one exception is an unedited enrollment stub that is not that file (an empty `CURRENT.md`, the README templates), which the
+  incoming file replaces as a compare-and-swap: the stub is read again just before the replace, and a file that changed meanwhile is kept. An
+  export without an origin is imported only into a clone that has no origin either, or the folder the person names, and two exports are never
+  guessed into one clone. Imported
   plans are text that Claude later reads as project data (the hooks label it so): import only a repository you made yourself, as for the rest of
   `migrate`. Proposals in `lessons/proposals/` travel as transport; no review path carries them to the owner in a private project.
   An importer older than 0.7.1 drops the plans without a word.
