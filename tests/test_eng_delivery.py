@@ -21,7 +21,7 @@ import pytest
 from eng_helpers import commit_all, git, make_repo, write
 
 from claude_hr import procutil
-from claude_hr.eng import cli, project
+from claude_hr.eng import cli, project, sync
 from claude_hr.eng.errors import EngError
 from claude_hr.eng.ledger import Ledger
 from claude_hr.eng.remote import FixtureRemote, GhRemote
@@ -876,12 +876,96 @@ def test_an_unknown_ci_of_a_new_commit_replaces_the_success_of_the_old_one(eng, 
     assert stored(top, "ci")["state"] == "success"
 
 
+# ---- fix round 3: the item's own pull request, and nothing about another commit ------------------------------------------------
+
+
+def test_the_only_item_finds_the_pull_request_of_the_checked_out_branch_without_a_link(
+    eng, gh, tmp_path
+):
+    """R3-FEF-2: a pull request opened with `gh pr create` is found when this is the only open item here; the checks are
+    those of the pull request's base."""
+    top = enrolled(tmp_path, branch="feat/x")
+    sha = head(top)
+    gh.add_pr("feat/x", sha, base="develop")
+    gh.protection = ["build"]
+    gh.run_ok(sha, "build")
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    merge = stored(top, "merge")
+    assert merge["state"] == "open" and merge["ref"] == "#101"
+    assert json.loads(run.out)["required_checks"] == ["build"]
+    assert any("branches/develop/protection" in " ".join(c) for c in gh.calls)
+
+
+def test_a_second_open_item_does_not_take_the_pull_request_of_the_branch(eng, gh, tmp_path):
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top))
+    with Ledger.open(top) as led:
+        led.new_work("A2", "Second item", ["more"])
+    assert eng(top, "ci").code == 0
+    with Ledger.open(top) as led:
+        assert (
+            led.delivery("A1")["merge"]["state"] == "none"
+        )  # no recorded branch, two items: no guess
+
+
+def test_ci_of_this_commit_is_not_stored_for_an_item_whose_pull_request_is_at_another_commit(
+    eng, gh, tmp_path
+):
+    """R3-FEF-3: item B's own pull request is at another commit: its candidate and ci are kept, not replaced by HEAD's."""
+    top = enrolled(tmp_path, required=("build",), branch="feat/x")
+    sha = head(top)
+    other = "b" * 40
+    pr_b = gh.add_pr("other-branch", other)["number"]
+    with Ledger.open(top) as led:
+        led.link("A1", branch="feat/x")
+        led.new_work("B1", "Other item", ["done"])
+        led.save_sync_link("B1", pr=pr_b)
+        led.set_delivery("B1", "ci", "success", ref=other, source="github")
+        led.set_delivery("B1", "candidate", "recorded", ref=other, source="github")
+    gh.add_pr("feat/x", sha)
+    gh.run_ok(sha, "build", "failure")
+    run = eng(top, "ci")
+    assert run.code == 1 and "B1: not this commit" in run.out, run.out
+    with Ledger.open(top) as led:
+        b, a = led.delivery("B1"), led.delivery("A1")
+    assert b["ci"]["state"] == "success" and b["ci"]["ref"] == other
+    assert b["candidate"]["ref"] == other and "merge" not in b
+    assert a["ci"]["state"] == "failure" and a["ci"]["ref"] == sha
+
+
+def test_an_offline_ci_keeps_the_merge_state_of_an_item_whose_pull_request_it_cannot_read(
+    eng, gh, tmp_path
+):
+    """Missed (r2-aef 1): GitHub unreachable is not `no pull request`."""
+    top, feat, _merged = delivered(tmp_path, gh, tag=None)
+    pr_number = next(iter(gh.prs))
+    with Ledger.open(top) as led:
+        led.save_sync_link("A1", pr=pr_number)
+    assert eng(top, "ci").code == 0 and stored(top, "merge")["state"] == "merged"
+
+    def unreachable(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 1, "", "could not resolve host")
+
+    gh_runs = procutil.run
+    procutil.run = unreachable
+    try:
+        run = eng(top, "ci")
+    finally:
+        procutil.run = gh_runs
+    assert run.code == 0 and "A1: not this commit" in run.out, run.out
+    assert (
+        stored(top, "merge")["state"] == "merged" and stored(top, "merge")["ref"] == f"#{pr_number}"
+    )
+
+
 # ---- S6: required-check names are plain text ---------------------------------------------------------------------------------
 
 
-def test_required_check_names_from_protection_are_plain_text_or_dropped_and_counted(
+def test_required_check_names_from_protection_are_all_judged_and_only_the_display_is_made_safe(
     eng, gh, tmp_path
 ):
+    """R3-FEF-1 / SEC-R6: no name is dropped, so a name that is not plain ASCII cannot hide a failing or missing check."""
     top = enrolled(tmp_path)
     gh.protection = [
         "build (ubuntu-latest, 3.12)",
@@ -890,13 +974,44 @@ def test_required_check_names_from_protection_are_plain_text_or_dropped_and_coun
         "ok_name",
     ]
     gh.run_ok(head(top), "ok_name")
+    gh.run_ok(head(top), "build (ubuntu-latest, 3.12)")
     run = eng(top, "ci", "--json")
     report = json.loads(run.out)
-    assert report["required_checks"] == ["build (ubuntu-latest, 3.12)", "ok_name"]
-    assert report["required_dropped"] == 2
+    assert report["required_checks"] == [  # printed escaped, judged exactly
+        "build (ubuntu-latest, 3.12)",
+        "evilname",  # the bidi override is dropped from what is shown
+        "ok_name",
+        "x [2J",
+    ]
+    assert report["required_dropped"] == 0
+    assert report["delivery"]["ci"]["state"] == "pending"  # the two unusual names have not reported
     assert "\x1b" not in run.out and chr(0x202E) not in run.out
     text = eng(top, "ci")
-    assert "\x1b" not in text.out and "2 name(s) ignored" in text.out
+    assert "\x1b" not in text.out and chr(0x202E) not in text.out and "ignored" not in text.out
+
+
+@pytest.mark.parametrize(
+    "bad_name", ["Build & test", "Build \U0001f680 test", "build – linux", "m" + "x" * 120]
+)
+def test_a_required_check_with_an_unusual_name_that_fails_or_is_missing_never_gives_success(
+    eng, gh, tmp_path, bad_name
+):
+    top = enrolled(tmp_path)
+    gh.protection = ["lint", bad_name]
+    gh.run_ok(head(top), "lint")
+    missing = json.loads(eng(top, "ci", "--json").out)
+    assert missing["delivery"]["ci"]["state"] == "pending"
+    assert missing["required_checks"] == [
+        sync._safe_name(n, 200) for n in sorted(["lint", bad_name])
+    ]
+    gh.run_ok(head(top), bad_name, "failure")
+    run = eng(top, "ci", "--json")
+    ci = json.loads(run.out)["delivery"]["ci"]
+    assert run.code == 1 and ci["state"] == "failure", ci
+    assert "\x1b" not in run.out and all(ord(c) < 128 for c in ci["detail"])
+    assert stored(top, "ci")["state"] == "failure"
+    gh.check_runs[head(top)][-1].update(conclusion="success")
+    assert json.loads(eng(top, "ci", "--json").out)["delivery"]["ci"]["state"] == "success"
 
 
 # ---- C-M2: milestone and the write switch ------------------------------------------------------------------------------------
@@ -977,6 +1092,17 @@ def test_github_keys_round_trip_and_default_to_the_old_behaviour():
     assert again.github_write is False
 
 
+def test_a_configuration_that_0_7_0_accepted_still_loads():
+    """SEC-R7: '&', '#', '=', an en dash and a long matrix name are valid check names (compared exactly)."""
+    names = ["Lint & Test", "a#b=c", "build – linux", "m" + "x" * 150]
+    cfg = project.project_from_dict(
+        __import__("tomllib").loads(
+            f'[github]\nrepo = "{REPO}"\nrequired_checks = {json.dumps(names)}\n'
+        )
+    )
+    assert cfg.github_required_checks == tuple(names)
+
+
 @pytest.mark.parametrize(
     "table",
     [
@@ -987,7 +1113,7 @@ def test_github_keys_round_trip_and_default_to_the_old_behaviour():
         'required_checks = ["a\\u009b2J"]',  # a C1 control (8-bit CSI)
         'required_checks = ["a\\u202eb"]',  # a bidi override
         'required_checks = ["\\u00e9-check"]',  # not plain ASCII
-        'required_checks = ["' + "x" * 101 + '"]',
+        'required_checks = ["' + "x" * 201 + '"]',
         "required_checks = [" + ", ".join(f'"c{i}"' for i in range(65)) + "]",
         'write = "yes"',
         "write = 1",

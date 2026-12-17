@@ -767,8 +767,26 @@ STRICT_YES = [
     "emergency: the export deletes customer rows",
     "OK, fine. Urgent: the export is corrupt",
     "switch to the billing bug now",
+    "Drop everything now, the login page is down",
+    "Drop everything: the export is corrupt",
+    "urgent fix needed on the login page",
+    "Urgent bug in the export",
+    "Urgent, the export is corrupt",
+    "Switch to the tests right now",
+]
+# an explicit request after a first sentence is strict too, although priority_switch only reads the start of a prompt
+STRICT_YES_LATE = [
+    "OK. drop everything and fix login",
+    "Fine. Stop what you're doing, the login page is broken",
+    "OK. switch to the billing bug now",
 ]
 STRICT_NO = [
+    "Drop everything after the first comma in the parser",
+    "Set ticket.urgent to false by default",
+    "sort them, e.g. urgent ones first",
+    "Add a priority enum with:\nurgent\nnormal",
+    "Urgent care is a field name.",
+    "Switch to pnpm now that yarn is gone",
     "is this urgent?",
     "the urgent fix we did earlier broke X",
     "explain what a hotfix is",
@@ -794,6 +812,11 @@ def test_strict_switches_are_explicit_urgent_requests(text):
     assert H.strict_priority_switch(text) and H.priority_switch(text)
 
 
+@pytest.mark.parametrize("text", STRICT_YES_LATE)
+def test_an_explicit_request_after_a_first_sentence_is_a_strict_switch(text):
+    assert H.strict_priority_switch(text)
+
+
 @pytest.mark.parametrize("text", STRICT_NO)
 def test_ordinary_prompts_are_not_strict_switches(text):
     assert not H.strict_priority_switch(text)
@@ -811,6 +834,12 @@ def test_a_false_positive_of_the_detector_keeps_the_item_active_and_opens_no_chi
         "add an emergency contact field",
         "the urgent fix we did earlier broke the export",
         "ERROR a\nERROR b\nERROR c\nurgent: disk full\n",
+        "Drop everything after the first comma in the parser",
+        "Set ticket.urgent to false by default",
+        "sort them, e.g. urgent ones first",
+        "Add a priority enum with:\nurgent\nnormal",
+        "Urgent care is a field name.",
+        "Switch to pnpm now that yarn is gone",
     ):
         out = prompt(top, text)
         assert out is None or "auto-opened" not in line_of(out), text
@@ -976,3 +1005,154 @@ def test_a_resume_without_assumptions_ends_the_assumptions_of_the_interruption(t
         led.mark_locally_checked("HOT", "fp")
         led.resume("W", note="back", next_step="go on")
     assert "Assumptions" not in start(top, "s2")
+
+
+# ---- fix round 3 (f3): strict rule, child line, no-ledger line, auto-resume, cooldown, ID key, pending claim ----------------
+
+
+def test_an_explicit_request_after_a_first_sentence_opens_a_child(tmp_path):
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    assert "is paused" in line_of(prompt(top, "OK. drop everything and fix login"))
+    assert len(children(top)) == 1
+
+
+def test_the_child_line_says_the_parent_is_resumed_by_itself_and_that_is_true(tmp_path):
+    """FC-R2: no `eng resume PARENT` in the line (it is refused once the finish has resumed the parent)."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    text = line_of(prompt(top, URGENT))
+    assert "eng resume" not in text and "resumed automatically" in text
+    (child,) = children(top)
+    with Ledger.open(top) as led:
+        led.mark_locally_checked(child["id"], "fp")
+        assert led.get("W")["state"] == "active"
+        with pytest.raises(EngError):  # the command the old line asked for
+            led.resume("W", note="T", next_step="T")
+    skill = Path(__file__).parent.parent / "plugins/hr-engineering/skills/eng-checkpoint/SKILL.md"
+    assert "do not run `eng resume`" in skill.read_text(encoding="utf-8")
+
+
+def test_a_prompt_does_not_claim_there_is_no_item_when_the_layout_cannot_be_read_without_git(
+    tmp_path, monkeypatch
+):
+    """FC-R4: a submodule or a relative worktree has an open item that only git finds; only a proven absence nudges."""
+    top = work_repo(tmp_path)
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    assert prompt(top, SUBSTANTIAL[0], session="s9") is None
+    monkeypatch.undo()
+
+
+def test_the_cooldown_write_failing_still_names_the_child_that_was_opened(tmp_path, monkeypatch):
+    """FC-R6: the interrupt has committed; a busy ledger for the cooldown row must not send the model back to interrupt."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    real = Ledger.set_meta
+
+    def flaky(self, key, value):
+        if key.startswith("autochild:"):
+            raise EngError("ledger busy", code="busy")
+        return real(self, key, value)
+
+    monkeypatch.setattr(Ledger, "set_meta", flaky)
+    text = line_of(prompt(top, URGENT))
+    assert "auto-opened" in text and "eng work interrupt" not in text
+    (child,) = children(top)
+    assert current_item(top, "s1") == child["id"]
+
+
+def test_the_automatic_resume_runs_after_the_commit_and_a_failure_leaves_no_half_resume(
+    tmp_path, monkeypatch
+):
+    """FC-R5: the snapshot is taken outside the write lock; a resume that raises leaves the child settled and the parent
+    paused exactly as before (never a revision without a report), and cancel still succeeds."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    prompt(top, URGENT)
+    (child,) = children(top)
+    depths: list[int] = []
+    real = Ledger._fresh_snapshot
+
+    def spy(self, *a, **k):
+        depths.append(self._depth)
+        return real(self, *a, **k)
+
+    with Ledger.open(top) as led:
+        with monkeypatch.context() as m:
+            m.setattr(Ledger, "_fresh_snapshot", spy)
+            led.cancel(child["id"], note="not needed")
+        assert depths == [0]  # no transaction (no write lock) while git is read
+        assert led.get("W")["state"] == "active"
+        assert [e["kind"] for e in led.events("W", limit=50)].count("resumed") == 1
+    # a second child, and a resume that fails half way
+    with Ledger.open(top) as led:
+        led.set_meta("autochild:s1", "0")
+    prompt(top, "urgent: the nightly export is corrupt, look at it now")
+    (second,) = [c for c in children(top) if c["state"] == "active"]
+    with Ledger.open(top) as led:
+        revision = led.get("W")["revision"]
+
+        def broken(self, *a, **k):
+            raise OSError("disk trouble")
+
+        with monkeypatch.context() as m:
+            m.setattr(Ledger, "resume", broken)
+            led.cancel(second["id"], note="not needed")  # does not raise
+        assert led.get(second["id"])["state"] == "cancelled"
+        assert led.get("W")["state"] == "paused" and led.get("W")["revision"] == revision
+
+
+def test_the_auto_child_id_is_keyed_so_it_cannot_confirm_a_guessed_prompt(tmp_path):
+    """SEC2-C-1: AUTO-<hash of the line> is no oracle: another ledger gives another ID, one ledger the same one."""
+    ids = []
+    for name in ("a", "b"):
+        top = work_repo(tmp_path / name)
+        start(top, "s1")
+        prompt(top, URGENT)
+        ids.append(children(top)[0]["id"])
+    assert ids[0] != ids[1]
+    plain = hashlib.sha256(" ".join(URGENT.lower().split()).encode()).hexdigest()[:8]
+    assert all(i != "AUTO-" + plain for i in ids)
+    with Ledger.open(top) as led:  # the key never leaves the ledger file
+        assert led.get_meta("auto_child_key") not in ("", None)
+        assert led.get_meta("auto_child_key") not in json.dumps(S.export_state(led))
+
+
+def test_a_pending_note_is_claimed_before_the_attach_so_two_hooks_cannot_both_take_it(
+    tmp_path, monkeypatch
+):
+    """SEC2-C-2: a second hook that runs between the commit of the first and its cleanup finds no note."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as first, Ledger.open(top) as second:
+        path = pending_path(first.common, first.tree_label)
+        assert first.set_pending_attach("B2") is True
+        took: list[str] = []
+        real_unlink = os.unlink
+
+        def unlink(p, *a, **k):
+            if not took and str(p).startswith(str(path.parent)):
+                took.append(second.take_pending_attach("late"))  # the window after the commit
+            return real_unlink(p, *a, **k)
+
+        monkeypatch.setattr(os, "unlink", unlink)
+        assert first.take_pending_attach("early") == "B2"
+        monkeypatch.undo()
+        assert took == [""]
+        assert [s["session_id"] for s in first.sessions("B2")] == ["early"]
+        assert not path.exists() and not path.with_name(path.name + ".claimed").exists()
+
+
+def test_a_busy_ledger_gives_the_claimed_note_back(tmp_path, monkeypatch):
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        led.set_pending_attach("B2")
+
+        def busy(self):
+            raise EngError("ledger busy", code="busy")
+
+        with monkeypatch.context() as m:
+            m.setattr(Ledger, "tx", busy)
+            with pytest.raises(EngError):
+                led.take_pending_attach("x")
+        assert path.is_file() and not path.with_name(path.name + ".claimed").exists()
