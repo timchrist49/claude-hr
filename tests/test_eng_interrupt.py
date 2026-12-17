@@ -766,6 +766,7 @@ STRICT_YES = [
     "Stop what you're doing, the login page is broken",
     "emergency: the export deletes customer rows",
     "Urgent: the export is corrupt",
+    "urgent: C:\\Users\\someone\\app\\login.py crashes on start",
     "switch to the billing bug now",
     "Drop everything now, the login page is down",
     "Drop everything: the export is corrupt",
@@ -1166,7 +1167,7 @@ def test_a_pending_note_is_claimed_before_the_attach_so_two_hooks_cannot_both_ta
         monkeypatch.undo()
         assert took == [""]
         assert [s["session_id"] for s in first.sessions("B2")] == ["early"]
-        assert not path.exists() and not path.with_name(path.name + ".claimed").exists()
+        assert not path.exists() and not claims(path)
 
 
 def test_a_busy_ledger_gives_the_claimed_note_back(tmp_path, monkeypatch):
@@ -1182,4 +1183,102 @@ def test_a_busy_ledger_gives_the_claimed_note_back(tmp_path, monkeypatch):
             m.setattr(Ledger, "tx", busy)
             with pytest.raises(EngError):
                 led.take_pending_attach("x")
-        assert path.is_file() and not path.with_name(path.name + ".claimed").exists()
+        assert path.is_file() and not claims(path)
+
+
+# ---- fix round 4 (g3): claim names, the keyed ID, and a layout only git can read ----------------------------------------------
+
+
+def claims(path: Path) -> list[Path]:
+    """The claim files of a pending note (<note>.claimed.<time>-<random>)."""
+    return sorted(path.parent.glob(path.name + ".claimed*"))
+
+
+def test_two_takers_of_pending_notes_never_share_a_claim_file(tmp_path, monkeypatch):
+    """Missed (r3-f3 2): hook A has claimed a note; a new pick is written and hook C claims and takes it before A reads its
+    claim. With one fixed claim name C replaced A's claim and A lost its pick."""
+    import claude_hr.eng.ledger as L
+
+    top = two_items(tmp_path)
+    with Ledger.open(top) as first, Ledger.open(top) as second:
+        path = pending_path(first.common, first.tree_label)
+        assert first.set_pending_attach("A1") is True
+        real, took = L._is_link, []
+
+        def is_link(p):
+            if ".claimed" in str(p) and not took:
+                took.append(1)
+                assert second.set_pending_attach("B2") is True
+                took.append(second.take_pending_attach("late"))
+            return real(p)
+
+        monkeypatch.setattr(L, "_is_link", is_link)
+        assert first.take_pending_attach("early") == "A1"
+        monkeypatch.undo()
+        assert took == [1, "B2"]
+        assert not path.exists() and not claims(path)
+        assert [s["session_id"] for s in first.sessions("A1")] == ["early"]
+        assert [s["session_id"] for s in first.sessions("B2")] == ["late"]
+
+
+def test_the_claim_of_a_crashed_taker_is_put_back_after_a_minute(tmp_path):
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("B2") is True
+        fresh = path.with_name(f"{path.name}.claimed.{int(time.time())}-aaaa")
+        os.replace(path, fresh)  # a taker that is still at work
+        assert led.take_pending_attach("x") == "" and fresh.exists()
+        stale = path.with_name(f"{path.name}.claimed.{int(time.time()) - 120}-bbbb")
+        os.replace(fresh, stale)  # a taker that died after claiming
+        assert led.take_pending_attach("x") == "B2"
+        assert not path.exists() and not claims(path)
+
+
+def test_the_stale_claim_of_a_crashed_taker_yields_to_a_newer_pick(tmp_path):
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("A1") is True
+        stale = path.with_name(f"{path.name}.claimed.{int(time.time()) - 120}-bbbb")
+        os.replace(path, stale)
+        assert led.set_pending_attach("B2") is True
+        assert led.take_pending_attach("x") == "B2"
+        assert not claims(path)
+
+
+def test_two_sessions_that_first_speak_together_agree_on_the_key_of_the_child_ids(
+    tmp_path, monkeypatch
+):
+    """R3-FF3-7: a hook that read no key must not replace the one another hook wrote in between."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    assert "is paused" in line_of(prompt(top, URGENT))
+    with Ledger.open(top) as led:
+        key = led.get_meta("auto_child_key")
+    start(top, "s2")
+    real, blind = Ledger.get_meta, []
+
+    def get_meta(self, k, default=""):
+        if k == "auto_child_key" and not blind:
+            blind.append(1)
+            return ""  # this hook read before the other one wrote
+        return real(self, k, default)
+
+    monkeypatch.setattr(Ledger, "get_meta", get_meta)
+    out = prompt(top, URGENT, session="s2")
+    monkeypatch.undo()
+    assert blind and "already exists" in line_of(out) and len(children(top)) == 1
+    with Ledger.open(top) as led:
+        assert led.get_meta("auto_child_key") == key
+
+
+def test_the_no_item_nudge_is_shown_once_in_a_layout_only_git_can_read(tmp_path, monkeypatch):
+    """R3-FF3-8: a submodule with no ledger: git is asked once per session, and the nudge is not lost."""
+    top = enrolled(tmp_path / "sub")
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    assert "no active work item" in line_of(prompt(top, SUBSTANTIAL[0], session="s9"))
+    assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # once per session
+    # an open item that only git finds: no "no item" claim (see the FC-R4 test above)
+    top2 = work_repo(tmp_path / "other")
+    assert prompt(top2, SUBSTANTIAL[0], session="s8") is None

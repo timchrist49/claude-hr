@@ -154,7 +154,7 @@ _STRICT_ANY_SENTENCE = re.compile(
     r"(?:^|(?<!e\.g)(?<!i\.e)[.!;]\s+|\n)\s*(?:stop what you(?:['’]re| are) doing\b|drop everything\s+and\b)"
 )
 # "urgent:" / "urgent," count with a request after them: not a single word or an enumeration ("urgent, high, low")
-_STRICT_URGENT_SEP = re.compile(r"urgent[ \t]*[:,]\s*(?!\w+\s*[,/|;:=])(\S.*)", re.S)
+_STRICT_URGENT_SEP = re.compile(r"urgent[ \t]*[:,]\s*(?!\w+\s*(?:[,/|;=]|:(?![\\/])))(\S.*)", re.S)
 _BLOCK_LINE = re.compile(
     r"[-*•+]\s|[\w.\-]{1,30}\s*:"
 )  # a list item or "key:" line: the prompt is data, not a request
@@ -471,8 +471,7 @@ def _auto_child(led, item: dict, prompt: str, session_id: str) -> tuple[str, boo
     if not secret:
         import secrets
 
-        led.set_meta(_AUTO_CHILD_KEY, secrets.token_hex(16))
-        secret = led.get_meta(_AUTO_CHILD_KEY)
+        secret = led.ensure_meta(_AUTO_CHILD_KEY, secrets.token_hex(16))
     digest = hashlib.sha256(
         (secret + "\0" + " ".join(line.lower().split())).encode("utf-8")
     ).hexdigest()
@@ -1049,8 +1048,13 @@ def _handle_prompt(payload: dict, env) -> dict | None:
         # a nudge or a capture needs the ledger read, never git (Ledger.open runs three `git rev-parse`) and never a new ledger
         led = _open_without_git(top_dir)
         if led is None:  # "no item" only when the ledger is proven absent
-            if nudge and _ledger_proven_absent(top_dir) and _nudge_once_without_ledger(session_id):
+            where = _ledger_proven_absent(top_dir) if nudge else ""
+            if where == "absent" and _nudge_once_without_ledger(session_id):
                 return _context("UserPromptSubmit", _NUDGE_LINE)
+            if where == "unknown" and _nudge_once_without_ledger(session_id):
+                return _nudge_after_git(
+                    top_dir
+                )  # a layout only git reads: git runs once per session, not per prompt
             return None
         with led:
             _take_pending(led, session_id)
@@ -1213,19 +1217,38 @@ def _linked_git_dirs(current: Path, dot: Path) -> tuple[Path, Path, str] | None:
         return None
 
 
-def _ledger_proven_absent(top_dir: Path) -> bool:
-    """True only when `.git` was resolved without git and the ledger file is not there; every other reason for a missing
-    ledger (an unresolvable layout, a link, a schema mismatch) is not a proof that no item is open."""
+def _ledger_proven_absent(top_dir: Path) -> str:
+    """ "absent" only when `.git` was resolved without git and the ledger file is not there; "unknown" when the layout cannot
+    be read without git (a submodule, a relative worktree path: only git finds the ledger there); "" for every other
+    reason for a missing ledger (a link, a schema mismatch), which is not a proof that no item is open."""
     from .ledger import LEDGER_DIR, LEDGER_FILE, _is_link
 
     try:
         found = _git_dirs_without_git(top_dir)
         if found is None:
-            return False
+            return "unknown"
         folder = found[1] / LEDGER_DIR
-        return not (_is_link(folder) or os.path.lexists(folder / LEDGER_FILE))
+        return "" if _is_link(folder) or os.path.lexists(folder / LEDGER_FILE) else "absent"
     except (OSError, ValueError):
-        return False
+        return "unknown"
+
+
+def _nudge_after_git(top_dir: Path) -> dict | None:
+    """The no-item line for a layout that only git can read: the nudge when git finds no ledger or no open item, nothing
+    when an item is open or anything fails (fail open)."""
+    try:
+        try:
+            led = _open(top_dir)
+        except Exception as exc:  # noqa: BLE001 - only a missing ledger is "no item"; a link, a busy file or a git error is not
+            if getattr(exc, "code", "") == "no-ledger":
+                return _context("UserPromptSubmit", _NUDGE_LINE)
+            return None
+        with led:
+            return (
+                None if led.list_work(states=_OPEN) else _context("UserPromptSubmit", _NUDGE_LINE)
+            )
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _open_without_git(top_dir: Path):
