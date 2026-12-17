@@ -604,7 +604,57 @@ def test_handoff_write_refuses_to_drop_items_a_non_empty_ledger_lacks(tmp_path):
     before = (second / "docs/handoff/state.json").read_bytes()
     run = ctl("eng", "handoff", "write", cwd=second)
     assert run.returncode == 2 and "W1" in run.stderr and "eng recover" in run.stderr
+    assert (
+        "open a claude-hr session" not in run.stderr
+    )  # R4-F2-3: a session does nothing for a non-empty ledger
     assert (second / "docs/handoff/state.json").read_bytes() == before
     assert ctl("eng", "recover", cwd=second).returncode == 0
     assert ctl("eng", "handoff", "write", cwd=second).returncode == 0
+    assert sorted(_listed(second)) == ["W1", "W9"]
+
+
+def _break_state(repo: Path, edit) -> bytes:
+    path = repo / "docs/handoff/state.json"
+    data = json.loads(path.read_text("utf-8"))
+    edit(data)
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("ledger", ["other-work", "empty"])
+def test_handoff_write_names_why_a_state_json_the_ledger_cannot_take_is_rejected(tmp_path, ledger):
+    """R4-F2-4: valid JSON that hydrate rejects: say why, never point to `eng recover` (it fails on the same file)."""
+    from eng_helpers import ctl
+
+    from claude_hr.eng.ledger import Ledger
+
+    _, second = _two_clones(tmp_path)
+    if ledger == "other-work":
+        run = ctl("eng", "work", "new", "W9", "--objective", "o", "--criterion", "c", cwd=second)
+        assert run.returncode == 0, run.stderr
+    else:
+        Ledger.open(second, create=True).close()
+    before = _break_state(second, lambda d: d["work"][0].update(revision="x"))
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 2 and "revision" in run.stderr, run.stderr
+    assert str(second / "docs" / "handoff" / "state.json") in run.stderr.replace("\\\\", "\\")
+    assert "eng recover" not in run.stderr and "open a claude-hr session" not in run.stderr
+    assert (second / "docs/handoff/state.json").read_bytes() == before
+    if ledger == "other-work":  # the dry run left no trace in the ledger
+        kept = json.loads(ctl("eng", "work", "list", "--all", "--json", cwd=second).stdout)
+        assert [w["id"] for w in kept] == ["W9"]
+
+
+def test_one_junk_entry_in_state_json_does_not_block_the_handoff_write(tmp_path):
+    """Missed r3-f2 #5: an entry whose id is no work ID is not a work item the ledger could lack."""
+    from eng_helpers import ctl
+
+    _, second = _two_clones(tmp_path)
+    run = ctl("eng", "work", "new", "W9", "--objective", "o", "--criterion", "c", cwd=second)
+    assert run.returncode == 0, run.stderr
+    run = ctl("eng", "recover", cwd=second)
+    assert run.returncode == 0, run.stderr
+    _break_state(second, lambda d: d["work"].append({"id": "no good/id"}))
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 0, run.stderr
     assert sorted(_listed(second)) == ["W1", "W9"]
