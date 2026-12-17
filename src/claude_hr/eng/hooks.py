@@ -1272,7 +1272,10 @@ def _git_asked_recently(session_id: str) -> bool:
                 return True
         except FileNotFoundError:
             pass
-        os.close(os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600))
+        flags = (
+            os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
+        os.close(os.open(marker, flags, 0o600))
         os.utime(marker)
         return False
     except OSError:
@@ -1681,16 +1684,30 @@ def _plan_named(top_dir: Path, params: dict) -> str:
     low = (
         text.lower()
     )  # Windows paths do not care about case; the answer is the path as the plan folder spells it
-    best, at = "", len(low) + 1
+    top_low = top_dir.as_posix().lower()
+    best, key = "", (len(low) + 1, 1)
     for rel in files:
-        pos = low.find(rel.lower())
-        while pos > 0 and (
-            low[pos - 1].isalnum() or low[pos - 1] in "_-"
-        ):  # 'xdocs/plans/a.md' is not 'docs/plans/a.md'
-            pos = low.find(rel.lower(), pos + 1)
-        if 0 <= pos < at:
-            best, at = rel, pos
+        needle = rel.lower()
+        pos = low.find(needle)
+        while pos > 0 and not _plan_boundary(low, pos, top_low):
+            pos = low.find(needle, pos + 1)
+        if pos >= 0:
+            # the earliest; on a tie (two plan files that differ only in case) the one spelled exactly as the prompt does
+            found = (pos, 0 if text.startswith(rel, pos) else 1)
+            if found < key:
+                best, key = rel, found
     return best
+
+
+def _plan_boundary(low: str, pos: int, top_low: str) -> bool:
+    """May the plan path at `pos` of the lower-cased prompt text start there? 'xdocs/plans/a.md' is not 'docs/plans/a.md', and
+    the plan of ANOTHER work tree ('/other/clone/docs/plans/a.md') is not this tree's: after a slash only this work tree's own
+    path or a './' may precede it."""
+    prev = low[pos - 1]
+    if prev != "/":
+        return not (prev.isalnum() or prev in "_-")
+    before = low[: pos - 1]
+    return before.endswith(top_low) or re.search(r"(^|[^\w./-])\.$", before) is not None
 
 
 def _plan_revision(top_dir: Path, item: dict | None, named: str = "") -> tuple[str, int]:

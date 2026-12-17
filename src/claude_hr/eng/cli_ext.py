@@ -1121,7 +1121,11 @@ def ci_command(args: Any) -> int:
                 if (
                     sole
                     and branch
-                    and any(i.get("branch") == branch for i in items if i["id"] != sole)
+                    and any(
+                        i.get("branch") == branch
+                        for i in items
+                        if i["id"] != sole and i.get("origin") != "imported"
+                    )
                 ):
                     sole = ""  # this branch was recorded for another item: not for a new one
             else:
@@ -1129,6 +1133,8 @@ def ci_command(args: Any) -> int:
                     i
                     for i in items
                     if i["state"] == "locally_checked"
+                    and i.get("origin")
+                    != "imported"  # a committed state.json is data: it never takes this clone's CI
                     and not i.get("parent")
                     and not i.get("branch")
                     and not i.get("pr")

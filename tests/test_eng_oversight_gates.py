@@ -1820,6 +1820,32 @@ def test_a_plan_reviewer_is_recorded_against_the_plan_its_prompt_names(tmp_path,
         assert sent and sent[-1]["data"]["plan"] == "docs/plans/new.md"
 
 
+def test_a_plan_path_of_another_work_tree_is_not_the_plan_the_prompt_names(tmp_path, monkeypatch):
+    # the security review of 0.7.1: after a slash only this work tree's own path or a './' may precede the plan path
+    top = enrolled(tmp_path / "repo")
+    plans = top / "docs" / "plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    (plans / "a.md").write_text("# plan\n", encoding="utf-8")
+
+    def named(text):
+        return H._plan_named(top, {"prompt": text})
+
+    here = top.as_posix()
+    assert named("review docs/plans/a.md") == "docs/plans/a.md"
+    assert named("review ./docs/plans/a.md now") == "docs/plans/a.md"
+    assert named(f"review {here}/docs/plans/a.md") == "docs/plans/a.md"
+    assert named(f"review {str(top)}\\docs\\plans\\a.md") == "docs/plans/a.md"
+    assert named("review /home/other/clone/docs/plans/a.md") == ""
+    assert named("review ../sibling/docs/plans/a.md") == ""
+    assert named("review xdocs/plans/a.md") == ""
+    # two plan files that differ only in case (a case-sensitive file system): the spelling of the prompt decides
+    from claude_hr.eng import plan as P
+
+    monkeypatch.setattr(P, "plan_files", lambda *a, **k: ["docs/plans/A.md", "docs/plans/a.md"])
+    assert named("see docs/plans/a.md") == "docs/plans/a.md"
+    assert named("see docs/plans/A.md") == "docs/plans/A.md"
+
+
 def test_a_plan_reviewer_that_read_an_older_revision_does_not_clear_a_scope_change(
     tmp_path, eng, monkeypatch
 ):

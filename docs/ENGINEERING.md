@@ -659,7 +659,7 @@ rule (section 6). All of this was tested against a fake `gh` only (section 11).
     `--independent-evidence TEXT`.
   * *Which plan a reviewer was sent to.* The plan its **prompt names**: a repository-relative path of one of the project's plan files
     (the earliest one in the text), else the plan of the attached item, else the authoritative plan. Name the plan file in the prompt of
-    the `plan-reviewer`: an absolute path works (it contains the relative one), a different spelling does not. That evidence counts from
+    the `plan-reviewer`: an absolute path of THIS work tree or a `./` path works, a different spelling does not, and a path of another clone (`/other/clone/docs/plans/a.md`) names nothing; where two plan files differ only in case, the spelling of the prompt decides. That evidence counts from
     any session or item of this work tree and at any age (a reviewer sent before the item exists, or while another item was open, still
     read that plan), bound by plan path, revision number and work tree and by the asked-and-observed rule (an asked dispatch counts only
     after a non-failed observe). A dispatch of another work tree's clone of the plan, a future-dated one and an imported one count for nothing.
@@ -687,7 +687,10 @@ rule (section 6). All of this was tested against a fake `gh` only (section 11).
     nothing to a sibling). A hydrated item's own plan review does not count in a new clone: the person records a new one.
   * *Limits.* A plan reviewer's evidence is bound to the plan path, the revision **number** and the work tree, not to the plan's content: a
     plan re-created at the same path with the same revision number, or a branch switch inside one work tree, is not told apart (the
-    `review record` command itself sits behind a managed `ask` rule). A reviewer dispatch with no named plan and no item is recorded
+    `review record` command itself sits behind a managed `ask` rule; a hash would also void every approval at each `eng plan refresh`). A
+    plan-reviewer dispatch that was not asked about counts as soon as the hook recorded it, also when the call was then declined or
+    denied by another hook (the PreToolUse hook runs before the permission step; an asked dispatch counts only after a non-failed
+    observe). A reviewer dispatch with no named plan and no item is recorded
     against the authoritative plan (no content hash). A review without a stored revision (0.7.0, hand-written, imported) bounds the
     materiality baseline by the revisions dated on or before its day.
   Self-approval is not forbidden, it is not counted: a person can still record what they decided.

@@ -1072,6 +1072,26 @@ def test_the_newest_finished_root_item_takes_a_plain_ci_and_older_ones_are_left_
     assert other.code == 0 and set(json.loads(other.out)["stored"]) == {"A0"}, other.out
 
 
+def test_an_item_hydrated_from_a_committed_state_json_never_takes_a_plain_ci(eng, gh, tmp_path):
+    """The security review of 0.7.1: state.json is data. A finished item it plants (any `updated`) is not this clone's work:
+    the newest LOCAL finished item takes the pull request, and an imported item that names the branch takes nothing from
+    the open one."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top))
+    _finished_item(top)  # A0, finished here
+    with Ledger.open(top) as led:
+        led.mark_locally_checked("A1", "fp")
+    _set_updated(top, "A0", 1_000_000)
+    _set_updated(top, "A1", 9_000_000_000)
+    with Ledger.open(top) as led, led.tx():
+        led._x("UPDATE work SET origin='imported' WHERE id='A1'")
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert set(json.loads(run.out)["stored"]) == {"A0"}, run.out
+    with Ledger.open(top) as led:
+        assert led.delivery("A1") == {}
+
+
 def test_a_finished_auto_child_does_not_hide_the_finished_root_from_a_plain_ci(eng, gh, tmp_path):
     """R5-H3-1 (missed: children counted): W with an AUTO child; both finished; `gh pr create`; plain `eng ci` stores the
     pull request for W, nothing for the child, whatever the order they were finished in."""

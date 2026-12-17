@@ -153,7 +153,8 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   reviewer whose prompt named the plan, at any time in this work tree), or when the person gave
   `--independent-evidence`, otherwise it is stored as `self_approved` and clears nothing. That evidence is bound to the plan path, the
   revision number and the work tree, not to the plan's content: a plan re-created at the same path with the same revision number, or a
-  branch switch inside one work tree, is not told apart (the `review record` command is behind an `ask` rule). A lesson is approved only with its own promotion
+  branch switch inside one work tree, is not told apart (the `review record` command is behind an `ask` rule), and a plan-reviewer call that was
+  recorded before the person declined it still counts unless the dispatch was asked about. A lesson is approved only with its own promotion
   record (who, when, trials and a SHA-256 of its content): the digest is a consistency check, not a signature, and whoever can both edit the
   file and recompute the digest can forge it, so the permission prompt on those edits is what protects it (and that does not cover Bash
   writes or a tracked `docs/lessons` store). A lesson with no record is read as approved only with a 0.7.0 `promoted by` Log line **and**
