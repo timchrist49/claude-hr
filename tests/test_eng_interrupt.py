@@ -1355,7 +1355,7 @@ def test_a_claim_stamped_in_the_future_is_fresh_and_a_newer_note_is_never_overwr
         os.unlink(future)
         assert led.set_pending_attach("A1") is True
         old = path.with_name(f"{path.name}.claimed.{int(time.time()) - 120}-ffff")
-        old.write_text('{"work": "B2", "at": %d}' % int(time.time()), encoding="utf-8")
+        old.write_text(json.dumps({"work": "B2", "at": int(time.time())}), encoding="utf-8")
         assert led.take_pending_attach("s2") == "A1"  # the note that was there, not the old claim's
         assert not claims(path) and led.sessions("B2") == []
 
