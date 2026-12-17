@@ -22,7 +22,7 @@ as `enforcement`), and a test pins it so that the product cannot claim more than
 | Dimension | Level | How |
 |---|---|---|
 | client label | advisory | a label for lesson scoping and the handoff; nothing compares it with the session |
-| repository and worktree | reported at session start | SessionStart names an origin or provider mismatch in one line (it does not compare the worktree: `eng bind check --work ID` does); nothing stops the session |
+| repository and worktree | reported at session start | SessionStart names an origin, working-directory or provider mismatch in one line (the provider only when `[providers] allow` was changed; it does not compare the worktree: `eng bind check --work ID` does); nothing stops the session |
 | provider | asked at agent dispatch | when `[providers] allow` differs from the default (anthropic, headroom), an Agent or Task call on a provider class outside it asks a person first; the lead's own requests are not gated |
 | tools deny | only for delegated agents | any `[tools] deny` entry refuses every delegated agent whose tools are unknown (every agent that is not an hr-engineering role or a read-only hr-core agent); the lead's own tools stay under Claude Code's permission rules |
 | GitHub destination and account | enforced for GitHub writes | `eng sync` refuses a write when `[github] repo`, `origin` or the pinned `gh` account disagree, or the account cannot be read while one is pinned; `[github] write = false` refuses every `eng sync` write; reads (status, pull, ci) neither pin nor check the account |
@@ -44,6 +44,11 @@ on the machine, and a pull request reviews those files.
   say it provides them. A launcher, per-client credential and isolation layer was considered and not built in this package.
 - Bad: the GitHub account is pinned on the first GitHub write that can read it (trust on first use); the first account seen is the
   one that is protected. `bind check --pin-account` re-pins and asks first; a plain `bind check` only reads the pin.
+- Bad: a pinned clone that cannot read the account (`gh` missing, signed out, offline) refuses a GitHub write with `ACCOUNT_UNREADABLE`
+  and queues nothing, also offline; making the write queue instead was not built.
+- Bad: the `ask` rules match the command line as typed. The `eng` parsers accept no abbreviated flag (`bind check --pin` and `lesson curate
+  --seal` are usage errors), but another spelling of the same command, such as an absolute path to the executable, a doubled space or an
+  option before `eng`, is not matched by any rule; no test keeps this list in step with `baseline.py`.
 - Bad: file claims (`eng work claim`) are advisory. Two subagents that claim under one owner name do not conflict, and no hook
   stops an edit outside a claim.
 - Watch: `eng sync push`, `replay`, `discover` and `resolve` have no managed Bash `ask` rule, so a broad `Bash(claude-hr-ctl *)` allow rule or

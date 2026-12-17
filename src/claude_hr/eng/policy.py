@@ -768,8 +768,8 @@ ENFORCEMENT = (
     (
         "repository and worktree",
         "reported at session start",
-        "SessionStart names an origin or provider mismatch in one line (it does not compare the worktree: `eng bind check --work ID` "
-        "does); nothing stops the session",
+        "SessionStart names an origin, working-directory or provider mismatch in one line (the provider only when [providers] allow "
+        "was changed; it does not compare the worktree: `eng bind check --work ID` does); nothing stops the session",
     ),
     (
         "provider",
