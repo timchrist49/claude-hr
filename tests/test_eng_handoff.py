@@ -639,10 +639,29 @@ def test_handoff_write_names_why_a_state_json_the_ledger_cannot_take_is_rejected
     assert run.returncode == 2 and "revision" in run.stderr, run.stderr
     assert str(second / "docs" / "handoff" / "state.json") in run.stderr.replace("\\\\", "\\")
     assert "eng recover" not in run.stderr and "open a claude-hr session" not in run.stderr
+    assert (
+        "delete" not in run.stderr
+    )  # R5-F2-3: deleting the file drops the very items the refusal protects
+    assert "Repair that file" in run.stderr
     assert (second / "docs/handoff/state.json").read_bytes() == before
     if ledger == "other-work":  # the dry run left no trace in the ledger
         kept = json.loads(ctl("eng", "work", "list", "--all", "--json", cwd=second).stdout)
         assert [w["id"] for w in kept] == ["W9"]
+
+
+def test_handoff_write_for_a_state_json_of_a_newer_claude_hr_says_upgrade_not_delete(tmp_path):
+    """R5-F2-3: a state.json with a higher schema is cured by upgrading; deleting it would replace newer state."""
+    from eng_helpers import ctl
+
+    from claude_hr.eng.model import SCHEMA_VERSION
+
+    _, second = _two_clones(tmp_path)
+    ctl("eng", "work", "new", "W9", "--objective", "o", "--criterion", "c", cwd=second)
+    before = _break_state(second, lambda d: d.update(schema=SCHEMA_VERSION + 1))
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 2, run.stderr
+    assert "upgrade claude-hr" in run.stderr and "delete" not in run.stderr
+    assert (second / "docs/handoff/state.json").read_bytes() == before
 
 
 def test_one_junk_entry_in_state_json_does_not_block_the_handoff_write(tmp_path):

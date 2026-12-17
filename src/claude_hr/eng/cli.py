@@ -2014,7 +2014,8 @@ def cmd_handoff_write(args) -> int:
                     path = Path(ctx.top) / ctx.cfg.layout.handoff / handoff.STATE_NAME
                     return common.refuse(
                         f"{path} lists work items this clone's ledger lacks ({named}), but it cannot be read into the "
-                        f"ledger: {why}. Writing now would drop them. Repair or delete that file, then run "
+                        f"ledger: {why}. Writing now would drop them. Repair that file (or upgrade "
+                        "claude-hr when the reason says the file is from a newer version), then run "
                         "`claude-hr-ctl eng handoff write` again"
                     )
                 return common.refuse(

@@ -6162,6 +6162,61 @@ def test_the_boundary_file_is_never_written_and_the_copy_hint_fits_the_local_sta
         assert "compare:" not in run.text
     if state in ("dir", "blocked"):
         assert "look at it by hand" in run.text
+    # R5-F2-1: the summary names the clone and puts the enrol/copy step before the recover step where one is needed
+    (mine_line,) = [
+        ln for ln in run.text.splitlines() if ln.startswith("  app [") and "recover" in ln
+    ]
+    assert str(clone) in mine_line
+    if state == "absent":
+        assert "not enrolled" in mine_line and "eng enroll --private --apply" in mine_line
+        assert mine_line.index("eng enroll") < mine_line.index("eng recover")
+    elif state in (
+        "stub",
+        "blocked",
+    ):  # `blocked` is a stub on disk that only the plan saw as unusable
+        assert "only the enrollment stub" in mine_line
+        assert mine_line.index("copy the reviewed") < mine_line.index("eng recover")
+    else:
+        assert mine_line.endswith("run `claude-hr-ctl eng recover` there now")
+        assert "enroll" not in mine_line
+
+
+def test_the_import_summary_names_per_clone_which_one_needs_enrolling_first(world):
+    """R5-F2-1 and the per-project item: two clones, one enrolled and one not: two different lines, never one sum."""
+    for name in ("one/app", "two/app"):
+        make_worktree(
+            world.a,
+            name,
+            origin=APP_ORIGIN if name == "one/app" else "https://github.com/acme/other.git",
+            files={".claude/hr-eng.toml": A_BOUNDARY, ".claude/hr/plans/p1.md": PLAN_P1},
+        )
+    world.export()
+    b = world.machine_b()
+    one = make_worktree(b, "one/app", origin=APP_CLONE_ORIGIN)
+    two = make_worktree(b, "two/app", origin="https://github.com/acme/other.git")
+    (one / ".claude/hr-eng.toml").write_bytes(
+        (one / ".claude/hr-eng.toml").read_bytes() + b'[tools]\ndeny = ["Bash"]\n'
+    )
+    (two / ".claude/hr-eng.toml").unlink()
+    run = world.importing(b, apply=True)
+    assert run.report.ok, run.text
+    lines = [ln for ln in run.text.splitlines() if ln.startswith("  app [") and "recover" in ln]
+    assert len(lines) == 2, run.text
+    first = next(ln for ln in lines if str(one) in ln)
+    second = next(ln for ln in lines if str(two) in ln)
+    assert first.endswith("there now") and "enroll" not in first
+    assert "not enrolled" in second and second.index("eng enroll") < second.index("eng recover")
+
+
+def test_the_compare_command_on_windows_is_fc_exe_not_the_powershell_alias(monkeypatch):
+    """R5-F2-2: `fc` is Format-Custom in PowerShell; the compare program is fc.exe."""
+    monkeypatch.setattr(migrate.paths, "IS_WINDOWS", True)
+    a, b = Path("C:/r/incoming/hr-eng.toml"), Path("C:/w/app/.claude/hr-eng.toml")
+    cmp = migrate._copy_command(a, b, compare=True)
+    assert cmp.startswith('fc.exe "C:') and cmp.endswith('hr-eng.toml"')
+    assert (
+        migrate._copy_command(Path("C:/$HOME/x"), b, compare=True) == ""
+    )  # the quoting checks stay
 
 
 def test_the_copy_command_is_withheld_for_a_windows_path_the_shell_would_expand(monkeypatch):

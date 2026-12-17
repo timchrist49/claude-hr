@@ -1249,7 +1249,19 @@ def test_a_070_client_copy_keeps_working_through_its_promoted_by_line(tmp_path, 
         "",
         True,
     )  # 0.7.0 wrote the promoted-by line and the share line
-    assert lone.seal_legacy() == [(lid, "alice")]  # the promoter, not the sharer
+    # R5-F2-4: the sharer, not the promoter: the share line is the state line `_log` pins, so it is what must prove the seal
+    assert lone.seal_legacy(now=at(6)) == [(lid, "bob")]
+    for n in range(L.MAX_LOG_LINES + 1):
+        lone.record_use(lid, "W-1", "helped", "", at(7 + n / 1000))
+    again = lone.get(lid)
+    assert (again.status, again.unsealed, again.legacy) == ("approved", "", False)
+    assert again.promotion["by"] == "bob"
+    log = again.sections["Log"].split("\n")
+    assert any(
+        "sealed from the promotion by bob" in ln for ln in log
+    )  # the audit line survives the trim too
+    assert any("shared (client) authorized by bob" in ln for ln in log)
+    assert len(log) <= L.MAX_LOG_LINES + 2
 
 
 def test_a_record_taken_out_of_a_071_promotion_does_not_make_it_a_070_one(store):
