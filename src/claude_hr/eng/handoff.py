@@ -669,8 +669,9 @@ def write_handoff(
     """Write `<handoff>/CURRENT.md` and `<handoff>/state.json`; returns both repository-relative paths.
 
     Refuses (EngError "secret-refused") when either text holds a secret shape, and writes nothing then. A CURRENT.md
-    that differs only in its Generated line, or only in CRLF against LF line endings, is left as it is, so regenerating
-    an unchanged handoff makes no diff. Never runs git."""
+    that differs only in its Generated line, or only in CRLF against LF line endings, is left as it is (unless its
+    Generated line is more than STALE_DAYS old: it is then rewritten, or the handoff would stay reported as stale), so
+    regenerating an unchanged handoff makes no diff. Never runs git."""
     root = Path(top)
     handoff = _layout(cfg, "handoff", "docs/handoff")
     folder = root / handoff

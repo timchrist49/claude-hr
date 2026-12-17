@@ -493,8 +493,8 @@ def test_the_table_and_the_skill_say_what_the_code_does():
     from pathlib import Path
 
     rows = {r["dimension"]: r["how"] for r in policy.enforcement_rows()}
-    # SessionStart reports origin and provider only; the worktree of an item is `eng bind check --work`
-    assert "origin or provider" in rows["repository and worktree"]
+    # SessionStart reports origin, working directory and (only when the project changed it) provider; the worktree of an item is `eng bind check --work`
+    assert "origin, working-directory or provider" in rows["repository and worktree"]
     assert "bind check --work" in rows["repository and worktree"]
     assert "any [tools] deny entry refuses every delegated agent" in rows["tools deny"]
     assert "neither pinned nor checked by reads" in rows["GitHub destination and account"]
