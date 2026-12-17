@@ -881,6 +881,7 @@ def delivery_facts(
     required_checks: Sequence[str] = (),
     tags_for: Any = None,
     commit: str = "",
+    skip_ci: bool = False,
 ) -> dict[str, dict[str, str]]:
     """The delivery stages, read from the remote where they live there. Offline reads give `unknown`, never a guess.
 
@@ -910,7 +911,9 @@ def delivery_facts(
     else:
         out["candidate"] = _fact("none", "", "no candidate commit yet")
 
-    if not sha:
+    if skip_ci:  # the caller throws the ci fact away: no checks lookup (one gh call per item)
+        pass
+    elif not sha:
         out["ci"] = _fact("unknown", "", "no candidate commit to read checks for")
     else:
         try:

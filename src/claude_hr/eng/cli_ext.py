@@ -1101,12 +1101,23 @@ def ci_command(args: Any) -> int:
             ):  # ValueError: a branch name gh is not asked for
                 return None
 
-        # the one open item (active or paused; finished items stay locally_checked and do not count) may take the pull
-        # request of the checked-out branch when nothing else names it; `--work ID` is that naming
+        # the one open item (active or paused) may take the pull request of the checked-out branch when nothing else
+        # names it; with none open, the one just-finished item without a link and a branch is that item. `--work ID`
+        # is the naming for any other
         sole = ""
         if s.led is not None and not args.work:
             live = s.led.list_work(states=("active", "paused"), here_only=True)
-            sole = live[0]["id"] if len(live) == 1 else ""
+            if live:
+                sole = live[0]["id"] if len(live) == 1 else ""
+            else:
+                done = [
+                    i
+                    for i in items
+                    if i["state"] == "locally_checked"
+                    and not i.get("branch")
+                    and not (s.store.get_link(i["id"]) or {}).get("pr")
+                ]
+                sole = done[0]["id"] if len(done) == 1 else ""
 
         def own_pr(item: dict) -> tuple[Any, str, bool]:
             """(the pull request of THIS item, why this commit says nothing about the item, whether the pull request is
@@ -1129,13 +1140,18 @@ def ci_command(args: Any) -> int:
                 return pr, "", False
             mine = item.get("branch") or ""
             named = bool(args.work)
-            if mine and mine != branch and not named:
+            if (
+                mine and mine != branch
+            ):  # --work lifts the sole rule only, never the recorded branch
                 return (
                     None,
                     f"its branch is {_short(mine, 60)}, not {_short(branch or 'HEAD', 60)}",
                     False,
                 )
-            if branch and branch != "HEAD" and (named or mine == branch or item["id"] == sole):
+            chosen = named or bool(mine and mine == branch) or item["id"] == sole
+            if chosen and not (branch and branch != "HEAD"):
+                return None, "", False  # no branch to look a pull request up by: no pull request
+            if chosen:
                 try:
                     return s.remote.find_pr(branch), "", False
                 except ValueError:  # a branch name gh is not asked for: no pull request
@@ -1146,7 +1162,9 @@ def ci_command(args: Any) -> int:
                         "GitHub could not be reached for the pull request of this branch",
                         False,
                     )
-            return None, "", False
+            # not chosen (not named, no link, not its branch, not the sole item): nothing here is about it, and the
+            # shared HEAD reading must not be stored for it
+            return None, "several open items here: name one with --work ID", False
 
         def own_stages(pr: Any) -> dict:
             """merge, release and deploy of a pull request that is not at this commit: they come from the pull request,
@@ -1158,6 +1176,7 @@ def ci_command(args: Any) -> int:
                 (),
                 lambda sha_, b="": sync.git_release_tags(top, sha_, b),
                 commit="",
+                skip_ci=True,
             )
             return {k: facts[k] for k in ("merge", "release", "deploy") if k in facts}
 

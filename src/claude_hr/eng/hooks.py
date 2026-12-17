@@ -143,21 +143,27 @@ _LEADING = re.compile(
 # (a mark glued to a name, as in "Hotfix.py" or "Hotfix-branch", never counts; "switch to ... now" only when now ends the clause)
 _STRICT_START = re.compile(
     r"(?:urgent(?=[ \t]*!|\s+[-–—]+\s|\.(?:\s|$)|\s+(?:fix|issue|bug|outage|incident|please)\b)"
-    r"|hotfix(?:[ \t]*[:!,]|\s+[-–—]+\s|\s+(?:needed|required|please|now)\b|\s*$)"
-    r"|emergency(?:[ \t]*[:!,]|\s+[-–—]+\s|\s*$)|drop everything(?:\s+(?:and|now)\b|\s*:)"
+    r"|hotfix(?:[ \t]*[:!,]|\.(?:\s|$)|\s+[-–—]+\s|\s+(?:needed|required|please|now)\b|\s*$)"
+    r"|emergency(?:[ \t]*[:!,]|\.(?:\s|$)|\s+[-–—]+\s|\s*$)|drop everything(?:\s+now\b|\s*:)"
     r"|(?:production|prod)\s+(?:is\s+)?(?:down|broken)\b"
     r"|switch to\b[^.!?\n]{0,80}\b(?:right now|now(?=[ \t]*(?:[.!;,:]|\n|$))))"
 )
-# the two explicit stop-work phrases also count at the start of any sentence (a full stop counts only when white space
-# follows and it is not "e.g." or "i.e.")
+# "stop what you are doing" also counts at the start of any sentence (a full stop counts only when white space follows
+# and it is not "e.g." or "i.e."); "drop everything and" does not (it is an ordinary database instruction too)
 _STRICT_ANY_SENTENCE = re.compile(
-    r"(?:^|(?<!e\.g)(?<!i\.e)[.!;]\s+|\n)\s*(?:stop what you(?:['’]re| are) doing\b|drop everything\s+and\b)"
+    r"(?:^|(?<!e\.g)(?<!i\.e)[.!;]\s+|\n)\s*stop what you(?:['’]re| are) doing\b"
 )
-# "urgent:" / "urgent," count with a request after them: not a single word or an enumeration ("urgent, high, low")
-_STRICT_URGENT_SEP = re.compile(r"urgent[ \t]*[:,]\s*(?!\w+\s*(?:[,/|;=]|:(?![\\/])))(\S.*)", re.S)
+# "urgent:" / "urgent," count with a request after them: not a single word, an enumeration ("urgent, high, low" or
+# "urgent, high" at the end of the line) or a key: / name = value
+_STRICT_URGENT_SEP = re.compile(
+    r"urgent[ \t]*[:,]\s*(?!\w+\s*(?:[|;=]|:(?![\\/])|,\s*\w+[ \t]*(?:,|\n|$)))(\S.*)", re.S
+)
+# the text after "urgent:" starts like an assignment or an annotation (name, optional [..], then = or a # comment)
+_ASSIGNMENT = re.compile(r"\w+(?:\[[^\]\n]*\])?\s*(?:=|#(?!\d))")
+_LIST_ITEM = re.compile(r"[-*•+]\s")
 _BLOCK_LINE = re.compile(
-    r"[-*•+]\s|[\w.\-]{1,30}\s*:"
-)  # a list item or "key:" line: the prompt is data, not a request
+    r"[-*•+]\s|(?!\w+://)(?![\w.\-]*error\s*:)[\w.\-]{1,30}\s*:"
+)  # a list item or "key:" line: the prompt is data, not a request (not a URL, not "TypeError: ...")
 STRICT_URGENT_WORDS = 3
 AUTO_CHILD_COOLDOWN = 600  # seconds between two children opened for one session
 STRICT_MAX_LINES = 3  # a longer prompt is a paste, not a request
@@ -235,8 +241,9 @@ def priority_switch(prompt: Any) -> bool:
 def strict_priority_switch(prompt: Any) -> bool:
     """The only prompts that may open a child item: an explicit urgent request at the VERY START of the prompt (urgent
     followed by a dash, "!" or an incident word, or by a colon or comma and at least 3 more words that are no
-    enumeration and no list or "key:" block; hotfix or emergency as a bare word; drop everything and/now; production is
-    down; switch to ... now), or "stop what you are doing" / "drop everything and" at the start of any sentence. Not a
+    enumeration and no list or "key:" block; hotfix or emergency as a bare word; drop everything now/:; production is
+    down; switch to ... now), or "stop what you are doing" at the start of any sentence ("drop everything and" only
+    checkpoints: it is an ordinary database instruction too). Not a
     slash command, not a question (it does not end with "?"), no fenced code, and short (at most 3 lines and 2000
     characters: a longer prompt is a paste). Quoted text never counts."""
     if not isinstance(prompt, str) or len(prompt) > STRICT_MAX_CHARS or "```" in prompt:
@@ -249,7 +256,15 @@ def strict_priority_switch(prompt: Any) -> bool:
     if _STRICT_START.match(lead) or _STRICT_ANY_SENTENCE.search(lead):
         return True
     sep = _STRICT_URGENT_SEP.match(lead)
-    if not sep or len(sep.group(1).split()) < STRICT_URGENT_WORDS:
+    if (
+        not sep
+        or len(sep.group(1).split()) < STRICT_URGENT_WORDS
+        or _ASSIGNMENT.match(sep.group(1))
+    ):
+        return False
+    if _LIST_ITEM.match(
+        prompt.lstrip()
+    ):  # a one-line list item ("- urgent: ...") is data, like its later lines
         return False
     return not any(_BLOCK_LINE.match(line.strip()) for line in lead.splitlines()[1:])
 

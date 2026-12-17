@@ -1939,9 +1939,22 @@ class Ledger:
             return False
         return True
 
-    @staticmethod
-    def _reclaim_stale_claims(path: Path) -> None:
-        """Put back (or, when a newer pick exists, remove) the claims of hooks that died after claiming the note."""
+    def _claim_used(self, claim: Path, stamp: int) -> bool:
+        """Was the note in this claim already used: the ledger has a 'picked' attach for its item at or after the claim
+        stamp (the hook that claimed it died between the attach commit and the deletion)? A claim that cannot be read
+        or asked about counts as used by nobody and is left alone by the caller (it raises)."""
+        with open(claim, encoding="utf-8") as handle:
+            work_id = str(json.loads(handle.read(4096))["work"])
+        row = self._x(
+            "SELECT 1 FROM sessions WHERE work=? AND source='picked' AND at>=?", (work_id, stamp)
+        ).fetchone()
+        return row is not None
+
+    def _reclaim_stale_claims(self, path: Path) -> None:
+        """Put back (or remove) the claims of hooks that died after claiming the note. A claim whose note the ledger shows
+        as used (the hook died after its attach commit), or one that a newer pick has replaced, is removed; the others are
+        put back without ever overwriting a note (link, then unlink). A claim stamped in the future (the clock went back)
+        is fresh."""
         try:
             prefix = path.name + ".claimed."
             for name in os.listdir(
@@ -1952,13 +1965,24 @@ class Ledger:
                 claim = path.parent / name
                 try:
                     stamp = int(name[len(prefix) :].split("-", 1)[0])
-                    if 0 <= _now() - stamp < CLAIM_STALE:
-                        continue  # a taker is probably still at work
+                    if _now() - stamp < CLAIM_STALE:
+                        continue  # a taker is probably still at work (or the clock went back)
                     if _is_link(claim) or os.path.lexists(path):
                         os.unlink(claim)
-                    else:
-                        os.replace(claim, path)
-                except (ValueError, IndexError, OSError):
+                        continue
+                    try:
+                        used = self._claim_used(claim, stamp)
+                    except (ValueError, KeyError, TypeError):  # not a note: nobody can use it
+                        used = True
+                    if used:
+                        os.unlink(claim)
+                        continue
+                    try:
+                        os.link(claim, path)  # never overwrites a note a newer pick wrote meanwhile
+                    except FileExistsError:
+                        pass
+                    os.unlink(claim)
+                except (ValueError, IndexError, OSError, EngError):
                     pass
         except OSError:
             pass
@@ -1994,10 +2018,11 @@ class Ledger:
 
         def restore() -> None:
             try:
-                if os.path.lexists(path):  # a newer pick was written meanwhile: it wins
-                    drop()
-                else:
-                    os.replace(claim, path)
+                try:
+                    os.link(claim, path)  # a newer pick written meanwhile wins: never overwritten
+                except FileExistsError:
+                    pass
+                drop()
             except OSError:
                 pass
 
