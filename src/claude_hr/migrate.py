@@ -4139,7 +4139,7 @@ def _stub_unchanged(path: Path, cap: int, sig: tuple[int, int, str]) -> None:
 
 def _copy_command(src: Path, dst: Path, *, compare: bool = False) -> str:
     """The shell command that copies `src` over `dst` (`cp` on POSIX, `copy` on Windows; with `compare` the command that
-    shows how they differ: `diff`, `fc`), '' when a path holds a character that cannot be quoted safely: the person then
+    shows how they differ: `diff`, `fc.exe`), '' when a path holds a character that cannot be quoted safely: the person then
     does it by hand. On Windows the shell expands `$name`, `%VAR%` and backticks inside double quotes: none is allowed."""
     import shlex
 
@@ -4149,7 +4149,7 @@ def _copy_command(src: Path, dst: Path, *, compare: bool = False) -> str:
     if paths.IS_WINDOWS:
         if any(c in both for c in '"$%`'):
             return ""
-        return f'{"fc" if compare else "copy"} "{src}" "{dst}"'
+        return f'{"fc.exe" if compare else "copy"} "{src}" "{dst}"'  # PowerShell's `fc` is Format-Custom
     return f"{'diff' if compare else 'cp'} {shlex.quote(str(src))} {shlex.quote(str(dst))}"
 
 
@@ -4184,6 +4184,7 @@ def _apply_engineering(
         "eng_incoming": 0,
         "eng_failed": 0,
         "eng_skipped": 0,
+        "eng_next": [],  # (label, clone, "enrol" | "stub" | "now") per clone that received plans; import_state pops it
     }
     for p in projects:
         label = f"{_safe_text(p.name, 60)} [{p.slug}]"
@@ -4288,7 +4289,27 @@ def _apply_engineering(
             p.target
         ):  # a clone that received nothing does not join the next export
             enroll.registry_add(p.target, loc.common_dir)
+        if wrote:
+            res["eng_next"].append((label, p.target, _boundary_need(p.target, cap)))
     return res
+
+
+def _boundary_need(target: Path, cap: int) -> str:
+    """Where a clone stands after the import wrote plans into it, by its boundary file (the import never writes it):
+    `enrol` (no file: not enrolled), `stub` (only the unedited enrollment stub) or `now` (the person's own file)."""
+    from .eng import enroll
+
+    local = target / ENG_PATHS[0]
+    if not os.path.lexists(_fs(local)):
+        return "enrol"
+    try:
+        with open(_fs(local), "rb") as fh:
+            old = fh.read(cap + 1)
+    except OSError:
+        return "now"
+    return (
+        "stub" if len(old) <= cap and enroll.is_private_stub(target, ENG_PATHS[0], old) else "now"
+    )
 
 
 _COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -4389,6 +4410,9 @@ def import_state(opts: ImportOptions, cfg, backend: Backend | None = None, *, ou
             res = _apply(plan, root, review_root, bool(opts.overwrite), mc, say)
             counts.update(res)
             eres = _apply_engineering(eng, review_root, mc.max_file_bytes, say)
+            eng_next = eres.pop(
+                "eng_next"
+            )  # a list, not a count: it stays out of the Report counts
             counts.update(eres)
     ok = counts.get("failed", 0) == 0 and eres["eng_failed"] == 0
     say(
@@ -4401,9 +4425,29 @@ def import_state(opts: ImportOptions, cfg, backend: Backend | None = None, *, ou
             f"{eres['eng_incoming']} kept your file (the incoming copy is in the review folder), "
             f"{eres['eng_skipped']} work tree(s) without a local clone, {eres['eng_failed']} failed"
         )
-        if eres["eng_written"] or eres["eng_replaced"]:
+        for (
+            lab,
+            clone,
+            need,
+        ) in eng_next:  # per clone: the enrol step (if any) comes before its recover step
+            where = f"  {lab} in {_printable(clone, 200)}: "
+            if need == "enrol":
+                say(
+                    where
+                    + "not enrolled (an import never writes .claude/hr-eng.toml): copy the reviewed file (the command "
+                    "printed above) or run `claude-hr-ctl eng enroll --private --apply` there, then `claude-hr-ctl eng recover`"
+                )
+            elif need == "stub":
+                say(
+                    where
+                    + "only the enrollment stub is there: copy the reviewed .claude/hr-eng.toml first (the command "
+                    "printed above), then `claude-hr-ctl eng recover`"
+                )
+            else:
+                say(where + "run `claude-hr-ctl eng recover` there now")
+        if eng_next:
             say(
-                "  to pick up a restored work tree: run `claude-hr-ctl eng recover` in that clone (a new session rebuilds "
+                "  to pick up a restored work tree: `claude-hr-ctl eng recover` in that clone (a new session rebuilds "
                 "the ledger from the restored state.json by itself only while the ledger has no work items yet), then "
                 "`claude-hr-ctl eng status`"
             )

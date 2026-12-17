@@ -639,7 +639,9 @@ def test_handoff_write_names_why_a_state_json_the_ledger_cannot_take_is_rejected
     assert run.returncode == 2 and "revision" in run.stderr, run.stderr
     assert str(second / "docs" / "handoff" / "state.json") in run.stderr.replace("\\\\", "\\")
     assert "eng recover" not in run.stderr and "open a claude-hr session" not in run.stderr
-    assert "delete" not in run.stderr  # R5-F2-3: deleting the file drops the very items the refusal protects
+    assert (
+        "delete" not in run.stderr
+    )  # R5-F2-3: deleting the file drops the very items the refusal protects
     assert "Repair that file" in run.stderr
     assert (second / "docs/handoff/state.json").read_bytes() == before
     if ledger == "other-work":  # the dry run left no trace in the ledger

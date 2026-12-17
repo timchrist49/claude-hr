@@ -1257,7 +1257,9 @@ def test_a_070_client_copy_keeps_working_through_its_promoted_by_line(tmp_path, 
     assert (again.status, again.unsealed, again.legacy) == ("approved", "", False)
     assert again.promotion["by"] == "bob"
     log = again.sections["Log"].split("\n")
-    assert any("sealed from the promotion by bob" in ln for ln in log)  # the audit line survives the trim too
+    assert any(
+        "sealed from the promotion by bob" in ln for ln in log
+    )  # the audit line survives the trim too
     assert any("shared (client) authorized by bob" in ln for ln in log)
     assert len(log) <= L.MAX_LOG_LINES + 2
 
