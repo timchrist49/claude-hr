@@ -545,3 +545,135 @@ def test_regenerating_an_unchanged_handoff_in_a_crlf_checkout_makes_no_diff(tmp_
     state["work"][1]["next_step"] = "ship it"  # a real change is still written
     H.write_handoff(tmp_path, cfg, state, plan)
     assert b"ship it" in current.read_bytes()
+
+
+# ---- f2: `eng handoff write` never replaces the handoff of a clone whose ledger has not taken it over ----------------------
+def _two_clones(tmp_path):
+    from eng_helpers import bare_remote, clone, commit_all, ctl, git, make_repo
+
+    first = make_repo(tmp_path / "first", {".gitignore": "__pycache__/\n", "README.md": "# f\n"})
+    assert ctl("eng", "enroll", "--apply", cwd=first).returncode == 0
+    commit_all(first, "enroll")
+    origin = bare_remote(tmp_path / "origin.git")
+    git(first, "remote", "add", "origin", str(origin))
+    new = ctl(
+        "eng", "work", "new", "W1", "--objective", "greet", "--criterion", "it works", cwd=first
+    )
+    assert new.returncode == 0, new.stderr
+    assert ctl("eng", "handoff", "write", cwd=first).returncode == 0
+    commit_all(first, "handoff")
+    git(first, "push", "-q", "origin", "main")
+    return first, clone(origin, tmp_path / "second")
+
+
+def _listed(repo: Path) -> list[str]:
+    return [
+        w["id"] for w in json.loads((repo / "docs/handoff/state.json").read_text("utf-8"))["work"]
+    ]
+
+
+def test_handoff_write_in_a_clone_with_an_empty_ledger_keeps_the_committed_items(tmp_path):
+    """R3-FA-1: auto-enrolment opens an empty ledger before the state.json of another machine is looked at."""
+    from eng_helpers import ctl
+
+    from claude_hr.eng.ledger import Ledger
+
+    _, second = _two_clones(tmp_path)
+    with Ledger.open(second, create=True):
+        pass  # what SessionStart's auto-enrolment does: a ledger with no work items
+    before = (second / "docs/handoff/state.json").read_bytes()
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    assert _listed(second) == ["W1"]
+    assert "W1" in (second / "docs/handoff/CURRENT.md").read_text("utf-8")
+    assert json.loads(before)["work"][0]["id"] == "W1"
+    assert [
+        w["id"]
+        for w in json.loads(ctl("eng", "work", "list", "--all", "--json", cwd=second).stdout)
+    ] == ["W1"]
+
+
+def test_handoff_write_refuses_to_drop_items_a_non_empty_ledger_lacks(tmp_path):
+    from eng_helpers import ctl
+
+    _, second = _two_clones(tmp_path)
+    other = ctl("eng", "work", "new", "W9", "--objective", "other", "--criterion", "c", cwd=second)
+    assert other.returncode == 0, (
+        other.stderr
+    )  # the ledger has work, but not W1 of the committed state.json
+    before = (second / "docs/handoff/state.json").read_bytes()
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 2 and "W1" in run.stderr and "eng recover" in run.stderr
+    assert (
+        "open a claude-hr session" not in run.stderr
+    )  # R4-F2-3: a session does nothing for a non-empty ledger
+    assert (second / "docs/handoff/state.json").read_bytes() == before
+    assert ctl("eng", "recover", cwd=second).returncode == 0
+    assert ctl("eng", "handoff", "write", cwd=second).returncode == 0
+    assert sorted(_listed(second)) == ["W1", "W9"]
+
+
+def _break_state(repo: Path, edit) -> bytes:
+    path = repo / "docs/handoff/state.json"
+    data = json.loads(path.read_text("utf-8"))
+    edit(data)
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("ledger", ["other-work", "empty"])
+def test_handoff_write_names_why_a_state_json_the_ledger_cannot_take_is_rejected(tmp_path, ledger):
+    """R4-F2-4: valid JSON that hydrate rejects: say why, never point to `eng recover` (it fails on the same file)."""
+    from eng_helpers import ctl
+
+    from claude_hr.eng.ledger import Ledger
+
+    _, second = _two_clones(tmp_path)
+    if ledger == "other-work":
+        run = ctl("eng", "work", "new", "W9", "--objective", "o", "--criterion", "c", cwd=second)
+        assert run.returncode == 0, run.stderr
+    else:
+        Ledger.open(second, create=True).close()
+    before = _break_state(second, lambda d: d["work"][0].update(revision="x"))
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 2 and "revision" in run.stderr, run.stderr
+    assert str(second / "docs" / "handoff" / "state.json") in run.stderr.replace("\\\\", "\\")
+    assert "eng recover" not in run.stderr and "open a claude-hr session" not in run.stderr
+    assert (
+        "delete" not in run.stderr
+    )  # R5-F2-3: deleting the file drops the very items the refusal protects
+    assert "Repair that file" in run.stderr
+    assert (second / "docs/handoff/state.json").read_bytes() == before
+    if ledger == "other-work":  # the dry run left no trace in the ledger
+        kept = json.loads(ctl("eng", "work", "list", "--all", "--json", cwd=second).stdout)
+        assert [w["id"] for w in kept] == ["W9"]
+
+
+def test_handoff_write_for_a_state_json_of_a_newer_claude_hr_says_upgrade_not_delete(tmp_path):
+    """R5-F2-3: a state.json with a higher schema is cured by upgrading; deleting it would replace newer state."""
+    from eng_helpers import ctl
+
+    from claude_hr.eng.model import SCHEMA_VERSION
+
+    _, second = _two_clones(tmp_path)
+    ctl("eng", "work", "new", "W9", "--objective", "o", "--criterion", "c", cwd=second)
+    before = _break_state(second, lambda d: d.update(schema=SCHEMA_VERSION + 1))
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 2, run.stderr
+    assert "upgrade claude-hr" in run.stderr and "delete" not in run.stderr
+    assert (second / "docs/handoff/state.json").read_bytes() == before
+
+
+def test_one_junk_entry_in_state_json_does_not_block_the_handoff_write(tmp_path):
+    """Missed r3-f2 #5: an entry whose id is no work ID is not a work item the ledger could lack."""
+    from eng_helpers import ctl
+
+    _, second = _two_clones(tmp_path)
+    run = ctl("eng", "work", "new", "W9", "--objective", "o", "--criterion", "c", cwd=second)
+    assert run.returncode == 0, run.stderr
+    run = ctl("eng", "recover", cwd=second)
+    assert run.returncode == 0, run.stderr
+    _break_state(second, lambda d: d["work"].append({"id": "no good/id"}))
+    run = ctl("eng", "handoff", "write", cwd=second)
+    assert run.returncode == 0, run.stderr
+    assert sorted(_listed(second)) == ["W1", "W9"]

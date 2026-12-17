@@ -48,6 +48,14 @@ _CLIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _GITHUB_REPO = re.compile(
     r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/(?P<name>[A-Za-z0-9._-]{1,100})\Z"
 )
+# A CI check name in this file: 0.7.0's rule (a letter, digit or _, then any text up to 200 characters, so "Lint & Test"
+# and an en dash load) minus the C1 controls and the invisible bidi/format characters. The names are compared exactly
+# and printed only through sync._safe_name.
+_INVISIBLE = "".join(
+    chr(c) for c in (*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2060, 0x2070), 0xFEFF)
+)  # zero-width, bidi marks and overrides, word joiner and the isolates, the byte order mark
+CHECK_NAME = re.compile(r"[A-Za-z0-9_][^\x00-\x1f\x7f-\x9f" + _INVISIBLE + r"]{0,199}\Z")
+_CHECK_NAME = CHECK_NAME
 _PROVIDER = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _TOOL = re.compile(r"[A-Za-z0-9_*][A-Za-z0-9_*.:()/-]{0,127}\Z")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}\Z")
@@ -56,7 +64,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _TABLES: dict[str, tuple[str, ...]] = {
     "project": ("client", "objective", "mode"),
     "layout": ("plans", "decisions", "handoff", "lessons", "entry"),
-    "github": ("repo",),
+    "github": ("repo", "required_checks", "write"),
     "evidence": ("ignore",),
     "providers": ("allow",),
     "tools": ("deny",),
@@ -148,6 +156,10 @@ class ProjectConfig:
     max_parallel: int = DEFAULT_BUDGET["max_parallel"]
     schema: int = SCHEMA
     mode: str = "tracked"  # "tracked" (committed with the repository) or "private" (untracked, see the module docstring)
+    # [github] required_checks: the CI checks a commit needs before its CI state is "success" (empty: read the base branch's
+    # protection from GitHub, else no list is known). [github] write = false: `eng sync` refuses every write to GitHub.
+    github_required_checks: tuple[str, ...] = ()
+    github_write: bool = True
 
     @property
     def private(self) -> bool:
@@ -493,6 +505,16 @@ def project_from_dict(raw: Mapping[str, Any], *, default_client: str = "project"
         match = _GITHUB_REPO.match(repo)
         if not match or match["name"] in {".", ".."}:
             raise _bad(f"github.repo must be OWNER/NAME, got {repo!r}")
+    required = tuple(
+        dict.fromkeys(
+            _str_list(
+                tables["github"].get("required_checks", []), "github.required_checks", _CHECK_NAME
+            )
+        )
+    )
+    github_write = tables["github"].get("write", True)
+    if not isinstance(github_write, bool):
+        raise _bad("github.write must be true or false")
 
     ignore_raw = tables["evidence"].get("ignore")
     if ignore_raw is None:
@@ -541,6 +563,8 @@ def project_from_dict(raw: Mapping[str, Any], *, default_client: str = "project"
             budget.get("max_parallel", DEFAULT_BUDGET["max_parallel"]), "budget.max_parallel", 1
         ),
         mode=mode,
+        github_required_checks=required,
+        github_write=github_write,
     )
 
 
@@ -605,6 +629,12 @@ def render_project(cfg: ProjectConfig) -> str:
         "# Empty: nothing in the workflow talks to GitHub. Set OWNER/NAME to enable `eng sync`.",
         "[github]",
         f"repo = {_toml_str(cfg.github_repo)}",
+        *(
+            [f"required_checks = {_toml_list(cfg.github_required_checks)}"]
+            if cfg.github_required_checks
+            else []
+        ),
+        *(["write = false"] if not cfg.github_write else []),
         "",
         "[evidence]",
         f"ignore = {_toml_list(cfg.evidence_ignore)}",

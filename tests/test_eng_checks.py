@@ -706,8 +706,10 @@ def test_plan_blockers_name_the_deleted_deliverable(tmp_path, opened):
     root = make_repo(tmp_path / "plain", {"a.txt": "a\n", ".gitignore": IGNORE})
     rel = _write_plan(root)
     led = opened(root)
-    led.new_work("W", "x", ["y"], plan=rel)
+    # every open requirement of the linked plan needs a criterion (REQUIREMENT_WITHOUT_CRITERION otherwise)
+    led.new_work("W", "x", [{"text": "y", "req": "R1"}, {"text": "z", "req": "R2"}], plan=rel)
     C.record_criterion(led, "W", "C1", [PY, "-c", "pass"])
+    C.record_criterion(led, "W", "C2", [PY, "-c", "pass"])
     assert C.finish(led, "W").ok
     text = (root / rel).read_text(encoding="utf-8")
     row = next(line for line in text.splitlines() if line.startswith("| R2 |"))

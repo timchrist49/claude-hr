@@ -801,7 +801,9 @@ def test_export_is_deterministic_and_has_no_absolute_path(
     assert check["artifact_path"] == "{out}/app.zip"
     assert check["argv"][1:] == ["tools/run.py", "{out}/app.zip"]
     assert check["current"] is True and check["why_stale"] == ""
-    assert work["W"]["delivery"] == {"ci": {"detail": "all green", "ref": "abc", "state": "passed"}}
+    assert (
+        work["W"]["delivery"] == {}
+    )  # CI is a fact about one commit: local only, never in a tracked state.json
     assert work["W"]["checkpoint"]["head"] == gitx.head(repo)
     assert any(e["note"] == "edited sample.py" for e in work["W"]["events"])
     assert work["W"]["issue"] == "#7" and work["W"]["tree_label"] == "."
@@ -910,7 +912,9 @@ def test_hydrate_into_a_second_clone(led: Ledger, repo: Path, tmp_path: Path) ->
         kinds = [e["kind"] for e in fresh.events("W")]
         assert "interrupted" in kinds and "hypothesis" in kinds
         assert fresh.hypotheses("W")[0]["evidence"] == "unzip -l shows no __main__.py"
-        assert fresh.delivery("W")["ci"]["state"] == "passed"
+        assert (
+            fresh.delivery("W") == {}
+        )  # the CI fact stayed in the first ledger (`eng ci` reads it again)
         assert len(fresh.revisions("W")) == 1
         imported = fresh.latest_checks("W")
         assert imported and all(c["source"] == "imported" and not c["current"] for c in imported)
@@ -924,6 +928,31 @@ def test_hydrate_into_a_second_clone(led: Ledger, repo: Path, tmp_path: Path) ->
         fresh.revise("HOT", [], reason="local scope change", next_step="local edit wins")
         third = state.hydrate(fresh, shared)
         assert third.conflicts == ["HOT"] and fresh.get("HOT")["next_step"] == "local edit wins"
+
+
+def test_hydrate_marks_every_imported_review_event(led: Ledger) -> None:
+    # R4-SEC-1: shown, never counted for plan coverage (checks._countable_reviews trusted=True): also for a payload that is not
+    # a dict, one too big to keep and one that claims it is not imported
+    big = {"subject": "plan", "verdict": "approved", "findings": ["x" * 200] * 200}
+    events = [
+        {"at": 1, "kind": "review", "data": {"subject": "plan", "verdict": "approved"}},
+        {"at": 2, "kind": "review", "data": ["not", "a", "dict"]},
+        {"at": 3, "kind": "review", "data": big},
+        {"at": 4, "kind": "review", "data": {"subject": "plan", "imported": False}},
+        {"at": 5, "kind": "review"},
+        {"at": 6, "kind": "note", "data": {"x": 1}},
+    ]
+    item = {"id": "W", "objective": "ship", "criteria": [{"text": "x"}], "events": events}
+    state.hydrate(led, {"schema": 1, "work": [item]})
+    rows = led.events("W", 50)
+    reviews = [e for e in rows if e["kind"] == "review"]
+    assert len(reviews) == 5 and all(e["data"]["imported"] is True for e in reviews)
+    assert [e["data"] for e in rows if e["kind"] == "note"] == [
+        {"x": 1}
+    ]  # other events are as they were
+    # a review recorded here afterwards is not marked
+    led.event("W", "review", "mine", {"subject": "plan", "verdict": "approved"})
+    assert "imported" not in led.events("W", 1)[0]["data"]
 
 
 def test_hydrate_refuses_newer_or_broken_state(led: Ledger) -> None:

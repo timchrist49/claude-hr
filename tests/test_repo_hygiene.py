@@ -702,3 +702,24 @@ def test_markdown_table_rows_have_the_headers_cell_count():
                     f"{md.relative_to(ROOT)}:{no} has {cells(line)} cells, the table has {width}"
                 )
     assert not bad, bad
+
+
+def test_security_md_names_every_managed_ask_rule_of_the_baseline():
+    """The ask rules are the control that stands between an agent and a self-approval: a rule added to baseline.TAMPER_ASK
+    without a word in SECURITY.md (or ENGINEERING section 6 and decision 0006) is a rule nobody knows is there."""
+    from claude_hr import baseline
+
+    flat = " ".join(
+        (ROOT / "docs" / "SECURITY.md").read_text(encoding="utf-8").replace("`", "").split()
+    )
+    missing = []
+    for rule in baseline.TAMPER_ASK:
+        m = re.fullmatch(r"Bash\(claude-hr-ctl (eng|migrate) (.+?)\*?\)", rule)
+        if not m:
+            continue  # the Edit and Write rules name files: their paths are listed in the same section
+        verb, _, flag = m.group(2).partition("*")
+        words = " ".join(f"{m.group(1)} {verb}".split()) if m.group(1) == "migrate" else verb
+        for needle in (words, flag):
+            if needle and needle not in flat:
+                missing.append(f"{rule}: SECURITY.md does not name {needle!r}")
+    assert not missing, missing

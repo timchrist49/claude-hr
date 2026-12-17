@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the REAL claude-hr installer through the pilot package, in a throwaway sandbox (docs/ENGINEERING.md, section 10).
-# A person or the lead runs this by hand (Linux, macOS, or Git Bash on Windows); pytest only checks that it parses. It uses the
-# real uv, git and claude, downloads Python packages into the sandbox and takes several minutes.
+# CI runs it on every pull request and on main (.github/workflows/ci.yml, job pilot-e2e); a person can run it by hand too (Linux,
+# macOS, or Git Bash on Windows). pytest only checks that it parses. It uses the real uv, git and claude, downloads Python
+# packages into the sandbox and takes several minutes. The Windows twin (sandbox-install.ps1) and tests/windows/*.ps1 stay manual.
 #
 #   bash tests/pilot/sandbox-install.sh          # from a CLEAN commit of this repository (build refuses a dirty tree)
 #
@@ -118,6 +119,9 @@ expect 0 "" "$PY" -I "$REPO/src/claude_hr/eng/pilot.py" build "$REPO" --out "$SB
 expect 0 "" "$PY" -I "$REPO/src/claude_hr/eng/pilot.py" build "$REPO" --out "$SB/dist2" --number 1
 DIGEST="$(cut -d' ' -f1 "$PKG.sha256")"
 [ "$DIGEST" = "$(cut -d' ' -f1 "$SB/dist2/claude-hr-worker-v9-pilot-1.tar.gz.sha256")" ] || bad "two builds gave two digests"
+cmp -s "$PKG" "$SB/dist2/claude-hr-worker-v9-pilot-1.tar.gz" || bad "two builds gave two different files"
+# the digest file is checked by the system's own tool, not by pilot.py
+expect 0 ": OK" bash -c 'cd "$1" && { sha256sum -c "$2" || shasum -a 256 -c "$2"; }' _ "$SB/dist" "$(basename "$PKG").sha256"
 mkdir -p "$SB/unpacked"
 expect 0 "" tar -xzf "$PKG" -C "$SB/unpacked"
 PILOT="$SB/unpacked/claude-hr-worker-v9-pilot-1/pilot.py"
@@ -127,11 +131,12 @@ expect 2 "digest-required" "$PY" -I "$PILOT" apply "$PKG" --sha256 ""
 expect 2 "digest-mismatch" "$PY" -I "$PILOT" apply "$PKG" --sha256 "$(printf '0%.0s' $(seq 64))"
 expect 0 "Nothing was changed" "$PY" -I "$PILOT" preview "$PKG" --sha256 "$DIGEST"
 expect 0 "^installed:" "$PY" -I "$PILOT" apply "$PKG" --sha256 "$DIGEST"
-expect 0 "^healthy" "$PY" -I "$PILOT" health
+expect 0 "installed copy: [0-9]* files match the package manifest" "$PY" -I "$PILOT" health
+expect 0 "routing: unchanged since snapshot" "$PY" -I "$PILOT" health
 expect 0 "^already installed:" "$PY" -I "$PILOT" apply "$PKG" --sha256 "$DIGEST"
 expect 0 "rolled back" "$PY" -I "$PILOT" rollback
 expect 0 "$BASE_VERSION" claude-hr-ctl --version
-expect 0 "rolled back" "$PY" -I "$PILOT" rollback
+expect 0 "left as it is (rollback restores the code only)" "$PY" -I "$PILOT" rollback
 [ -d "$CLAUDE_HR_HOME/repo/.git" ] || bad "the rolled-back repo folder has no .git"
 [ "$(fingerprint "$CLAUDE_HR_HOME/config.toml")" = "$CONFIG_BEFORE" ] || bad "config.toml changed across apply and rollback"
 
@@ -143,6 +148,15 @@ for step in $CRASH_STEPS; do
   expect 0 "rolled back" "$PY" -I "$PILOT" rollback
   expect 0 "$BASE_VERSION" claude-hr-ctl --version
 done
+
+# ---- an installed copy somebody edited: health says so, apply refuses, --force-replace goes on ---------------------------
+expect 0 "^installed:" "$PY" -I "$PILOT" apply "$PKG" --sha256 "$DIGEST"
+printf '# edited by the owner\n' >> "$CLAUDE_HR_HOME/repo/install.sh"
+expect 1 "installed copy was modified: install.sh" "$PY" -I "$PILOT" health
+expect 2 "installed-modified" "$PY" -I "$PILOT" apply "$PKG" --sha256 "$DIGEST"
+grep -q 'edited by the owner' "$CLAUDE_HR_HOME/repo/install.sh" || bad "the refused apply did not keep the edit"
+expect 0 "^installed:" "$PY" -I "$PILOT" apply "$PKG" --sha256 "$DIGEST" --force-replace
+expect 0 "^healthy" "$PY" -I "$PILOT" health
 
 # ---- the real folders are untouched --------------------------------------------------------------------------------------
 AFTER="$(fingerprint "${REAL[@]}")"

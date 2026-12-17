@@ -1,7 +1,7 @@
 {
   "name": "hr-engineering",
   "displayName": "claude-hr Engineering",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Engineering workflow of claude-hr (part of its one setup): eight role agents, nine manual-only skills and nine hooks that keep plan, evidence and handoff per project. A git work tree is enrolled privately on its first session (untracked, nothing to commit); claude-hr-ctl eng enroll keeps the tracked form for repositories you own.",
   "author": {
     "name": "timchrist49"

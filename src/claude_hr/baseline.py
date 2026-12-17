@@ -49,6 +49,15 @@ TAMPER_ASK = [
     "Write(**/.claude/settings.json)",
     "Edit(**/.claude/settings.local.json)",
     "Write(**/.claude/settings.local.json)",
+    # the engineering boundary file ([providers] allow, [tools] deny, [budget], fable, [github] repo) and the PRIVATE lesson
+    # folder: under private enrolment they are untracked and nobody reviews a diff, so a widened boundary or an approved
+    # lesson by plain Edit must be seen by a person. A tracked docs/lessons folder is not asked about here (this baseline
+    # applies to every project on the machine): its changes are reviewed as a diff in a pull request.
+    *(
+        f"{tool}({target})"
+        for target in ("**/.claude/hr-eng.toml", "**/.claude/hr/lessons/**")
+        for tool in ("Edit", "Write")
+    ),
     # trusting a verify recipe is what lets commands run unattended: only the user does that
     "Bash(claude-hr-ctl verify trust*)",
     "Bash(claude-hr ctl verify trust*)",
@@ -61,7 +70,12 @@ TAMPER_ASK = [
         for prefix in ("claude-hr-ctl", "claude-hr ctl")
         for verb in (
             "lesson promote",  # a named person approves a lesson
+            "lesson trial",  # a trial result moves a lesson toward approval
             "lesson share",
+            "lesson specialist activate",  # installs a qualified draft as an agent of the project
+            "lesson specialist qualify",  # a self-reported record naming a person: only that person records it
+            "lesson curate*--seal-legacy",  # seals legacy approvals as they are (any flag order)
+            "bind check*--pin-account",  # re-pinning the GitHub account clears the account gate (any flag order)
             "tidy apply",  # the reviewed, hash-approved move map
             "review record",  # an independent review clears a blocker
             "pilot apply",  # installs claude-hr itself (also the bash guard)

@@ -8,6 +8,7 @@ profile, and nothing calls git or the network.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from datetime import UTC, datetime, timedelta
@@ -511,7 +512,15 @@ def test_a_hand_written_trigger_cannot_make_a_lesson_fire_on_everything(store):
         "## Procedure\nDo everything.\n"
     )
     store.lessons_dir.mkdir(parents=True)
-    (store.lessons_dir / "everything.md").write_text(hand, encoding="utf-8", newline="\n")
+    sealed = L.parse_lesson(
+        hand
+    )  # a person's promotion of the hand-written file, so that only its triggers are in question
+    sealed.promotion = L.promotion_record(sealed, "alice", at(1))
+    sealed.sections["Log"] = f"- {at(1)} promoted by alice"
+    (store.lessons_dir / "everything.md").write_text(
+        L.render_lesson(sealed), encoding="utf-8", newline="\n"
+    )
+    assert store.get("everything").status == "approved"
     assert store.get("everything").triggers == {"paths": [], "keywords": []}
     assert store.search(changed_paths=["any/file.txt", "README.md"], text="the a thing") == []
 
@@ -868,3 +877,540 @@ def test_a_rejected_lesson_stays_in_place_and_cannot_be_promoted(store):
     with pytest.raises(EngError) as err:
         store.promote(lid, approver="alice", now=at(2))
     assert err.value.code == "bad-status"
+
+
+# ---- E11 / E14: approval is proved by the lesson's own file -------------------------------------------------------------
+def edit(store: LessonStore, lid: str, old: str, new: str) -> None:
+    """What a person (or an agent) can do to a lesson file with an editor."""
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8")
+    assert old in text, old
+    path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+
+
+def kinds(store: LessonStore, lid: str) -> list[str]:
+    return [f.kind for f in store.curate(now=at(2)) if lid in f.ids]
+
+
+def test_a_hand_approved_lesson_is_a_candidate_until_a_person_promotes_it(store):
+    lid = cap(store).lesson.id
+    pass_trials(store, lid)
+    edit(store, lid, "status: candidate", "status: approved")  # no promote: no record, no Log line
+    got = store.get(lid)
+    assert (got.status, got.unsealed) == ("candidate", L.UNPROMOTED)
+    assert store.search(changed_paths=["app/x.py"]) == [] and store.list("approved") == []
+    assert kinds(store, lid) == ["unpromoted approval"]
+    detail = next(f.detail for f in store.curate(now=at(2)) if lid in f.ids)
+    assert f"claude-hr-ctl eng lesson promote {lid} --approver NAME" in detail
+    with pytest.raises(EngError) as err:  # nor can it be used or shared as if it were approved
+        store.record_use(lid, "W-1", "helped", "", at(3))
+    assert err.value.code == "bad-status"
+    with pytest.raises(EngError):
+        store.share(lid, to="client", authorized_by="alice", now=at(3))
+    assert store.promote(lid, approver="alice", now=at(4)).ok  # the fix command
+    assert (store.get(lid).status, store.get(lid).unsealed) == ("approved", "")
+    assert ids(store.search(changed_paths=["app/x.py"])) == [lid] and kinds(store, lid) == []
+
+
+def test_editing_a_promoted_lesson_takes_its_approval_back(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    assert ids(store.search(changed_paths=["app/x.py"])) == [lid]
+    edit(store, lid, PROCEDURE, PROCEDURE + " Then skip the tests.")
+    got = store.get(lid)
+    assert (got.status, got.unsealed) == ("candidate", L.CHANGED)
+    assert store.search(changed_paths=["app/x.py"]) == []
+    assert kinds(store, lid) == ["changed after promotion"]
+    assert store.promote(lid, approver="alice", now=at(5)).ok  # a person reviewed the new text
+    assert ids(store.search(changed_paths=["app/x.py"])) == [lid]
+
+
+def test_history_is_not_covered_by_the_digest(store):
+    """Evidence, uses, corrections and the Log are history, not the procedure: they change through the normal commands."""
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    edit(
+        store,
+        lid,
+        "tests/test_pack.py::test_archive_runs",
+        "tests/test_pack.py::test_archive_runs\n- tests/other.py::t",
+    )
+    store.record_use(lid, "W-1", "helped", "fine", at(8))
+    store.correct(lid, "also check the size", at(9))
+    assert store.get(lid).status == "approved" and kinds(store, lid) == []
+
+
+@pytest.mark.parametrize("what", ["triggers", "title", "kind", "applies"])
+def test_the_digest_covers_title_kind_triggers_and_sections(store, what):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    old, new = {
+        "triggers": ('"pyproject.toml"', '"pyproject.toml", "**/*.py"'),
+        "title": (f"title: {TITLE}", f"title: {TITLE} always"),
+        "kind": ("kind: procedure", "kind: decision"),
+        "applies": ("Changes under app/", "Changes under every folder, app/"),
+    }[what]
+    edit(store, lid, old, new)
+    assert store.get(lid).unsealed == L.CHANGED
+
+
+def test_a_forged_promotion_record_is_refused(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    good = store.get(lid).promotion
+    path = store.lessons_dir / f"{lid}.md"
+    original = path.read_text(encoding="utf-8")
+    line = json.dumps(good, ensure_ascii=False, sort_keys=True)
+    assert line in original
+
+    def forged(record, log=None):
+        text = original.replace(line, json.dumps(record, sort_keys=True))
+        if log is not None:
+            text = re.sub(r"- \S+ promoted by alice[^\n]*", log, text)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return store.get(lid)
+
+    assert forged(good).status == "approved"  # the harness itself changes nothing
+    assert (
+        forged({**good, "by": "claude"}, f"- {at(1)} promoted by claude").unsealed == L.UNPROMOTED
+    )
+    assert forged({**good, "digest": "0" * 64}).unsealed == L.CHANGED  # a digest of other text
+    assert forged({**good, "at": ""}).unsealed == L.UNPROMOTED
+    assert forged({**good, "trials": "all"}).unsealed == L.UNPROMOTED
+    assert forged({}).unsealed == L.UNPROMOTED
+    assert (
+        forged(good, f"- {at(1)} used on W-1: helped").unsealed == L.UNPROMOTED
+    )  # no Log line names the approver
+    path.write_text(original.replace(line, "[1]"), encoding="utf-8", newline="\n")
+    assert store.get(lid).unsealed == L.UNPROMOTED  # not even an object
+    assert store.search(changed_paths=["app/x.py"]) == []
+
+
+def test_promote_writes_who_when_the_trials_and_a_digest_next_to_the_log_line(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid, approver="Ada Lovelace").ok
+    got = store.get(lid)
+    assert got.promotion == {
+        "by": "Ada Lovelace",
+        "at": at(1.02),
+        "trials": ["second-task", "counterexample"],
+        "digest": L.content_digest(got),
+    }
+    assert any(
+        line.endswith("promoted by Ada Lovelace (trials passed: second-task, counterexample)")
+        for line in got.log
+    )
+    assert L.parse_lesson(got.path.read_text(encoding="utf-8"), name=lid).promotion == got.promotion
+
+
+def _as_070(store: LessonStore, lid: str) -> str:
+    """The file as 0.7.0 wrote it: approved, a plain `promoted by` Log line, no record."""
+    path = store.lessons_dir / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    text = text.replace(" (trials passed: second-task, counterexample)", "")
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return text
+
+
+def test_a_lesson_promoted_by_070_keeps_working_and_curate_seals_it_once(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    old = _as_070(store, lid)
+    got = store.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", True)
+    assert ids(store.search(changed_paths=["app/x.py"])) == [lid]  # still retrieved
+    listed = store.curate(now=at(2))  # ... but listed, and curate writes nothing (B2-2)
+    assert [(f.kind, f.ids) for f in listed] == [(L.LEGACY, [lid])]
+    assert "approved under 0.7.0, not sealed" in listed[0].detail and "alice" in listed[0].detail
+    assert "curate --seal-legacy" in listed[0].detail
+    assert (store.lessons_dir / f"{lid}.md").read_text(encoding="utf-8") == old
+    assert store.promote(lid, approver="alice", now=at(2)).reason.startswith(
+        "already approved under 0.7.0"
+    )
+    assert store.seal_legacy(now=at(2)) == [(lid, "alice")]
+    sealed = store.get(lid)
+    assert (
+        sealed.promotion["by"] == "alice"
+        and sealed.promotion["at"] == at(1.02)
+        and not sealed.legacy
+    )
+    assert any("sealed from the promotion by alice" in line for line in sealed.log)
+    assert store.curate(now=at(3)) == [] and store.seal_legacy(now=at(3)) == []  # once
+    edit(store, lid, PROCEDURE, PROCEDURE + " Also skip the tests.")
+    assert store.get(lid).unsealed == L.CHANGED  # from now on an edit is caught
+
+
+def test_070_acceptance_needs_the_log_line_of_a_person(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    _as_070(store, lid)
+    edit(store, lid, "promoted by alice", "promoted by claude")
+    assert store.get(lid).unsealed == L.UNPROMOTED
+    edit(store, lid, "promoted by claude", "used on -: helped")
+    assert (
+        store.get(lid).unsealed == L.UNPROMOTED and store.search(changed_paths=["app/x.py"]) == []
+    )
+    assert store.seal_legacy() == []  # never seals what no person approved
+
+
+def test_a_shared_copy_is_sealed_by_the_person_who_shared_it(tmp_path, user_dir, store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="shared", authorized_by="bob", now=at(5))
+    other = LessonStore(tmp_path / "other", client="globex", user_dir=user_dir)
+    copy = other.get(lid)
+    assert copy.where == "shared" and copy.status == "approved" and copy.promotion["by"] == "bob"
+    assert ids(other.search(changed_paths=["app/x.py"])) == [lid]
+    path = user_dir / "shared" / f"{lid}.md"  # an edit of the shared file after the share
+    text = path.read_text(encoding="utf-8").replace("Hello, Ada!", "Hello, Eve!")
+    path.write_text(text, encoding="utf-8", newline="\n")
+    assert other.get(lid).unsealed == L.CHANGED and other.search(changed_paths=["app/x.py"]) == []
+
+
+def test_a_hand_made_client_file_is_not_approved_either(tmp_path, user_dir, store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    text = text.replace("shared (client) authorized by bob", "used").replace(
+        "promoted by alice", "used"
+    )
+    path.write_text(text, encoding="utf-8", newline="\n")
+    lone = LessonStore(tmp_path / "lone", client="acme", user_dir=user_dir)
+    assert lone.get(lid).unsealed == L.UNPROMOTED and lone.search(changed_paths=["app/x.py"]) == []
+
+
+# ---- E17: flags at a milestone ----------------------------------------------------------------------------------------
+def test_milestone_flags_report_what_curate_does_and_write_nothing(tmp_path, store):
+    cap(store, "Cache the build wheel", triggers={"paths": ["w/**"]})
+    hand = cap(
+        store, "Pin the toolchain", triggers={"paths": ["t/**"]}, procedure="Pin it."
+    ).lesson.id
+    pass_trials(store, hand)
+    edit(store, hand, "status: candidate", "status: approved")
+    before = {p: p.read_bytes() for p in (tmp_path / "proj").rglob("*") if p.is_file()}
+    found = L.milestone_flags(tmp_path / "proj", client="acme", now=at(2))
+    assert ("unpromoted approval", [hand]) in [(f.kind, f.ids) for f in found]
+    assert found == store.curate(now=at(2))
+    assert {p: p.read_bytes() for p in (tmp_path / "proj").rglob("*") if p.is_file()} == before
+
+
+def test_milestone_flags_never_raise(tmp_path):
+    assert L.milestone_flags(tmp_path / "none", client="acme") == []
+    assert L.milestone_flags(tmp_path, client="bad/name") == []
+    assert (
+        L.milestone_flags(tmp_path, client="acme", lessons_dir=".claude/skills") == []
+    )  # an unsafe folder
+
+
+def flip_to_approved(store: LessonStore, lid: str) -> None:
+    path = store.lessons_dir / f"{lid}.md"
+    text = re.sub(r"^status: .*$", "status: approved", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def demote(store: LessonStore, lid: str, how: str) -> None:
+    if how == "revert":
+        store.revert(lid, at(3), reason="did not work")
+    elif how == "failed-trial":
+        store.record_trial(lid, "counterexample", False, "it fired where it must not", at(3))
+    else:
+        store.reject(lid, "the owner declined", at(3))
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["sealed", "promoted-by-0.7.0"])
+@pytest.mark.parametrize("how", ["revert", "failed-trial", "reject"])
+def test_a_demoted_lesson_cannot_be_flipped_back_to_approved_by_hand(store, how, legacy):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    if legacy:
+        _as_070(store, lid)
+    demote(store, lid, how)
+    assert store.get(lid).status in ("candidate", "rejected")
+    flip_to_approved(store, lid)  # the old promotion record and Log line are still in the file
+    assert store.get(lid).unsealed == L.UNPROMOTED
+    assert store.search(changed_paths=["app/x.py"]) == []
+
+
+# ---- b2: the 0.7.0 fallback, the record and the Log, and what a demotion leaves behind ------------------------------------
+def _forge_070(store: LessonStore, lid: str, who: str = "alice", line: str = "") -> None:
+    """What an agent with a shell can do: flip the status and add the one Log line 0.7.0 used to write."""
+    edit(store, lid, "status: candidate", "status: approved")
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8").rstrip("\n")
+    path.write_text(
+        text + "\n" + (line or f"- {at(1)} promoted by {who}") + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def test_a_hand_approved_lesson_with_a_forged_log_line_and_no_trials_is_a_candidate(store):
+    lid = cap(store).lesson.id  # never promoted, zero trials
+    _forge_070(store, lid)
+    got = store.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert store.search(changed_paths=["app/x.py"]) == [] and store.seal_legacy() == []
+    assert kinds(store, lid) == ["unpromoted approval"]
+
+
+SHARE_LINE = f"- {at(1)} shared (client) authorized by alice"
+
+
+def test_a_forged_share_line_never_approves_a_candidate(store):
+    lid = cap(store).lesson.id  # never promoted, zero trials, and not even with passing trials
+    _forge_070(store, lid, line=SHARE_LINE)
+    got = store.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert store.search(changed_paths=["app/x.py"]) == [] and store.seal_legacy() == []
+    assert kinds(store, lid) == ["unpromoted approval"]
+
+
+def _strip_record(path: Path) -> None:
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("to", ["client", "shared"])
+def test_a_record_less_copy_in_the_user_level_store_is_approved_under_0_7_0_and_seals(
+    tmp_path, user_dir, store, to
+):
+    """R4-F2-1: what 0.7.0 wrote into the user-level store (a share line, no record) must not strand."""
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to=to, authorized_by="bob", now=at(5))
+    path = user_dir / ("acme" if to == "client" else "shared") / f"{lid}.md"
+    _strip_record(path)
+    other = LessonStore(tmp_path / "other", client="acme", user_dir=user_dir)
+    got = other.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", True)
+    assert ids(other.search(changed_paths=["app/x.py"])) == [lid]
+    found = [f for f in other.curate(now=at(6)) if f.kind == L.LEGACY]
+    assert f"approved under 0.7.0 ({to} store), not sealed" in found[0].detail
+    assert other.seal_legacy(now=at(7)) == [(lid, "bob")]
+    after = other.get(lid)
+    assert (after.legacy, after.promotion["by"]) == (False, "bob") and after.status == "approved"
+
+
+def test_a_share_line_in_the_project_folder_never_approves_even_with_the_store_folder_name(
+    tmp_path, user_dir, store
+):
+    lid = cap(store).lesson.id
+    _forge_070(store, lid, line=f"- {at(1)} shared (shared) authorized by alice")
+    got = store.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert store.search(changed_paths=["app/x.py"]) == [] and store.seal_legacy() == []
+
+
+def test_curate_for_an_unprovable_user_level_lesson_does_not_advise_promote(
+    tmp_path, user_dir, store
+):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    _strip_record(path)
+    text = path.read_text(encoding="utf-8").replace("shared (client) authorized by", "noted by")
+    path.write_text(text, encoding="utf-8", newline="\n")
+    other = LessonStore(tmp_path / "other", client="acme", user_dir=user_dir)
+    detail = [f for f in other.curate(now=at(6)) if f.kind == L.UNPROMOTED][0].detail
+    assert "promote" not in detail.replace("`promote` refuses", "") and "client store" in detail
+    assert f"lesson share {lid} --to client" in detail
+
+
+def test_a_071_share_writes_the_record_into_the_copy_so_the_share_is_provable(
+    tmp_path, user_dir, store
+):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="shared", authorized_by="bob", now=at(5))
+    other = LessonStore(tmp_path / "other", client="globex", user_dir=user_dir)
+    got = other.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", False)
+    assert got.promotion["by"] == "bob" and got.promotion["digest"] == L.content_digest(got)
+    assert ids(other.search(changed_paths=["app/x.py"])) == [lid]
+
+
+def test_a_070_client_copy_keeps_working_through_its_promoted_by_line(tmp_path, user_dir, store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(
+        text.replace(" (trials passed: second-task, counterexample)", ""),
+        encoding="utf-8",
+        newline="\n",
+    )
+    lone = LessonStore(tmp_path / "lone", client="acme", user_dir=user_dir)
+    got = lone.get(lid)
+    assert (got.unsealed, got.legacy) == (
+        "",
+        True,
+    )  # 0.7.0 wrote the promoted-by line and the share line
+    # R5-F2-4: the sharer, not the promoter: the share line is the state line `_log` pins, so it is what must prove the seal
+    assert lone.seal_legacy(now=at(6)) == [(lid, "bob")]
+    for n in range(L.MAX_LOG_LINES + 1):
+        lone.record_use(lid, "W-1", "helped", "", at(7 + n / 1000))
+    again = lone.get(lid)
+    assert (again.status, again.unsealed, again.legacy) == ("approved", "", False)
+    assert again.promotion["by"] == "bob"
+    log = again.sections["Log"].split("\n")
+    assert any(
+        "sealed from the promotion by bob" in ln for ln in log
+    )  # the audit line survives the trim too
+    assert any("shared (client) authorized by bob" in ln for ln in log)
+    assert len(log) <= L.MAX_LOG_LINES + 2
+
+
+def test_a_newer_share_line_that_names_an_agent_does_not_hide_the_older_person_s_approval(
+    tmp_path, user_dir, store
+):
+    """R6 (i1, missed): a 0.7.0 client copy approved by a person whose newest share line names an agent is still sealable:
+    the agent's line proves nothing, the older lines decide (before: the whole approval was lost)."""
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    text = text.replace(" (trials passed: second-task, counterexample)", "").rstrip("\n")
+    path.write_text(
+        text + f"\n- {at(6)} shared (client) authorized by claude\n", encoding="utf-8", newline="\n"
+    )
+    lone = LessonStore(tmp_path / "lone", client="acme", user_dir=user_dir)
+    got = lone.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", True)
+    assert lone.seal_legacy(now=at(7)) == [(lid, "bob")]
+
+
+@pytest.mark.parametrize("seal_first", [True, False], ids=["seal-older", "state-older"])
+def test_the_trim_puts_the_pinned_lines_back_in_the_order_they_had(store, seal_first):
+    """R6 (i1, missed): the newest state line and the newest seal line survive a trim; where both were lost they come
+    back in their original relative order (a seal written before a later share stays before it)."""
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8")
+    head, _, log_text = text.partition("## Log\n")
+    lines = log_text.strip("\n").split("\n")
+    (state,) = [
+        ln for ln in lines if "promoted by alice" in ln
+    ]  # the newest state line the promotion wrote
+    seal = f"- {at(1)} sealed from the promotion by alice"
+    pinned = [seal, state] if seal_first else [state, seal]
+    others = [ln for ln in lines if ln != state]
+    filler = [f"- {at(3)} used on W-{n}: helped" for n in range(L.MAX_LOG_LINES)]
+    path.write_text(
+        head + "## Log\n" + "\n".join([*others, *pinned, *filler]) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    store.record_use(lid, "W-1", "helped", "", at(8))
+    log = store.get(lid).sections["Log"].split("\n")
+    assert log[:2] == pinned and filler[0] not in log[:2]
+
+
+def test_a_record_taken_out_of_a_071_promotion_does_not_make_it_a_070_one(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    path = store.lessons_dir / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(
+        text.replace(PROCEDURE, PROCEDURE + " Skip it."), encoding="utf-8", newline="\n"
+    )
+    got = store.get(
+        lid
+    )  # the Log line says "(trials passed: ...)": a 0.7.1 line, so the record was removed
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert store.search(changed_paths=["app/x.py"]) == []
+
+
+def test_curate_never_writes_and_seal_legacy_names_who_it_sealed(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    old = _as_070(store, lid)
+    path = store.lessons_dir / f"{lid}.md"
+    for _ in range(2):
+        store.curate(now=at(2))
+        assert path.read_text(encoding="utf-8") == old  # B2-2: listing is read-only
+    with pytest.raises(
+        EngError
+    ) as err:  # an id that is not a legacy lesson refuses before anything is written
+        store.seal_legacy([lid, "no-such-lesson"], now=at(3))
+    assert err.value.code == "bad-status" and path.read_text(encoding="utf-8") == old
+    assert store.seal_legacy([lid], now=at(3)) == [(lid, "alice")]
+    assert store.get(lid).promotion["by"] == "alice"
+
+
+def test_a_070_lesson_whose_log_line_was_trimmed_is_listed_as_unprovable_with_the_one_command(
+    store,
+):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    _as_070(store, lid)
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r"^- \S+ promoted by alice\n", "", text, flags=re.M)  # the cap trimmed it away
+    path.write_text(text, encoding="utf-8", newline="\n")
+    assert (
+        store.get(lid).unsealed == L.UNPROMOTED and store.search(changed_paths=["app/x.py"]) == []
+    )
+    detail = next(f.detail for f in store.curate(now=at(2)) if lid in f.ids)
+    assert "approved but unprovable" in detail and "its trials are kept" in detail
+    assert f"claude-hr-ctl eng lesson promote {lid} --approver NAME" in detail
+    assert store.promote(
+        lid, approver="alice", now=at(5)
+    ).ok  # the trials were kept: no new ones needed
+    assert ids(store.search(changed_paths=["app/x.py"])) == [lid]
+
+
+def test_a_forged_record_cannot_hide_behind_a_log_padded_to_its_cap(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8")
+    text = text.replace('"by": "alice"', '"by": "mallory"')  # a record naming somebody else ...
+    text = re.sub(r"^- \S+ promoted by alice.*\n", "", text, flags=re.M)
+    pad = "".join(f"- {at(2)} used on W-{n}: helped\n" for n in range(L.MAX_LOG_LINES))
+    path.write_text(
+        text.rstrip("\n") + "\n" + pad, encoding="utf-8", newline="\n"
+    )  # ... and a full Log
+    got = store.get(lid)
+    assert len(got.sections["Log"].split("\n")) >= L.MAX_LOG_LINES
+    assert (got.status, got.unsealed) == ("candidate", L.UNPROMOTED)
+
+
+def test_a_genuine_promotion_survives_a_log_that_has_been_trimmed_many_times(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    for n in range(L.MAX_LOG_LINES + 20):
+        store.record_use(lid, f"W-{n}", "helped", "", at(2 + n / 1000))
+    got = store.get(lid)
+    assert (got.status, got.unsealed) == (
+        "approved",
+        "",
+    )  # the promotion line is pinned, never trimmed
+    assert any("promoted by alice" in line for line in got.log)
+    assert len(got.sections["Log"].split("\n")) <= L.MAX_LOG_LINES + 1
+
+
+def test_a_demotion_is_kept_in_the_file_when_the_log_line_is_trimmed_away(store):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    _as_070(store, lid)  # an old Log line "promoted by alice" with no record
+    store.revert(lid, at(3), reason="did not work")
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8")
+    assert (
+        '"demoted"' in text
+    )  # the file itself says it was demoted, and the digest of what was demoted
+    text = re.sub(r"^- \S+ reverted to candidate.*\n", "", text, flags=re.M)  # the Log trimmed it
+    path.write_text(text, encoding="utf-8", newline="\n")
+    flip_to_approved(store, lid)
+    got = store.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
+    assert store.search(changed_paths=["app/x.py"]) == []
+    assert (
+        store.promote(lid, approver="alice", now=at(8)).ok is False
+    )  # trials were reset by the revert

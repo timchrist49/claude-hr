@@ -551,7 +551,20 @@ def test_the_delivery_stages_stay_distinct_green_ci_on_an_open_pr():
         ([RemoteCheck("test", "success")], ("test", "build"), "pending"),  # build never reported
         ([RemoteCheck("test", "success"), RemoteCheck("lint", "failure")], ("test",), "success"),
         ([RemoteCheck("test", "failure", required=True)], (), "failure"),
-        ([RemoteCheck("test", "success"), RemoteCheck("docs", "skipped")], (), "success"),
+        # no required list known: a skipped check keeps CI from being plain success
+        ([RemoteCheck("test", "success"), RemoteCheck("docs", "skipped")], (), "unknown"),
+        ([RemoteCheck("test", "success"), RemoteCheck("docs", "neutral")], (), "unknown"),
+        ([RemoteCheck("test", "success"), RemoteCheck("docs", "skipped")], ("test",), "success"),
+        # a required check that was skipped or is neutral leaves the release open: failure
+        (
+            [RemoteCheck("test", "success"), RemoteCheck("build", "skipped")],
+            ("test", "build"),
+            "failure",
+        ),
+        ([RemoteCheck("build", "neutral", required=True)], (), "failure"),
+        ([RemoteCheck("build", "cancelled")], ("build",), "failure"),
+        ([RemoteCheck("test", "success", required=True)], (), "success"),
+        ([RemoteCheck("test", "success"), RemoteCheck("lint", "success")], (), "success"),
         ([RemoteCheck("test", "queued")], (), "pending"),
         ([], (), "unknown"),
     ],
@@ -688,10 +701,12 @@ def test_gh_remote_find_issue_scans_pages_and_skips_pull_requests():
             "author_association": "OWNER",
         }
     ]
-    runner = FakeRunner((0, json.dumps(page1), ""), (0, json.dumps(page2), ""))
+    # the search API (which finds nothing here) comes first; the list scan is the last way of finding the record
+    nothing = (0, json.dumps({"items": []}), "")
+    runner = FakeRunner(nothing, (0, json.dumps(page1), ""), (0, json.dumps(page2), ""))
     found = GhRemote(REPO, runner=runner).find_issue(marker)
     assert found.number == 101
-    argv = runner.calls[1][0]
+    argv = runner.calls[2][0]
     assert ["-f", "page=2"] == argv[argv.index("page=2") - 1 : argv.index("page=2") + 1]
     assert "-f" in argv and "state=all" in argv
 
@@ -808,6 +823,8 @@ def test_sync_through_gh_remote_end_to_end_with_a_fake_runner():
 
     def answer_create(cmd, timeout=None, env=None, cwd=None, input_text=None):
         runner.calls.append((list(cmd), {"input_text": input_text}))
+        if "POST" in cmd and f"repos/{REPO}/labels" in cmd:  # the work label is made first
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
         if "POST" in cmd:
             created["body"] = json.loads(input_text)["body"]
             return subprocess.CompletedProcess(cmd, 0, json.dumps(created), "")
@@ -827,8 +844,9 @@ def test_sync_through_gh_remote_end_to_end_with_a_fake_runner():
         origin_repo=REPO,
     )
     assert result.actions == ["issue:create #1"]
-    post = [c for c in runner.calls if "POST" in c[0]][0]
-    assert MARKER.format(id="W1") in json.loads(post[1]["input_text"])["body"]
+    post = [c for c in runner.calls if "POST" in c[0] and f"repos/{REPO}/issues" in c[0]][0]
+    sent = json.loads(post[1]["input_text"])
+    assert MARKER.format(id="W1") in sent["body"] and sent["labels"] == ["claude-hr-work"]
     assert all("Ship the greeting" not in a for c in runner.calls for a in c[0])
 
 
@@ -879,19 +897,20 @@ def test_gh_remote_adopts_only_a_maintainers_or_its_own_issue():
     stranger = _row(1, marker, author_association="NONE", user={"login": "mallory"})
     own = _row(2, marker, author_association="NONE", user={"login": "Me-Bot"})
     runner = FakeRunner(
-        (0, json.dumps([stranger, own]), ""), (0, json.dumps({"login": "me-bot"}), "")
+        (0, json.dumps({"items": [stranger, own]}), ""), (0, json.dumps({"login": "me-bot"}), "")
     )
     gh = GhRemote(REPO, runner=runner)
     assert gh.find_issue(marker).number == 2 and gh.untrusted == [1]
     assert runner.calls[1][0][-1] == "user"  # the login is read once, through gh api user
     # OWNER / MEMBER / COLLABORATOR vouch by themselves; the login is cached, not read again
-    runner.answers = [(0, json.dumps([_row(3, marker, author_association="COLLABORATOR")]), "")]
+    row3 = _row(3, marker, author_association="COLLABORATOR")
+    runner.answers = [(0, json.dumps({"items": [row3]}), "")]
     assert gh.find_issue(marker).number == 3 and gh.untrusted == []
-    runner.answers = [(0, json.dumps([stranger]), "")]
+    runner.answers = [(0, json.dumps({"items": [stranger]}), "")]
     assert gh.find_issue(marker) is None and gh.untrusted == [1]
     assert sum(1 for c in runner.calls if c[0][-1] == "user") == 1
     # when the login cannot be read (an app token), only the association counts: fail closed
-    failing = FakeRunner((0, json.dumps([own]), ""), (1, "", "gh: Forbidden (HTTP 403)"))
+    failing = FakeRunner((0, json.dumps({"items": [own]}), ""), (1, "", "gh: Forbidden (HTTP 403)"))
     assert GhRemote(REPO, runner=failing).find_issue(marker) is None
 
 
@@ -1078,3 +1097,46 @@ def test_hydrate_refuses_hostile_types_as_state_invalid(tmp_path, over, field_na
                 {"schema": 1, "work": [], "models": [{"role": "r", "input_tokens": float("inf")}]},
             )
         assert err.value.code == "state-invalid"
+
+
+# ---- fix round 3 (f3): a required check is never dropped from the judged list ----------------------------------------------
+
+UNUSUAL = [
+    "Build & test",
+    "Build \U0001f680 test",
+    "build – linux",
+    "m" + "x" * 150,
+    "a#b=c",
+    "it's",
+]
+
+
+def test_required_checks_from_protection_keep_every_name():
+    from claude_hr.eng.sync import required_checks_for
+
+    remote = FixtureRemote(REPO)
+    remote.set_required("main", ["lint", *UNUSUAL, "x\x1b[2J"])
+    names, source, dropped = required_checks_for(remote)
+    assert source == "protection" and dropped == 0
+    assert set(names) == {"lint", *UNUSUAL, "x\x1b[2J"}
+    assert required_checks_for(remote, ("only this",))[:2] == (("only this",), "configured")
+
+
+@pytest.mark.parametrize("bad", UNUSUAL)
+def test_an_unusual_required_name_that_fails_or_is_missing_never_gives_success(bad):
+    remote, store = FixtureRemote(REPO), MemoryStore()
+    sha = _pr_head(remote, store)
+    remote.set_checks(sha, [RemoteCheck("lint", "success")])
+    missing = _sync(remote, store, revision=2, required_checks=("lint", bad))
+    assert missing.delivery["ci"]["state"] == "pending"
+    remote.set_checks(sha, [RemoteCheck("lint", "success"), RemoteCheck(bad, "failure")])
+    failed = _sync(remote, store, revision=3, required_checks=("lint", bad))
+    assert failed.delivery["ci"]["state"] == "failure"
+    assert all(
+        ord(c) < 128 for c in failed.delivery["ci"]["detail"]
+    )  # shown escaped, compared exactly
+    remote.set_checks(sha, [RemoteCheck("lint", "success"), RemoteCheck(bad, "success")])
+    assert (
+        _sync(remote, store, revision=4, required_checks=("lint", bad)).delivery["ci"]["state"]
+        == "success"
+    )
