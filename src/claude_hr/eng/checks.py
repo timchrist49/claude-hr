@@ -1019,18 +1019,37 @@ def plan_reviewed_revision(
     `revisions` (its revision log: {rev, date}) dated on or before the day of the review, never every revision."""
     want = _norm_rel(plan_rel)
     best = 0
-    for r in _reviews(ledger, work_id):
-        if r["subject"] != "plan":
-            continue
-        stored = _norm_rel(r["data"].get("plan"))
-        if stored:
-            if stored != want:
+    for item_id in _items_of_plan(ledger, work_id, want):
+        for r in _reviews(ledger, item_id):
+            if r["subject"] != "plan":
                 continue
-            covered = _int_or_zero(r["data"].get("plan_revision"))
-        else:
-            covered = _legacy_covered(revisions, int(r.get("at") or 0))
-        best = max(best, covered)
+            stored = _norm_rel(r["data"].get("plan"))
+            if stored:
+                if stored != want:
+                    continue
+                covered = _int_or_zero(r["data"].get("plan_revision"))
+            elif item_id == work_id:
+                covered = _legacy_covered(revisions, int(r.get("at") or 0))
+            else:
+                continue  # another item's review without a stored plan says nothing about this plan
+            best = max(best, covered)
     return min(best, int(revision)) if revision else best
+
+
+def _items_of_plan(ledger, work_id: str, plan_rel: str) -> list[str]:
+    """`work_id` and every other work item that links the same plan: a plan review is about the plan, so one independent
+    review of a revision covers the sibling items of that plan too (the review is read from the item that recorded it)."""
+    ids = [work_id]
+    if plan_rel:
+        try:
+            ids += [
+                r["id"]
+                for r in ledger.list_work(here_only=False)
+                if r["id"] != work_id and _norm_rel(r.get("plan")) == plan_rel
+            ]
+        except Exception:  # noqa: BLE001 - the item's own reviews still count
+            pass
+    return ids
 
 
 def _legacy_covered(revisions, at: int) -> int:
@@ -1058,13 +1077,16 @@ def plan_review_verdict_open(ledger, work_id: str, plan_rel: str = "") -> str:
     future-dated record does not count."""
     want = _norm_rel(plan_rel)
     newest: tuple[int, str] = (0, "")
-    for ev, data, subject, verdict in _countable_reviews(ledger, work_id):
-        stored = _norm_rel(data.get("plan"))
-        if TRIGGER_SUBJECTS.get(subject, subject) != "plan" or (stored and stored != want):
-            continue
-        seq = int(ev.get("seq") or 0)
-        if seq > newest[0]:
-            newest = (seq, verdict)
+    for item_id in _items_of_plan(ledger, work_id, want):
+        for ev, data, subject, verdict in _countable_reviews(ledger, item_id):
+            stored = _norm_rel(data.get("plan"))
+            if TRIGGER_SUBJECTS.get(subject, subject) != "plan" or (stored and stored != want):
+                continue
+            if not stored and item_id != work_id:
+                continue  # another item's review without a stored plan says nothing about this plan
+            seq = int(ev.get("seq") or 0)
+            if seq > newest[0]:
+                newest = (seq, verdict)
     return "" if newest[1] in APPROVING else newest[1]
 
 

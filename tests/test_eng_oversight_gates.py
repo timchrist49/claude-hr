@@ -1085,6 +1085,34 @@ def test_a_rejecting_plan_review_keeps_plan_review_due_and_finish_blocked(
         assert "plan-review-due" not in [t.name for t in due]
 
 
+def test_one_independent_plan_review_covers_every_item_of_that_plan(tmp_path, eng, monkeypatch):
+    """A plan review is about the plan: the second item of an already reviewed plan needs no review of its own, until the
+    plan changes again or a review rejects it. A review of ANOTHER plan covers nothing."""
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), requirements=4)
+    plan_item(top)
+    plan_item(top, work_id="W2")
+    ctx = plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+    assert "4 requirements" in plan_reason(top, ctx, "W2")
+    plan_dispatch(top, 1)
+    assert record(eng, top, "plan", "approved").code == 0  # recorded on W1
+    assert plan_reason(top, ctx) == "" and plan_reason(top, ctx, "W2") == ""
+    # the plan changes: both are due again
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R3 R4"), requirements=4)
+    assert "changed after plan revision 1" in plan_reason(top, ctx, "W2")
+    # a rejection recorded on W1 keeps W2 blocked too
+    plan_dispatch(top, 2, "p2")
+    assert record(eng, top, "plan", "rejected").code == 0
+    assert "says rejected" in plan_reason(top, ctx, "W2")
+    # an item of another plan is not covered by W1's review
+    with Ledger.open(top) as led:
+        led.new_work("W3", "another plan", ["c"], plan="docs/plans/other.md")
+    assert "no plan review has read it" in plan_reason(
+        top, ctx, "W3"
+    )  # W1's review is about the other plan
+
+
 def test_a_review_of_an_older_revision_does_not_clear_the_plan_review_blocker(
     tmp_path, eng, monkeypatch
 ):
