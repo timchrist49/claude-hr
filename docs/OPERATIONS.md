@@ -75,7 +75,7 @@ All keys live in `~/.claude-hr/config.toml` (or `/etc/claude-hr/config.toml`, or
 | `security.stop_review` | "off" | `off` (also false, 0, no, disabled) sets `ENABLE_STOP_REVIEW=0`; `plugin-default` (also on, true, 1, yes, enabled) leaves security-guidance's per-turn Opus review on |
 | `footprint.budget_standard_tokens` | 0 | 0 = no cap (the default): `footprint` and `doctor` show the always-on estimate and nothing is refused or warned about. A number above 0 makes `doctor` warn, and `footprint --strict` exit 1, above it. The key keeps its old name; since 0.7.0 it applies to the whole setup (there are no profiles) |
 | `engineering.auto_enroll` | true | a git work tree is enrolled privately (untracked `.claude/hr/` and `.claude/hr-eng.toml`, listed in the clone's own git exclude file, nothing to commit) at its first session. Read by the hooks from the environment only (`CLAUDE_HR_ENGINEERING__AUTO_ENROLL=0` turns it off everywhere, and in a git work tree that is not enrolled the SessionStart shell check then stops before Python starts; only the literal `0` is tested there), like `engineering.nudge`, `auto_child`, `stop_block` and `inject_chars`; `config.toml` is not read for it. Projects that are already enrolled keep working |
-| `engineering.auto_child` | true | an explicit urgent request ("urgent", "hotfix", "emergency", "drop everything", "production is down", "stop what you are doing", "switch to ... now") at the start of a short prompt (at most 3 lines and 2000 characters) that is not a question or a slash command, in a session whose work item is active, opens a linked child item (since 0.7.1; a strict rule: `urgent` only with a following colon, comma, dash, full stop or `fix`, `issue`, `bug`, `outage`, `incident`, `please`, and `drop everything` only before and, now, else or a colon; objective `auto-opened: priority switch`, never your text; ID `AUTO-` and a keyed hash; at most one per session every 10 minutes), pauses the item with its next action kept and moves the session to the child; when the child is finished or cancelled the parent is resumed automatically; any other priority switch, and `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0`, only checkpoint and ask the model to run `eng work interrupt`. Environment only, like the other `engineering.*` keys (`CLAUDE_HR_ENGINEERING__NUDGE=0` switches off the whole reaction to a typed priority switch as well as the nudges) |
+| `engineering.auto_child` | true | an explicit urgent request ("Urgent: ...", "Hotfix: ...", "Emergency ...", "drop everything now", "production is down", "switch to ... now") at the very start of a short prompt (at most 3 lines and 2000 characters), or "stop what you are doing" at the start of any sentence, that is not a question, a slash command, fenced code or a list item, in a session whose work item is active, opens a linked child item (since 0.7.1; a strict rule: `urgent` only with a following `!`, spaced dash, full stop or `fix`, `issue`, `bug`, `outage`, `incident`, `please`, or `urgent:` / `urgent,` plus a request of at least three more words that is no list, enumeration or `name = value`; `drop everything` only before `now` or a colon, never `and`; objective `auto-opened: priority switch`, never your text; ID `AUTO-` and a keyed hash; at most one per session every 10 minutes; ENGINEERING section 8 has every phrase), pauses the item with its next action kept and moves the session to the child; when the child is finished or cancelled the parent is resumed automatically; any other priority switch, and `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0`, only checkpoint and ask the model to run `eng work interrupt`. Environment only, like the other `engineering.*` keys (`CLAUDE_HR_ENGINEERING__NUDGE=0` switches off the whole reaction to a typed priority switch as well as the nudges) |
 | `skills.max_description_chars` | 400 | `skills` and `plugins audit` flag longer listed descriptions |
 
 `doctor` also prints an INFO line, `plain claude`, when `claude` on PATH is the real Claude Code and not the claude-hr shim: editor
@@ -391,7 +391,7 @@ urgent request in a session whose item is active opens a linked child item (`AUT
 session follows it, and goes back to the parent when the child is finished or cancelled; an auto-opened child that alone paused the parent
 resumes it automatically, a parent that you paused with `eng work interrupt` stays paused and the command prints `eng resume`) or is only checkpointed, with a line that asks the model to run `eng work interrupt`; the child, the pending attach in
 `~/.claude-hr/state/eng-pending/` (one small file per clone and work tree, 30 minutes; the first session whose hook runs in that work tree
-takes it) and the capture nudges are described in ENGINEERING section 8.
+takes it; in a submodule or a relative worktree only a prompt that is a priority switch, a substantial request or a correction, or the next session start, takes it) and the capture nudges are described in ENGINEERING section 8.
 Turn the workflow off for one tracked project by deleting `.claude/hr-eng.toml` (hooks go quiet at once; the marked block in `CLAUDE.md` and
 the files under `docs/` stay until you remove them with Git); for one private repository use `eng unenroll --apply --no-auto`.
 GitHub is touched only after a person sets `[github] repo` in `.claude/hr-eng.toml` and reviews it; `eng sync status` shows what
@@ -410,8 +410,11 @@ record made by 0.7.0 gets the label with its next update; when the label lookup 
 in a repository of more than 1000 issues a retry after a lost create response can then open a second record (the plain list reads 1000
 issues at most). A `required_checks` name is 0.7.0's (a letter, digit or `_` first, any text up to 200 characters, no control or invisible
 character, so `Lint & Test` loads); the names read from branch protection are never dropped, they are compared exactly and shown escaped.
-`eng ci` stores HEAD's CI only for an item whose own pull request is at HEAD (or that has none) and says `not this commit, nothing stored`
-for the others. The first GitHub write (`sync push`, `replay`, `resolve`, `discover`) pins the `gh` account for the clone and prints one
+`eng ci` stores HEAD's CI only for an item whose own pull request is at HEAD (or that has none): the pull request of an item is its link, else
+that of the checked-out branch when the item recorded that branch or you name it with `--work ID` (an active, paused or finished item of this
+work tree), else when it is the one active or paused item (with none, the newest finished root item that has no branch, pull request or link,
+so a plain `eng ci` after `eng work finish` and `gh pr create` works and records the branch). Another item stores nothing and is listed as
+`not this commit` (finished ones that were not chosen are not listed). The first GitHub write (`sync push`, `replay`, `resolve`, `discover`) pins the `gh` account for the clone and prints one
 line on stderr; later writes refuse with `BINDING_MISMATCH` when `gh` is signed in as another account and with `ACCOUNT_UNREADABLE` when it
 cannot say which (`gh auth status`, then retry; nothing is queued, also offline), and `eng bind check --pin-account` (which asks first) re-pins;
 `sync status`, `pull` and `ci` never pin or check. None of it has been run against a live GitHub (QUALIFICATION.md). Editing `.claude/hr-eng.toml` and the private
@@ -531,16 +534,29 @@ preparation (the exclude block, then git must confirm that `.claude/hr` and `.cl
 confirm, or tracks files there) before it writes anything; refuses links and unsafe paths on every destination; never overwrites an existing
 file, even with `--overwrite` (a differing file stays and the incoming copy goes to `<review folder>/incoming/engineering/<slug>/...`), and creates
 a new file exclusively (a file that appeared after the plan is kept the same way), owner-only, so nothing is replaced by a race; never touches a
-tracked file. `.claude/hr-eng.toml` of the archive is never written over an existing file, not even an unedited stub (it holds the project's
-boundary: allowed providers, denied tools, GitHub repository, budgets): it goes to the review folder and the import prints the exact `cp` (on
-Windows `copy`) command that puts it in place after you have read it. The one exception to "never overwrites" is an unedited enrollment stub
-other than that file (an empty `CURRENT.md`, the README files of handoff, lessons, plans and decisions, the plan template): a new clone that
+tracked file. `.claude/hr-eng.toml` of the archive is never written by an import, in any state (not over a file you edited, not over an unedited
+stub, not when none exists; it holds the project's boundary: allowed providers, denied tools, GitHub repository, budgets): the incoming copy
+always goes to the review folder (the plan marks a new one `new->review only`). The import prints a copy command (`cp`; on Windows `copy`) only when the
+local file is missing or is the unedited enrollment stub, to run after you have read the file; for a file you edited it prints a compare
+command (`diff INCOMING LOCAL`; on Windows `fc.exe "INCOMING" "LOCAL"`) and you merge by hand; for a folder, a link or a blocked path it prints
+none. No command is printed for a path with any character outside printable ASCII (typographic quotes included) on any system, nor, on Windows,
+for one with `$`, `%`, a backtick or a double quote: copy by hand from the review folder. The one exception to "never overwrites" is an
+unedited enrollment stub other than that file (an empty `CURRENT.md`, the README files of handoff, lessons, plans and decisions, the plan
+template): a new clone that
 enrolled itself has them, and the incoming file replaces them as a compare-and-swap, checked again just before the replace; a file that changed
 meanwhile is kept (`changed while importing: your file was kept`, the incoming copy goes to the review folder). The plan marks them `replaces a
 stub`, and the result says `replaced a stub` or `kept your file`. After a restore do not run `eng handoff write` (the ledger has not seen the
-restored `state.json`): open a claude-hr session in the clone, which rebuilds the ledger from it, or run `claude-hr-ctl eng recover`, then
-`claude-hr-ctl eng status`; `eng handoff write` itself loads an empty ledger from `state.json` first and refuses, naming the IDs, when
-`state.json` lists work items the ledger lacks. A clone joins the registry through an import only when a file was written or
+restored `state.json`). The summary ends with **one line per clone that received plans** that says what comes first: *not enrolled* (no
+`.claude/hr-eng.toml`: copy the reviewed file, or `claude-hr-ctl eng enroll --private --apply`, then `eng recover`), *only the enrollment stub*
+(copy the reviewed file first, then `eng recover`), *your own file* (`eng recover` there now), or a boundary file that is a link, a folder, a
+device or unreadable (never opened: inspect it by hand, then enrol, then recover). The line says "the command printed above" only when a copy
+command was printed, otherwise "copy the reviewed file by hand from the review folder"; an archive with no boundary file for that clone gets
+only the `eng recover` or `eng enroll --private --apply` step; a clone where one file failed is told the restore is partial. Run
+`claude-hr-ctl eng recover` in the clone, then `claude-hr-ctl eng status` (a new session rebuilds the ledger from `state.json` by itself only
+while the ledger has no work items at all). `eng handoff write` loads an empty ledger from `state.json` first and refuses (exit 2) when
+`state.json` lists valid work IDs the ledger lacks: it says to run `eng recover` first, or, when the file cannot be read into the ledger (a
+bad field, a newer schema), names the path and the reason and says to repair the file or upgrade claude-hr; deleting `state.json` is never the
+remedy, it drops those work items too. A clone joins the registry through an import only when a file was written or
 replaced there, or it was registered already. A refused work tree makes `import --apply` finish with exit 1 after the rest was applied; "no
 local clone found" does not. An export from an older version (no `state/engineering`) imports as before; an importer older than 0.7.1 skips
 `state/engineering/` without a word, so install 0.7.1 or newer on the new machine first. A malformed index, a slug that is not 12 lowercase
