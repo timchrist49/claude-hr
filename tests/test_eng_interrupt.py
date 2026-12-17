@@ -765,7 +765,7 @@ STRICT_YES = [
     "stop what you are doing",
     "Stop what you're doing, the login page is broken",
     "emergency: the export deletes customer rows",
-    "OK, fine. Urgent: the export is corrupt",
+    "Urgent: the export is corrupt",
     "switch to the billing bug now",
     "Drop everything now, the login page is down",
     "Drop everything: the export is corrupt",
@@ -778,9 +778,35 @@ STRICT_YES = [
 STRICT_YES_LATE = [
     "OK. drop everything and fix login",
     "Fine. Stop what you're doing, the login page is broken",
+    "OK. Drop everything and fix login",
+]
+# only "stop what you are doing" and "drop everything and" count after a sentence boundary; everything else counts only
+# at the very start (fix round 4: R3-FF3-1, R3-FF3-2, hotfix file names)
+FALSE_POSITIVES = [
+    "Keep the id column. Drop everything else.",
+    "Drop everything else except the header row",
+    "Urgent, high, medium",
+    "Urgent, high, normal, low in that order.",
+    "Sort the tickets by priority. Urgent, high, normal, low in that order.",
+    "Add to config.yml:\nurgent: true\nretries: 3",
+    "Add the field to Ticket; urgent: bool = False",
+    "urgent: true",
+    "Urgent: bool = False in the model",
+    "Urgent: the export is corrupt\n- retries: 3",
+    "Urgent, we use YAML\nretries: 3",
+    "Switch to the tests next",
     "OK. switch to the billing bug now",
+    "OK, fine. Urgent: the export is corrupt",
+    "Fine. Emergency: the export is corrupt",
+    "Fine. Production is down",
+    "Fine. Hotfix: the login page",
+    "Hotfix.py needs a docstring",
+    "Hotfix-branches are cut from main; document that.",
+    "Emergency.py needs a docstring",
+    "Emergency-contacts need a table",
 ]
 STRICT_NO = [
+    *FALSE_POSITIVES,
     "Drop everything after the first comma in the parser",
     "Set ticket.urgent to false by default",
     "sort them, e.g. urgent ones first",
@@ -840,6 +866,7 @@ def test_a_false_positive_of_the_detector_keeps_the_item_active_and_opens_no_chi
         "Add a priority enum with:\nurgent\nnormal",
         "Urgent care is a field name.",
         "Switch to pnpm now that yarn is gone",
+        *FALSE_POSITIVES,
     ):
         out = prompt(top, text)
         assert out is None or "auto-opened" not in line_of(out), text

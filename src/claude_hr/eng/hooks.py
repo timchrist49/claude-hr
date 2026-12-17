@@ -137,21 +137,26 @@ _QUOTED = re.compile(
 )
 _LEADING = re.compile(
     r"(?:(?:urgent|asap|hotfix|stop|wait|hold on|drop that|before that|new priority|switch to|pause this)\b"
-    r"|drop everything(?:\s+(?:and|now|else)\b|\s*:))"
+    r"|drop everything(?:\s+(?:and|now)\b|\s*:))"
 )
-# the high-precision rule that may open a child item (strict_priority_switch): one of these opens the prompt or a sentence
-# (a full stop counts only when white space follows and it is not "e.g." or "i.e."; urgent and drop everything count only
-# with a continuation that makes them a stop-work request; "switch to ... now" only when now ends the clause)
-_STRICT_LEADING = re.compile(
-    r"(?:^|(?<!e\.g)(?<!i\.e)[.!;]\s+|\n)\s*(?:"
-    r"urgent(?=[ \t]*[:!,]|\s+[-–—]+\s|\.(?:\s|$)|\s+(?:fix|issue|bug|outage|incident|please)\b)"
-    r"|hotfix(?:\s*[:!,.\-–—]|\s+(?:needed|required|please|now)\b|\s*$)"
-    r"|emergency\s*(?:[:!,.\-–—]|$)|drop everything(?:\s+(?:and|now|else)\b|\s*:)"
-    r"|stop what you(?:['’]re| are) doing\b"
+# the high-precision rule that may open a child item (strict_priority_switch): one of these is the VERY START of the prompt
+# (a mark glued to a name, as in "Hotfix.py" or "Hotfix-branch", never counts; "switch to ... now" only when now ends the clause)
+_STRICT_START = re.compile(
+    r"(?:urgent(?=[ \t]*!|\s+[-–—]+\s|\.(?:\s|$)|\s+(?:fix|issue|bug|outage|incident|please)\b)"
+    r"|hotfix(?:[ \t]*[:!,]|\s+[-–—]+\s|\s+(?:needed|required|please|now)\b|\s*$)"
+    r"|emergency(?:[ \t]*[:!,]|\s+[-–—]+\s|\s*$)|drop everything(?:\s+(?:and|now)\b|\s*:)"
     r"|(?:production|prod)\s+(?:is\s+)?(?:down|broken)\b"
-    r"|switch to\b[^.!?\n]{0,80}\b(?:right now|now(?=[ \t]*(?:[.!;,:]|\n|$)))"
-    r")"
+    r"|switch to\b[^.!?\n]{0,80}\b(?:right now|now(?=[ \t]*(?:[.!;,:]|\n|$))))"
 )
+# the two explicit stop-work phrases also count at the start of any sentence (a full stop counts only when white space
+# follows and it is not "e.g." or "i.e.")
+_STRICT_ANY_SENTENCE = re.compile(
+    r"(?:^|(?<!e\.g)(?<!i\.e)[.!;]\s+|\n)\s*(?:stop what you(?:['’]re| are) doing\b|drop everything\s+and\b)"
+)
+# "urgent:" / "urgent," count with a request after them: not a single word or an enumeration ("urgent, high, low")
+_STRICT_URGENT_SEP = re.compile(r"urgent[ \t]*[:,]\s*(?!\w+\s*[,/|;:=])(\S.*)", re.S)
+_BLOCK_LINE = re.compile(r"[-*•+]\s|[\w.\-]{1,30}\s*:")  # a list item or "key:" line: the prompt is data, not a request
+STRICT_URGENT_WORDS = 3
 AUTO_CHILD_COOLDOWN = 600  # seconds between two children opened for one session
 STRICT_MAX_LINES = 3  # a longer prompt is a paste, not a request
 STRICT_MAX_CHARS = 2000
@@ -226,11 +231,12 @@ def priority_switch(prompt: Any) -> bool:
 
 
 def strict_priority_switch(prompt: Any) -> bool:
-    """The only prompts that may open a child item: an explicit urgent request (urgent followed by a colon, comma, dash or
-    an incident word, hotfix, emergency, drop everything and/now/else, production is down, stop what you are doing,
-    switch to ... now) at the start of the prompt or of a sentence, not a slash command, not a question (it does not end
-    with "?"), no fenced code, and short (at most 3 lines and 2000 characters: a longer prompt is a paste). Quoted text
-    never counts. It does not need priority_switch to hold: a phrase after "OK." counts too."""
+    """The only prompts that may open a child item: an explicit urgent request at the VERY START of the prompt (urgent
+    followed by a dash, "!" or an incident word, or by a colon or comma and at least 3 more words that are no
+    enumeration and no list or "key:" block; hotfix or emergency as a bare word; drop everything and/now; production is
+    down; switch to ... now), or "stop what you are doing" / "drop everything and" at the start of any sentence. Not a
+    slash command, not a question (it does not end with "?"), no fenced code, and short (at most 3 lines and 2000
+    characters: a longer prompt is a paste). Quoted text never counts."""
     if not isinstance(prompt, str) or len(prompt) > STRICT_MAX_CHARS or "```" in prompt:
         return False
     if prompt.rstrip().endswith("?") or prompt.lstrip().startswith("/"):
@@ -238,7 +244,12 @@ def strict_priority_switch(prompt: Any) -> bool:
     if sum(1 for line in prompt.splitlines() if line.strip()) > STRICT_MAX_LINES:
         return False
     lead = _unquoted(prompt[:PROMPT_WINDOW]).lower().lstrip("*_>#-–—:.,!¡ \t\r\n")
-    return bool(_STRICT_LEADING.search(lead))
+    if _STRICT_START.match(lead) or _STRICT_ANY_SENTENCE.search(lead):
+        return True
+    sep = _STRICT_URGENT_SEP.match(lead)
+    if not sep or len(sep.group(1).split()) < STRICT_URGENT_WORDS:
+        return False
+    return not any(_BLOCK_LINE.match(line.strip()) for line in lead.splitlines()[1:])
 
 
 def substantial_without_work(prompt: Any) -> bool:
