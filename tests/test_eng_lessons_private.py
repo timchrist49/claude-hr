@@ -322,6 +322,40 @@ def test_curate_seals_a_lesson_promoted_by_070_and_says_so(eng, tmp_path):
     assert "not sealed" not in session_text(top, "s-sealed")
 
 
+@pytest.mark.parametrize("to", ["client", "shared"])
+def test_a_lesson_0_7_0_shared_to_the_user_store_stays_approved_and_curate_seals_it(
+    eng, tmp_path, to
+):
+    """R4-F2-1 by command: a copy without its record (what 0.7.0 wrote) is retrieved by another project and sealed."""
+    import os
+    import re
+
+    acme = private_tree(tmp_path, "acme-app", "acme")
+    other = private_tree(tmp_path, "acme-site", "acme")
+    lesson_id = capture(eng, acme)
+    assert promote(eng, acme, lesson_id).code == 0
+    shared = eng(acme, "lesson", "share", lesson_id, "--to", to, "--authorized-by", "Bob")
+    assert shared.code == 0, shared.err
+    (copy,) = [
+        p
+        for p in Path(os.environ["CLAUDE_HR_HOME"]).rglob(f"{lesson_id}.md")
+        if p.parent.name != "archive"
+    ]
+    copy.write_text(
+        re.sub(r"^promotion: .*\n", "", copy.read_text(encoding="utf-8"), flags=re.M),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert f"[lesson {lesson_id}]" in eng(other, "lesson", "search", KEYWORD).out
+    run = eng(other, "lesson", "curate")
+    assert f"approved under 0.7.0 ({to} store), not sealed (its Log names Bob)" in run.out
+    sealed = eng(other, "lesson", "curate", "--seal-legacy", lesson_id)
+    assert f"sealed {lesson_id}: its promotion record now names Bob" in sealed.out
+    assert "promotion: " in copy.read_text(encoding="utf-8")
+    assert f"[lesson {lesson_id}]" in eng(other, "lesson", "search", KEYWORD).out
+    assert "not sealed" not in eng(other, "lesson", "curate").out
+
+
 # ---- E4, E2: specialists and proposals by command --------------------------------------------------------------------------
 SPEC = [
     "--name", "archive-reviewer", "--trigger", "Reviews zipapp packaging changes.", "--role", "reviewer",

@@ -5373,7 +5373,12 @@ def test_the_plans_of_two_work_trees_travel_to_another_machine(world):
     assert (app_b / ".claude/hr/plans/p1.md").read_text(encoding="utf-8") == PLAN_P1
     assert (app_b / ".claude/hr/handoff/state.json").read_text(encoding="utf-8") == STATE_JSON
     assert (solo_b / ".claude/hr/decisions/d1.md").read_text(encoding="utf-8") == DECISION
-    assert (solo_b / ".claude/hr-eng.toml").is_file()
+    assert not (
+        solo_b / ".claude/hr-eng.toml"
+    ).exists()  # R4-SEC-3: the boundary file is never written by an import
+    assert [
+        p.read_bytes() for p in b.migrate_dir.glob("*/incoming/engineering/*/.claude/hr-eng.toml")
+    ]
     for top in (app_b, solo_b):
         assert git(top, "status", "--porcelain") == "", "nothing of it shows in git"
     assert solo_b in registered_paths() and app_b in registered_paths()
@@ -6088,6 +6093,10 @@ def test_a_freshly_enrolled_clone_gets_the_handoff_of_the_old_machine_not_the_st
         "eng handoff write" not in run.text
     )  # R3-FA-1: it would write an empty ledger over the restored state.json
     assert "claude-hr-ctl eng recover" in run.text
+    assert (
+        "open a claude-hr session" not in run.text
+    )  # R4-F2-3: a session hydrates only an empty ledger
+    assert "only while the ledger has no work items" in run.text
     assert run.report.counts["eng_replaced"] >= 1 and run.report.counts["eng_failed"] == 0
     incoming = [p for p in b.migrate_dir.glob(f"*/incoming/engineering/{slug}/**/*") if p.is_file()]
     assert {p.name for p in incoming} == {"README.md", "hr-eng.toml"}, (
@@ -6099,6 +6108,70 @@ def test_a_freshly_enrolled_clone_gets_the_handoff_of_the_old_machine_not_the_st
     assert str(app_b / ".claude/hr-eng.toml") in run.text  # the exact copy command
     again = world.importing(b, apply=True)
     assert again.report.ok and again.report.counts["eng_replaced"] == 0
+
+
+A_BOUNDARY = '[project]\nclient = "acme"\nobjective = "ship it"\nmode = "private"\n[github]\nrepo = "acme/app"\n'
+
+
+@pytest.mark.parametrize("state", ["stub", "absent", "edited", "dir", "blocked"])
+def test_the_boundary_file_is_never_written_and_the_copy_hint_fits_the_local_state(
+    world, monkeypatch, state
+):
+    """R4-F2-5, R4-SEC-2, R4-SEC-3: an archive's hr-eng.toml goes to the review folder in every state; the copy command is
+    printed only for the unedited stub or no file; an edited file gets a compare line; a folder or a blocked path none."""
+    make_worktree(
+        world.a,
+        "app",
+        origin=APP_ORIGIN,
+        files={".claude/hr-eng.toml": A_BOUNDARY, ".claude/hr/plans/p1.md": PLAN_P1},
+    )
+    world.export()
+    b = world.machine_b()
+    clone = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    local = clone / ".claude/hr-eng.toml"
+    stub = local.read_bytes()
+    if state == "absent":
+        local.unlink()
+    elif state == "edited":
+        local.write_bytes(stub + b'[tools]\ndeny = ["Bash"]\n')
+    elif state == "dir":
+        local.unlink()
+        local.mkdir()
+    elif state == "blocked":  # a state the plan could not see: the path became unusable after it
+        real = migrate._eng_state
+        monkeypatch.setattr(
+            migrate,
+            "_eng_state",
+            lambda t, f, cap: "blocked" if f.rel.endswith("hr-eng.toml") else real(t, f, cap),
+        )
+    mine = local.read_bytes() if local.is_file() else None
+    run = world.importing(b, apply=True)
+    assert run.report.ok, run.text
+    (copy,) = [p for p in b.migrate_dir.glob("*/incoming/engineering/*/.claude/hr-eng.toml")]
+    assert copy.read_bytes() == A_BOUNDARY.encode()  # kept for review, in every state
+    assert (
+        local.read_bytes() if local.is_file() else None
+    ) == mine  # and nothing was written into the tree
+    copy_cmd = migrate._copy_command(copy, local)
+    compare_cmd = migrate._copy_command(copy, local, compare=True)
+    assert (copy_cmd in run.text) == (state in ("stub", "absent")), run.text
+    assert "is the project's boundary file" in run.text and str(copy) in run.text
+    if state == "edited":
+        assert f"compare: {compare_cmd}" in run.text and "merge" in run.text
+    else:
+        assert "compare:" not in run.text
+    if state in ("dir", "blocked"):
+        assert "look at it by hand" in run.text
+
+
+def test_the_copy_command_is_withheld_for_a_windows_path_the_shell_would_expand(monkeypatch):
+    monkeypatch.setattr(migrate.paths, "IS_WINDOWS", True)
+    ok = migrate._copy_command(
+        Path("C:/r/incoming/hr-eng.toml"), Path("C:/w/app/.claude/hr-eng.toml")
+    )
+    assert ok.startswith('copy "C:')
+    for bad in ("$HOME", "%USERPROFILE%", "a`b"):
+        assert migrate._copy_command(Path(f"C:/{bad}/x.toml"), Path("C:/w/y.toml")) == ""
 
 
 def test_a_second_clone_that_appears_later_changes_no_slug(world):

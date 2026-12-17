@@ -1167,21 +1167,56 @@ def test_a_forged_share_line_never_approves_a_candidate(store):
     assert kinds(store, lid) == ["unpromoted approval"]
 
 
+def _strip_record(path: Path) -> None:
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
 @pytest.mark.parametrize("to", ["client", "shared"])
-def test_a_071_share_copy_without_its_record_and_with_an_edited_procedure_stays_a_candidate(
+def test_a_record_less_copy_in_the_user_level_store_is_approved_under_0_7_0_and_seals(
     tmp_path, user_dir, store, to
 ):
+    """R4-F2-1: what 0.7.0 wrote into the user-level store (a share line, no record) must not strand."""
     lid = cap(store).lesson.id
     assert approve(store, lid).ok
     store.share(lid, to=to, authorized_by="bob", now=at(5))
-    folder = user_dir / ("acme" if to == "client" else "shared")
-    path = folder / f"{lid}.md"
-    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
-    path.write_text(text.replace("Hello, Ada!", "Hello, Eve!"), encoding="utf-8", newline="\n")
+    path = user_dir / ("acme" if to == "client" else "shared") / f"{lid}.md"
+    _strip_record(path)
     other = LessonStore(tmp_path / "other", client="acme", user_dir=user_dir)
     got = other.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", True)
+    assert ids(other.search(changed_paths=["app/x.py"])) == [lid]
+    found = [f for f in other.curate(now=at(6)) if f.kind == L.LEGACY]
+    assert f"approved under 0.7.0 ({to} store), not sealed" in found[0].detail
+    assert other.seal_legacy(now=at(7)) == [(lid, "bob")]
+    after = other.get(lid)
+    assert (after.legacy, after.promotion["by"]) == (False, "bob") and after.status == "approved"
+
+
+def test_a_share_line_in_the_project_folder_never_approves_even_with_the_store_folder_name(
+    tmp_path, user_dir, store
+):
+    lid = cap(store).lesson.id
+    _forge_070(store, lid, line=f"- {at(1)} shared (shared) authorized by alice")
+    got = store.get(lid)
     assert (got.status, got.unsealed, got.legacy) == ("candidate", L.UNPROMOTED, False)
-    assert other.search(changed_paths=["app/x.py"]) == [] and other.seal_legacy() == []
+    assert store.search(changed_paths=["app/x.py"]) == [] and store.seal_legacy() == []
+
+
+def test_curate_for_an_unprovable_user_level_lesson_does_not_advise_promote(
+    tmp_path, user_dir, store
+):
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    _strip_record(path)
+    text = path.read_text(encoding="utf-8").replace("shared (client) authorized by", "noted by")
+    path.write_text(text, encoding="utf-8", newline="\n")
+    other = LessonStore(tmp_path / "other", client="acme", user_dir=user_dir)
+    detail = [f for f in other.curate(now=at(6)) if f.kind == L.UNPROMOTED][0].detail
+    assert "promote" not in detail.replace("`promote` refuses", "") and "client store" in detail
+    assert f"lesson share {lid} --to client" in detail
 
 
 def test_a_071_share_writes_the_record_into_the_copy_so_the_share_is_provable(

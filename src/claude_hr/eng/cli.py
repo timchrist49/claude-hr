@@ -1952,25 +1952,47 @@ def _active_plan(ctx: common.Ctx):
         )
 
 
-def _hydrate_before_write(ctx, led) -> list[str]:
-    """The IDs state.json lists that `led` lacks, after a ledger with no work at all took them from it (as SessionStart
-    does): a clone whose ledger was opened before state.json arrived (a pull, an import) must not overwrite it."""
+def _hydrate_before_write(ctx, led) -> tuple[list[str], Exception | None]:
+    """(the IDs state.json lists that `led` lacks, why hydrate rejects state.json or None), after a ledger with no work at
+    all took them from it (as SessionStart does): a clone whose ledger was opened before state.json arrived (a pull, an
+    import) must not overwrite it. Only valid work IDs count: one junk entry does not block every write. A ledger that
+    holds work is checked by a dry run (rolled back), so the refusal can name the reason `eng recover` would fail with."""
     from . import handoff, state
+    from .model import WORK_ID
 
     shared = handoff.read_state(ctx.top, ctx.cfg.layout) or {}
     work = shared.get("work")
     listed = (
-        [w["id"] for w in work if isinstance(w, dict) and isinstance(w.get("id"), str)]
+        [
+            w["id"]
+            for w in work
+            if isinstance(w, dict) and isinstance(w.get("id"), str) and WORK_ID.match(w["id"])
+        ]
         if isinstance(work, list)
         else []
     )
+    err: Exception | None = None
     if listed and not led.list_work(here_only=False):
         try:
             state.hydrate(led, shared)
-        except Exception:  # noqa: BLE001 - unreadable shared state: the refusal below names `eng recover`
-            pass
+        except Exception as exc:  # noqa: BLE001 - unreadable shared state: the refusal names why
+            err = exc
     held = {w["id"] for w in led.list_work(here_only=False)}
-    return [i for i in listed if i not in held]
+    lacking = [i for i in listed if i not in held]
+    if lacking and err is None:
+
+        class _DryRun(Exception):
+            pass
+
+        try:
+            with led.tx():
+                state.hydrate(led, shared)
+                raise _DryRun
+        except _DryRun:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            err = exc
+    return lacking, err
 
 
 @common.guarded
@@ -1983,12 +2005,22 @@ def cmd_handoff_write(args) -> int:
     active = _active_plan(ctx)
     if common.ledger_exists(ctx):
         with common.open_ledger(ctx) as led:
-            lacking = _hydrate_before_write(ctx, led)
+            lacking, why = _hydrate_before_write(ctx, led)
             if lacking:
+                named = f"{', '.join(lacking[:5])}{' ...' if len(lacking) > 5 else ''}"
+                if why is not None:
+                    if getattr(why, "code", "") == "ledger-busy":
+                        raise why
+                    path = Path(ctx.top) / ctx.cfg.layout.handoff / handoff.STATE_NAME
+                    return common.refuse(
+                        f"{path} lists work items this clone's ledger lacks ({named}), but it cannot be read into the "
+                        f"ledger: {why}. Writing now would drop them. Repair or delete that file, then run "
+                        "`claude-hr-ctl eng handoff write` again"
+                    )
                 return common.refuse(
                     f"{ctx.cfg.layout.handoff}/{handoff.STATE_NAME} lists work items this clone's ledger lacks "
-                    f"({', '.join(lacking[:5])}{' ...' if len(lacking) > 5 else ''}); writing now would drop them. "
-                    "Run `claude-hr-ctl eng recover` (or open a claude-hr session here) first"
+                    f"({named}); writing now would drop them. Run `claude-hr-ctl eng recover` first (a new session "
+                    "rebuilds a ledger only while it has no work items at all)"
                 )
             st = _fresh_state(ctx, led, active)
             written = handoff.write_handoff(ctx.top, ctx.cfg, st, active)

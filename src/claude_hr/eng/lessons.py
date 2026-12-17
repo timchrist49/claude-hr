@@ -870,8 +870,12 @@ def render_lesson(lesson: Lesson) -> str:
 # recompute it can forge a record; what stops that is the permission prompt on `promote` and on edits to the lessons folder.
 _SEALED_SECTIONS = ("Symptom", "Failed approach", "Procedure", "Applies", "Does not apply")
 # Only the 0.7.0 `promoted by` line can prove a record-less approval. A share line (`shared (client) authorized by`) is
-# written by 0.7.1 together with a record and is typed as easily by hand, so it never approves on its own.
+# written by 0.7.1 together with a record and is typed as easily by hand, so in a project folder it never approves.
 _PROMOTER = re.compile(r"^- (\S+) promoted by (.+?)(?= \(trials passed|\Z| as guidance only)")
+# 0.7.0 wrote no record into a copy it shared to the user-level store, only this line. It counts as approval solely for a
+# file the store itself read from the user-level client/shared folder (`lesson.where`, never file content): that folder
+# is not writable by repository content. In the project's lessons folder the same line is a forgery (SEC2-B2-1).
+_SHARER = re.compile(r"^- (\S+) shared \((?:client|shared)\) authorized by (.+)")
 
 
 _DEMOTED = re.compile(
@@ -913,21 +917,27 @@ def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
     """(person, stamp) of the newest `promoted by` Log line a 0.7.0 promote wrote, when the person is a person.
 
     A line in the 0.7.1 form (`(trials passed: ...)`) is no 0.7.0 approval: 0.7.1 also writes a record, so a lesson
-    that has the line and no record had its record taken out by hand. A share line never counts (see _PROMOTER)."""
+    that has the line and no record had its record taken out by hand. In the user-level store only (see _SHARER) the
+    newest share line is the fallback when no `promoted by` line proves it: the person is then the sharer."""
+    shared: tuple[str, str] | None = None
     for line in reversed(lesson.sections["Log"].split("\n")):
         if _DEMOTED.match(line):
-            return None  # demoted after it was promoted: the promotion no longer stands
+            return shared  # demoted after it was promoted: the promotion no longer stands
+        s = _SHARER.match(line) if lesson.where != "project" else None
+        if s and shared is None:
+            try:
+                shared = _person(s.group(2), "approver", "self-approval"), s.group(1)
+            except EngError:
+                return None
         m = _PROMOTER.match(line)
         if m:
-            if line[m.end() :].startswith(" (trials passed"):
-                return None
-            if LessonStore._gate(lesson):
-                return None  # 0.7.0 promoted only after both trials: a file whose trials say otherwise was not
+            if line[m.end() :].startswith(" (trials passed") or LessonStore._gate(lesson):
+                return shared  # 0.7.0 promoted only after both trials: a file whose trials say otherwise was not
             try:
                 return _person(m.group(2), "approver", "self-approval"), m.group(1)
             except EngError:
-                return None
-    return None
+                return shared
+    return shared
 
 
 def approval_problem(lesson: Lesson) -> str:
@@ -2345,8 +2355,13 @@ class LessonStore:
             if lesson.legacy:
                 found = _log_promoter(lesson)
                 who = f" (its Log names {found[0]})" if found else ""
+                kind = (
+                    LEGACY
+                    if lesson.where == "project"
+                    else LEGACY.replace(",", f" ({lesson.where} store),", 1)
+                )
                 detail = (
-                    f"{LEGACY}{who}: it is still retrieved, but nothing but its Log line proves a person approved it; "
+                    f"{kind}{who}: it is still retrieved, but nothing but its Log line proves a person approved it; "
                     "review it, then `claude-hr-ctl eng lesson curate --seal-legacy` (a person's act)"
                 )
                 findings.append(Finding(LEGACY, [lesson.id], detail))
@@ -2355,13 +2370,24 @@ class LessonStore:
                     f"it is read as a candidate: review it, record both trials if they changed, then "
                     f"`claude-hr-ctl eng lesson promote {lesson.id} --approver NAME`"
                 )
+                if lesson.where != "project":  # `promote` refuses a user-level lesson (see _own)
+                    fix = (
+                        f"it is read as a candidate and lives in the {lesson.where} store, where `promote` refuses: "
+                        f"delete {lesson.path} by hand (archiving does not help, `share` refuses while an archived "
+                        f"copy exists), then in the project that owns it run "
+                        f"`claude-hr-ctl eng lesson share {lesson.id} --to {lesson.where} --authorized-by NAME`"
+                    )
                 if lesson.unsealed == UNPROMOTED:
                     what = (
                         "its file says approved but carries no promotion record"
                         if lesson.promotion is None
                         else "its file says approved, but its promotion record does not hold"
                     )
-                    if lesson.promotion is None and not _log_promoter(lesson):
+                    if (
+                        lesson.promotion is None
+                        and not _log_promoter(lesson)
+                        and lesson.where == "project"
+                    ):
                         what += (
                             " and its Log has no 0.7.0 'promoted by' line (approved but unprovable: a lesson promoted "
                             "under 0.7.0 whose Log line was trimmed away looks the same, and promoting it again "
