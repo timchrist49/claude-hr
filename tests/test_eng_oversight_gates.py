@@ -1836,6 +1836,10 @@ def test_a_plan_path_of_another_work_tree_is_not_the_plan_the_prompt_names(tmp_p
     assert named(f"review {here}/docs/plans/a.md") == "docs/plans/a.md"
     assert named(f"review {str(top)}\\docs\\plans\\a.md") == "docs/plans/a.md"
     assert named("review /home/other/clone/docs/plans/a.md") == ""
+    assert (
+        named(f"review /mnt/x{here}/docs/plans/a.md") == ""
+    )  # another path that merely ends with this one
+    assert named(f"open ({here}/docs/plans/a.md)") == "docs/plans/a.md"
     assert named("review ../sibling/docs/plans/a.md") == ""
     assert named("review xdocs/plans/a.md") == ""
     # two plan files that differ only in case (a case-sensitive file system): the spelling of the prompt decides

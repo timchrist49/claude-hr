@@ -1707,7 +1707,8 @@ def _plan_boundary(low: str, pos: int, top_low: str) -> bool:
     if prev != "/":
         return not (prev.isalnum() or prev in "_-")
     before = low[: pos - 1]
-    return before.endswith(top_low) or re.search(r"(^|[^\w./-])\.$", before) is not None
+    # this work tree's own path as a whole path (a longer path that merely ends with it is another one), or a './'
+    return re.search(r"(^|[^\w./-])(" + re.escape(top_low) + r"|\.)$", before) is not None
 
 
 def _plan_revision(top_dir: Path, item: dict | None, named: str = "") -> tuple[str, int]:
