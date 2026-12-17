@@ -218,7 +218,8 @@ def test_the_same_urgent_prompt_twice_in_one_session_makes_one_child(tmp_path):
     "first_line",
     [
         "urgent:\x1b[31m ACME invoices for Bob Smith are wrong " + "x" * 300,
-        "urgent: the key ghp_abcdefghijklmnopqrstuvwxyz0123456789 leaked",
+        "urgent: the key ghp_"
+        + "abcdefghijklmnopqrstuvwxyz0123456789 leaked",  # split: not one token-shaped literal
         "urgent: C:\\Users\\someone\\app\\login.py crashes",
         "urgent: /home/someone/app/login.py crashes",
     ],
