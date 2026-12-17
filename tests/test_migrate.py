@@ -5373,7 +5373,12 @@ def test_the_plans_of_two_work_trees_travel_to_another_machine(world):
     assert (app_b / ".claude/hr/plans/p1.md").read_text(encoding="utf-8") == PLAN_P1
     assert (app_b / ".claude/hr/handoff/state.json").read_text(encoding="utf-8") == STATE_JSON
     assert (solo_b / ".claude/hr/decisions/d1.md").read_text(encoding="utf-8") == DECISION
-    assert (solo_b / ".claude/hr-eng.toml").is_file()
+    assert not (
+        solo_b / ".claude/hr-eng.toml"
+    ).exists()  # R4-SEC-3: the boundary file is never written by an import
+    assert [
+        p.read_bytes() for p in b.migrate_dir.glob("*/incoming/engineering/*/.claude/hr-eng.toml")
+    ]
     for top in (app_b, solo_b):
         assert git(top, "status", "--porcelain") == "", "nothing of it shows in git"
     assert solo_b in registered_paths() and app_b in registered_paths()
