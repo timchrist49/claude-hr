@@ -580,6 +580,10 @@ class Machine:
         seen: dict[str, tuple] = {}
         for root, dirs, files in os.walk(self.home):
             for name in dirs + files:
+                if (
+                    name == "maintenance.lock"
+                ):  # git's background maintenance makes and removes it at any moment
+                    continue
                 path = Path(root) / name
                 rel = path.relative_to(self.home).as_posix()
                 in_hr = rel == ".claude-hr" or rel.startswith(".claude-hr/")
