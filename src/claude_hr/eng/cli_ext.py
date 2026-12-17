@@ -1695,7 +1695,6 @@ def review_record(args: Any) -> int:
         led.get(args.id)  # an unknown work ID is a refusal before anything is written
         extra: dict[str, Any] = {}
         read = 0
-        fresh_read = False
         if args.subject in checksmod._PLAN_REVIEW_SUBJECTS:
             # the plan this review is about and the revision its reviewer READ: that of the newest counted plan-reviewer
             # dispatch for this plan (a plan revised after the reviewer ran is not covered; one sent before the item was
@@ -1717,21 +1716,20 @@ def review_record(args: Any) -> int:
                 extra["plan"] = rel
             read = checksmod.plan_read_revision(led, args.id, rel, current)
             extra["plan_revision"] = current if evidence else read
-            # a reviewer sent before the item existed vouches only for the plan as it was when it read it: for the plan as it is
-            # now (read == current) it is independent evidence at any age; for a plan revised since, only a dispatch after the
-            # item's last change (the time-bounded check below) is, and the review then covers the revision read
-            fresh_read = bool(read) and read >= current
-        if args.verdict in checksmod.APPROVING and evidence:
+        approving = args.verdict in checksmod.APPROVING
+        if approving and evidence:
             extra["independent_evidence"] = evidence
-        elif (
-            args.verdict in checksmod.APPROVING
-            and not fresh_read
-            and not checksmod.independent_dispatch_seen(led, args.id)
-        ):
-            # no reviewer, plan-reviewer or architect was dispatched here since the last change (for a plan: none sent to
-            # this plan that read its current revision): stored, but it clears nothing
-            extra["claimed_verdict"] = args.verdict
-            args.verdict = checksmod.SELF_APPROVED
+        elif approving:
+            dispatched = checksmod.independent_dispatch_seen(led, args.id)
+            if not dispatched and not read:
+                # no reviewer, plan-reviewer or architect was dispatched here since the last change (for a plan: none sent to
+                # this plan at any time): stored, but it clears nothing
+                extra["claimed_verdict"] = args.verdict
+                args.verdict = checksmod.SELF_APPROVED
+            elif not dispatched:
+                # independent only because a plan reviewer read this plan, possibly before the item existed: the approval
+                # covers the revision it read, and a scope change after that revision is not answered by it
+                extra["read_only"] = True
         seq = checksmod.record_review(
             led,
             args.id,
@@ -1749,8 +1747,8 @@ def review_record(args: Any) -> int:
             "this approval is stored as self_approved and clears nothing: no independent reviewer (reviewer, plan-reviewer or "
             "architect) was observed after the last change of the work item"
             + (
-                f", and no plan-reviewer that read the current revision of {extra['plan']} was seen (one sent to the plan "
-                "before this work item existed counts while the plan has not changed since)"
+                f", and no plan-reviewer sent to {extra['plan']} was seen (one counts at any time, also before this work item "
+                "existed, when its prompt named the plan file)"
                 if extra.get("plan")
                 else ""
             )

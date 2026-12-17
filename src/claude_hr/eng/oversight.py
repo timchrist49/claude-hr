@@ -109,6 +109,7 @@ class Trigger:
     reason: str
     role: str  # plugin-qualified: "hr-engineering:reviewer"
     severity: str  # one of SEVERITIES
+    plan_revision: int = 0  # scope-change: the revision of the plan it fired at (a review answers it only when it read that one)
 
 
 def triggers(facts: Any) -> list[Trigger]:
@@ -167,6 +168,7 @@ def triggers(facts: Any) -> list[Trigger]:
                 f"substantial scope change ({' and '.join(parts)}): the plan needs an independent review against the original brief",
                 _role("plan-reviewer"),
                 "review",
+                _int(_get(facts, "plan_current_revision")),
             )
         )
     # `plan_review` (set by the commands that know the ledger): why a plan was created or revised since its last review, "" when
@@ -254,6 +256,7 @@ def plan_scope_facts(loaded: Any, since: int = 0) -> dict[str, int]:
         "requirements_changed": len(changed),
         "requirements_total": len(_get(loaded, "requirements", None) or []),
         "plan_revisions": counted,
+        "plan_current_revision": revision,
         "new_deliverables": len(_get(loaded, "deliverables", None) or []) if revision <= 1 else 0,
     }
 

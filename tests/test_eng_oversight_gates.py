@@ -1040,7 +1040,7 @@ def test_a_dispatch_for_another_plan_covers_nothing_and_neither_does_an_item_les
         },
     ]  # fmt: skip
     with Ledger.open(top) as led:
-        led.set_meta(H.FLIGHT_META, json.dumps(flight))
+        led.set_meta(H.FLIGHT_META, json.dumps([{"tree": led.tree_label, **e} for e in flight]))
     assert "4 requirements" in plan_reason(top, ctx)
     run = record(eng, top, "plan", "approved")  # independent (a dispatch was seen) ...
     assert run.code == 0 and "no plan-reviewer dispatch for docs/plans/p.md was seen" in run.out
@@ -1049,7 +1049,7 @@ def test_a_dispatch_for_another_plan_covers_nothing_and_neither_does_an_item_les
     # an item-less dispatch for THIS plan at its revision 3 is what the next approval covers
     flight.append(dict(flight[0], id="m3", plan=PLAN_REL, plan_revision=3))
     with Ledger.open(top) as led:
-        led.set_meta(H.FLIGHT_META, json.dumps(flight))
+        led.set_meta(H.FLIGHT_META, json.dumps([{"tree": led.tree_label, **e} for e in flight]))
     assert record(eng, top, "plan", "approved").code == 0
     assert last_review(top)["plan_revision"] == 3
     assert plan_reason(top, ctx) == ""
@@ -1823,26 +1823,117 @@ def test_a_plan_reviewer_is_recorded_against_the_plan_its_prompt_names(tmp_path,
 def test_a_plan_reviewer_that_read_an_older_revision_does_not_clear_a_scope_change(
     tmp_path, eng, monkeypatch
 ):
-    # R4-FG1-2 / F2-SCOPE-CHANGE-BYPASS: sent before the item existed, the reviewer vouches only for the plan as it was
+    # R4-FG1-2 / F2-SCOPE-CHANGE-BYPASS / R5-LEAD-2: sent before the item existed, the reviewer is independent evidence and the
+    # approval covers the revision it read; the scope change that came after it is not answered by it
     top = enrolled(tmp_path / "repo")
     fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), requirements=4)
     pre_item_dispatch(top, monkeypatch, revision=2)
     plan_item(top)
     plan_ctx(top, monkeypatch)
     monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
-    # the plan is revised once more after the reviewer read it
+    # the plan is revised once more (one ID: a single finding applied) after the reviewer read it
     fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), (3, TODAY, "R3"), requirements=4)
-    for subject in ("scope-change", "requirements-intake", "plan"):
-        run = record(eng, top, subject, "approved")
-        assert run.code == 0 and "self_approved" in run.out, subject
-        assert last_review(top)["verdict"] == "self_approved"
-        assert "no plan-reviewer that read the current revision of docs/plans/p.md" in run.out
-    assert "scope-change" in blockers(top, "scope-change")
-    # a dispatch AFTER the change still makes an approval independent, and it covers the revision that reviewer read
+    run = record(eng, top, "plan", "approved")
+    assert run.code == 0 and "self_approved" not in run.out
+    data = last_review(top)
+    assert (data["verdict"], data["plan_revision"]) == ("approved", 2)  # it covers what it read
+    assert (
+        data["read_only"] is True
+    )  # independent only because a reviewer read it, before the item existed
+    scope3 = oversight.Trigger("scope-change", "why", REVIEWER, "review", 3)
+    scope2 = oversight.Trigger("scope-change", "why", REVIEWER, "review", 2)
+    with Ledger.open(top) as led:
+        assert [b.subject for b in checks._trigger_blockers(led, "W1", [scope3])] == [
+            "scope-change"
+        ]
+        assert checks._trigger_blockers(led, "W1", [scope2]) == []  # revision 2 is what it read
+    # a reviewer sent to the plan AFTER the revision reads revision 3, and that approval answers the scope change
     plan_dispatch(top, 3, "late1")
     assert record(eng, top, "scope-change", "approved").code == 0
-    assert last_review(top)["verdict"] == "approved"
-    assert blockers(top, "scope-change") == []
+    assert last_review(top)["plan_revision"] == 3 and "read_only" not in last_review(top)
+    with Ledger.open(top) as led:
+        assert checks._trigger_blockers(led, "W1", [scope3]) == []
+
+
+def test_the_scope_change_trigger_knows_the_plan_revision_it_fired_at(tmp_path, eng, monkeypatch):
+    # R5-LEAD-3: the trigger carries the revision, so that an approval that rests only on a reviewer who read an older one
+    # (read_only) can be told from one that read it (the other approvals answer as they always did)
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), (3, TODAY, "R3"), requirements=4)
+    plan_item(top)
+    ctx = plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+    with Ledger.open(top) as led:
+        due = cli_ext.due_triggers(
+            ctx, led, led.get("W1"), "", check_definition=False, scope_since=2
+        )
+    scope = [t for t in due if t.name == "scope-change"]
+    assert scope and scope[0].plan_revision == 3
+
+
+def _second_initiative(tmp_path, monkeypatch, *, old_open: bool):
+    """The repository already has the first initiative's item W0 (plan old.md); the new plan new.md is a draft. A session s1 was
+    attached to W0 at its start. The plan reviewer is sent to new.md (named in the prompt) before any item for it exists."""
+    top = enrolled(tmp_path / "repo")
+    (top / "docs" / "plans").mkdir(parents=True, exist_ok=True)
+    for name in ("old.md", "new.md"):
+        (top / "docs" / "plans" / name).write_text("# plan\n", encoding="utf-8")
+    monkeypatch.setattr(
+        H,
+        "_load_plan",
+        lambda top_dir, cfg, rel: SimpleNamespace(revision=2, path=rel or "docs/plans/old.md"),
+    )
+    with Ledger.open(top, create=True) as led:
+        led.new_work("W0", "first initiative", ["done"], plan="docs/plans/old.md")
+        led.attach_session("s1", "W0", "auto")
+        if not old_open:
+            led.mark_locally_checked("W0", "fp")
+    prompt = "Review docs/plans/new.md: every requirement needs an implementing step."
+    assert (
+        dispatch(top, "hr-engineering:plan-reviewer", call="x1", prompt=prompt, session="s1")
+        is None
+    )
+    return top
+
+
+@pytest.mark.parametrize("old_open", [True, False])
+def test_a_plan_reviewer_sent_while_another_item_was_attached_still_covers_the_new_plan(
+    tmp_path, eng, monkeypatch, old_open
+):
+    # R5-LEAD-1: the documented flow for the SECOND initiative: the session is attached to the first initiative's item (open, or
+    # finished in this session); the dispatch lands on that item or in the meta, and neither may hide it from the new item
+    from claude_hr.eng import plan as planmod
+
+    top = _second_initiative(tmp_path, monkeypatch, old_open=old_open)
+    reqs = [
+        SimpleNamespace(
+            id=f"R{n}", text="t", disposition="open", acceptance="a", evidence="", files=()
+        )
+        for n in range(1, 5)
+    ]
+    log = [{"rev": "1", "date": TODAY, "added": ""}, {"rev": "2", "date": TODAY, "added": ""}]
+    monkeypatch.setattr(
+        planmod,
+        "load_plan",
+        lambda top_dir, rel: SimpleNamespace(
+            revision=2, revisions=log, requirements=reqs, deliverables=[], path=rel, objective=""
+        ),
+    )
+    with Ledger.open(top) as led:
+        led.new_work("W1", "second initiative", ["it ships"], plan="docs/plans/new.md")
+    ctx = plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+    assert "4 requirements" in plan_reason(top, ctx, "W1")  # a dispatch alone covers nothing
+    run = eng(top, "review", "record", "W1", "--subject", "plan", "--verdict", "approved")
+    assert run.code == 0 and "self_approved" not in run.out, run.out
+    with Ledger.open(top) as led:
+        data = [e for e in led.events("W1", 50) if e["kind"] == "review"][-1]["data"]
+    assert (data["verdict"], data["plan"], data["plan_revision"]) == (
+        "approved",
+        "docs/plans/new.md",
+        2,
+    )
+    assert plan_reason(top, ctx, "W1") == ""
 
 
 def test_a_hydrated_dispatch_and_observe_are_shown_never_counted(tmp_path, eng, monkeypatch):

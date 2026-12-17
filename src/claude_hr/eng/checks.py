@@ -931,22 +931,64 @@ def _norm_rel(value: Any) -> str:
 
 
 def plan_read_revision(ledger, work_id: str, plan_rel: str, current: int) -> int:
-    """The revision of the plan `plan_rel` that the independent plan reviewer READ: the plan_revision stored on the newest
-    plan-reviewer dispatch FOR THAT PLAN (the dispatch hook stores the plan path with it), capped at `current`. A plan-reviewer
-    sent before the item existed (the eng-plan flow: plan new, plan-reviewer, work new) counts: unlike every other review
-    subject there is no last-change time bound, the stored plan path and revision already limit what it covers. An asked
-    dispatch counts once a non-failed observe shows it ran. 0: no such dispatch (a reviewer or architect read no plan, a
-    dispatch for another plan says nothing about this one)."""
+    """The revision of the plan `plan_rel` that a plan reviewer READ: the plan_revision stored on the newest plan-reviewer
+    dispatch to that plan made in THIS work tree (the dispatch hook stores the plan path with it), capped at `current`.
+    The evidence is bound by plan, revision and work tree, not by session or item: a reviewer sent before the item exists, by
+    another session, or while another item was open still read that plan. 0: no such dispatch. A hydrated (imported) event
+    counts for nothing, a future-dated one neither, and an asked dispatch counts only once a non-failed observe shows it ran."""
+    import json
+    import time
+
     want = _norm_rel(plan_rel)
+    if not want:
+        return 0
+    my_tree = ledger.tree_label
+    horizon = int(time.time()) + 300
+    sent: list[tuple[int, int, int, dict]] = []  # (ts, seq, plan_revision, data)
+    observed: set[str] = set()
+    for row in ledger.list_work(here_only=True):
+        for ev in ledger.events(row["id"], _EVENT_SCAN):
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if data.get("imported") is True:
+                continue
+            if ev["kind"] == "observe" and data.get("id") and data.get("failed") is not True:
+                observed.add(data["id"])
+            elif ev["kind"] == "dispatch" and data.get("role") == "plan-reviewer":
+                sent.append(
+                    (
+                        int(ev.get("at") or 0),
+                        ev["seq"],
+                        _int_or_zero(data.get("plan_revision")),
+                        data,
+                    )
+                )
+    try:
+        kept = json.loads(ledger.get_meta("hooks.flight") or "[]")
+    except ValueError:
+        kept = []
+    for e in kept if isinstance(kept, list) else ():
+        if not isinstance(e, dict) or not isinstance(e.get("ts"), (int, float)):
+            continue
+        if e.get("kind") == "observe" and e.get("id") and e.get("failed") is not True:
+            observed.add(e["id"])  # a call id is unique: an observe needs no work tree
+        elif (
+            e.get("kind") == "dispatch"
+            and e.get("role") == "plan-reviewer"
+            and e.get("tree")
+            == my_tree  # another work tree's reviewer read that tree's copy of the plan
+        ):
+            sent.append((int(e["ts"]), 0, _int_or_zero(e.get("plan_revision")), e))
     found = [
-        d
-        for d in _role_dispatches(ledger, work_id, ("plan-reviewer",))
-        if want and _norm_rel(d["plan"]) == want
+        s
+        for s in sent
+        if _norm_rel(s[3].get("plan")) == want
+        and s[0] <= horizon
+        and (not s[3].get("asked") or s[3].get("id") in observed)
     ]
     if not found:
         return 0
-    newest = max(found, key=lambda d: (d["ts"], d["seq"]))
-    return max(min(newest["plan_revision"], int(current)), 0)
+    newest = max(found, key=lambda s: (s[0], s[1]))
+    return max(min(newest[2], int(current)), 0)
 
 
 def _last_change(ledger, work_id: str) -> tuple[int, int]:
@@ -1241,6 +1283,17 @@ def _needs_blockers(
     return out
 
 
+def _answers_revision(review: dict, fired_at: int) -> bool:
+    """A review answers a scope-change trigger that fired at plan revision `fired_at`, except one whose only independence is a
+    plan reviewer that read an OLDER revision (review_record marks it read_only and stores the revision it read, possibly
+    before the item existed): that approval says nothing about what the later revision changed. Every other review keeps
+    answering as before (a reviewer dispatched after the last change, a person's independent evidence)."""
+    if not review["data"].get("read_only"):
+        return True  # a reviewer dispatched after the last change, or a person's evidence, answers it as it always did
+    stored = _int_or_zero(review["data"].get("plan_revision"))
+    return not (fired_at and stored and stored < fired_at)
+
+
 def _trigger_blockers(ledger, work_id: str, triggers) -> list[Blocker]:
     if not triggers:
         return []
@@ -1257,7 +1310,10 @@ def _trigger_blockers(ledger, work_id: str, triggers) -> list[Blocker]:
         subjects = {name, TRIGGER_SUBJECTS.get(name, name)}
         # plan-review-due is computed from the reviews that COVER the plan revision (plan_reviewed_revision): when it is due,
         # no review covers it, and an approval of an older revision (or of another plan) must not clear it
-        if name != "plan-review-due" and any(r["subject"] in subjects for r in reviews):
+        if name != "plan-review-due" and any(
+            r["subject"] in subjects and _answers_revision(r, int(get("plan_revision", 0) or 0))
+            for r in reviews
+        ):
             continue
         subject = TRIGGER_SUBJECTS.get(name, name)
         out.append(

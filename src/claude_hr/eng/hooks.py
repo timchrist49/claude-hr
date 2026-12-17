@@ -1433,6 +1433,8 @@ def dispatch_counts(
         own = item is None or it["id"] == item["id"]
         for ev in led.events(it["id"], limit=500):
             data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if data.get("imported") is True:
+                continue  # a hydrated state.json is another machine's claim: it neither fills nor frees this machine's budgets
             if ev["kind"] in ("dispatch", "observe"):
                 seen.append(
                     {
@@ -1642,9 +1644,16 @@ def _plan_named(top_dir: Path, params: dict) -> str:
         files = P.plan_files(top_dir, cfg.layout if cfg is not None else None)
     except Exception:  # noqa: BLE001 - a dispatch is never refused for a plan that cannot be found
         return ""
-    best, at = "", len(text) + 1
+    low = (
+        text.lower()
+    )  # Windows paths do not care about case; the answer is the path as the plan folder spells it
+    best, at = "", len(low) + 1
     for rel in files:
-        pos = text.find(rel)
+        pos = low.find(rel.lower())
+        while pos > 0 and (
+            low[pos - 1].isalnum() or low[pos - 1] in "_-"
+        ):  # 'xdocs/plans/a.md' is not 'docs/plans/a.md'
+            pos = low.find(rel.lower(), pos + 1)
         if 0 <= pos < at:
             best, at = rel, pos
     return best
@@ -1659,7 +1668,9 @@ def _plan_revision(top_dir: Path, item: dict | None, named: str = "") -> tuple[s
         rel = named or str((item or {}).get("plan") or "")
         plan = _load_plan(top_dir, load_project(top_dir), rel)
         if plan is None:
-            return "", 0
+            return (
+                (named, 0) if named else ("", 0)
+            )  # the plan the prompt names, that could not be read: covers no revision
         return (rel or str(getattr(plan, "path", "") or "")).replace("\\", "/"), int(plan.revision)
     except Exception:  # noqa: BLE001 - a dispatch is never refused for a plan that cannot be read
         return "", 0
