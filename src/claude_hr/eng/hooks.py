@@ -1063,13 +1063,14 @@ def _handle_prompt(payload: dict, env) -> dict | None:
         # a nudge or a capture needs the ledger read, never git (Ledger.open runs three `git rev-parse`) and never a new ledger
         led = _open_without_git(top_dir)
         if led is None:  # "no item" only when the ledger is proven absent
-            where = _ledger_proven_absent(top_dir) if nudge else ""
-            if where == "absent" and _nudge_once_without_ledger(session_id):
+            where = _ledger_proven_absent(top_dir) if nudge or capture else ""
+            if where == "absent" and nudge and _nudge_once_without_ledger(session_id):
                 return _context("UserPromptSubmit", _NUDGE_LINE)
-            if where == "unknown" and _nudge_once_without_ledger(session_id):
-                return _nudge_after_git(
-                    top_dir
-                )  # a layout only git reads: git runs once per session, not per prompt
+            if where == "unknown":
+                # a layout only git reads: a nudge or a correction needs git (one run for a prompt of that kind; the
+                # once-per-session mark is kept only when the line is shown). A plain prompt cannot find a pending pick
+                # here without git, and runs none (see docs: documented limit)
+                return _prompt_after_git(top_dir, session_id, nudge, capture)
             return None
         with led:
             _take_pending(led, session_id)
@@ -1248,20 +1249,24 @@ def _ledger_proven_absent(top_dir: Path) -> str:
         return "unknown"
 
 
-def _nudge_after_git(top_dir: Path) -> dict | None:
-    """The no-item line for a layout that only git can read: the nudge when git finds no ledger or no open item, nothing
-    when an item is open or anything fails (fail open)."""
+def _prompt_after_git(top_dir: Path, session_id: str, nudge, capture) -> dict | None:
+    """The nudge, the correction line and the pending pick for a layout that only git can read (a submodule, a relative
+    worktree path): the ledger is opened through git. The once-per-session mark is consumed only when the line is shown
+    (the ledger's own meta row, or the marker file when git finds no ledger). Nothing when anything fails (fail open)."""
     try:
         try:
             led = _open(top_dir)
         except Exception as exc:  # noqa: BLE001 - only a missing ledger is "no item"; a link, a busy file or a git error is not
-            if getattr(exc, "code", "") == "no-ledger":
+            if (
+                nudge
+                and getattr(exc, "code", "") == "no-ledger"
+                and _nudge_once_without_ledger(session_id)
+            ):
                 return _context("UserPromptSubmit", _NUDGE_LINE)
             return None
         with led:
-            return (
-                None if led.list_work(states=_OPEN) else _context("UserPromptSubmit", _NUDGE_LINE)
-            )
+            _take_pending(led, session_id)
+            return _capture_line(led, session_id, nudge, capture, led.list_work(states=_OPEN))
     except Exception:  # noqa: BLE001
         return None
 

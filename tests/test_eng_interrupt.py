@@ -1108,6 +1108,34 @@ def test_a_prompt_does_not_claim_there_is_no_item_when_the_layout_cannot_be_read
     monkeypatch.undo()
 
 
+def test_the_once_per_session_mark_is_not_used_up_when_git_finds_an_open_item(
+    tmp_path, monkeypatch
+):
+    """R4-FG3 (missed #2): in a layout only git reads, the mark means `the line was shown`, not `git was asked`."""
+    top = work_repo(tmp_path)
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # git finds W open: nothing is printed
+    with Ledger.open(top) as led:
+        led.cancel("W", note="not needed")
+    assert "no active work item" in line_of(prompt(top, SUBSTANTIAL[0], session="s9"))
+    assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # now it is once per session
+
+
+def test_a_correction_and_a_pending_pick_still_work_in_a_layout_only_git_can_read(
+    tmp_path, monkeypatch
+):
+    """R4-FG3 (missed #3): the correction line and the pick of `eng resume ID` are not skipped on such a prompt."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        assert led.set_pending_attach("B2") is True
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    out = prompt(top, "No, that is the wrong file", session="s5")
+    assert out is not None and "reads like a correction" in out["systemMessage"]
+    assert "work B2" in out["systemMessage"]  # the session was attached to the pick first
+    monkeypatch.undo()
+    assert current_item(top, "s5") == "B2"
+
+
 def test_the_cooldown_write_failing_still_names_the_child_that_was_opened(tmp_path, monkeypatch):
     """FC-R6: the interrupt has committed; a busy ledger for the cooldown row must not send the model back to interrupt."""
     top = work_repo(tmp_path)
