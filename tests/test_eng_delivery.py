@@ -930,7 +930,8 @@ def test_ci_of_this_commit_is_not_stored_for_an_item_whose_pull_request_is_at_an
     with Ledger.open(top) as led:
         b, a = led.delivery("B1"), led.delivery("A1")
     assert b["ci"]["state"] == "success" and b["ci"]["ref"] == other
-    assert b["candidate"]["ref"] == other and "merge" not in b
+    assert b["candidate"]["ref"] == other
+    assert b["merge"]["state"] == "open" and b["merge"]["ref"] == f"#{pr_b}"  # round 4: its own PR
     assert a["ci"]["state"] == "failure" and a["ci"]["ref"] == sha
 
 
@@ -957,6 +958,90 @@ def test_an_offline_ci_keeps_the_merge_state_of_an_item_whose_pull_request_it_ca
     assert (
         stored(top, "merge")["state"] == "merged" and stored(top, "merge")["ref"] == f"#{pr_number}"
     )
+
+
+# ---- fix round 4 (g3): which pull request an item takes in `eng ci` --------------------------------------------------------------
+
+
+def _finished_item(top, work_id: str = "A0") -> None:
+    with Ledger.open(top) as led:
+        led.new_work(work_id, "Earlier item", ["done"])
+        led.mark_locally_checked(work_id, "fp")
+
+
+def test_a_finished_item_does_not_stop_the_new_item_finding_its_pull_request(eng, gh, tmp_path):
+    """R3-FF3-3: finished items stay locally_checked and are not open items; the new unlinked item is the only open one."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top), base="develop")
+    gh.protection = ["build"]
+    gh.run_ok(head(top), "build")
+    _finished_item(top)
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert stored(top, "merge")["state"] == "open" and stored(top, "merge")["ref"] == "#101"
+    assert json.loads(run.out)["required_checks"] == ["build"]
+
+
+def test_ci_with_work_id_takes_the_branch_pull_request_whatever_else_is_open(eng, gh, tmp_path):
+    """R3-FF3-3 (missed #5): naming the item is the person's say that the branch is its own."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top))
+    _finished_item(top)
+    with Ledger.open(top) as led:
+        led.new_work("A2", "Second open item", ["more"])
+    assert eng(top, "ci").code == 0
+    assert stored(top, "merge")["state"] == "none"  # two open items: no guess
+    assert eng(top, "ci", "--work", "A1").code == 0
+    assert stored(top, "merge")["state"] == "open"
+    with Ledger.open(top) as led:
+        assert led.delivery("A2")["merge"]["state"] == "none"
+
+
+def test_the_only_open_item_recorded_on_another_branch_takes_nothing_from_the_checked_out_one(
+    eng, gh, tmp_path
+):
+    """R3-FF3-3 b / R4-SEC-4: its recorded branch is checked before the only-item rule."""
+    top = enrolled(tmp_path, branch="feat/b", required=("build",))
+    gh.add_pr("feat/b", head(top))
+    gh.run_ok(head(top), "build")
+    with Ledger.open(top) as led:
+        led.link("A1", branch="feat/a")
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert stored(top, "ci") == {} and stored(top, "merge") == {}
+    assert "its branch is feat/a, not feat/b" in json.loads(run.out)["not_this_commit"]["A1"]
+    assert (
+        json.loads(run.out)["branch_only"] is True
+    )  # the report says the ci shown is the branch's, not the item's
+    assert "checked-out branch only" in eng(top, "ci").out
+
+
+@pytest.mark.parametrize("name", ["issue#12", "feat+x", "feature/größe"])
+def test_a_branch_name_the_remote_refuses_is_no_pull_request_not_a_traceback(
+    eng, gh, tmp_path, name
+):
+    """R3-FF3-5: GhRemote.find_pr raises ValueError for such a name; `eng ci` treats it as no pull request."""
+    top = enrolled(tmp_path, branch=name)
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert "Traceback" not in run.err and stored(top, "merge")["state"] == "none"
+
+
+def test_a_merged_pull_request_on_another_commit_still_gives_merge_and_release(eng, gh, tmp_path):
+    """R3-FF3-4: after the merge, on main, `eng ci` reads merge and release from the item's own pull request; its candidate
+    and ci stay what they were (HEAD's checks are not about the feature head)."""
+    top, feat, merged = delivered(tmp_path, gh, tag="v1.0.0")
+    number = next(iter(gh.prs))
+    with Ledger.open(top) as led:
+        led.save_sync_link("A1", pr=number)
+        led.set_delivery("A1", "ci", "success", ref=feat, source="github")
+        led.set_delivery("A1", "candidate", "recorded", ref=feat, source="github")
+    git(top, "checkout", "-q", "main")
+    run = eng(top, "ci")
+    assert run.code == 0 and "A1: not this commit" in run.out, run.out + run.err
+    assert stored(top, "merge")["state"] == "merged"
+    assert stored(top, "release")["state"] == "tagged" and stored(top, "release")["ref"] == "v1.0.0"
+    assert stored(top, "ci")["ref"] == feat and stored(top, "candidate")["ref"] == feat
 
 
 # ---- S6: required-check names are plain text ---------------------------------------------------------------------------------

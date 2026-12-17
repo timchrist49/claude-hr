@@ -65,6 +65,7 @@ DECISIONS_KEPT = 20  # plan decisions kept in a checkpoint event, and listed by 
 PENDING_TTL = (
     1800  # seconds a pending session attachment (set_pending_attach) waits for the next hook
 )
+CLAIM_STALE = 60  # seconds after which the claimed note of a hook that did not finish is put back
 _KIND = re.compile(r"[a-z][a-z0-9_.-]{0,39}\Z")
 _CRIT_KEY = re.compile(r"C[1-9][0-9]{0,3}\Z")
 _RUN_ID = re.compile(r"[0-9]{14}-[0-9a-f]{6}\Z")
@@ -532,6 +533,15 @@ class Ledger:
             raise EngError(f"{key} is managed by the ledger", code="bad-state")
         with self.tx():
             self._set_meta(key, str(value))
+
+    def ensure_meta(self, key: str, value: str) -> str:
+        """Create `key` with `value` unless it exists, and return what is stored: INSERT OR IGNORE inside one transaction,
+        so two hooks that both found no value agree on the first one written."""
+        if key in ("schema_version", "clone_id", "created"):
+            raise EngError(f"{key} is managed by the ledger", code="bad-state")
+        with self.tx():
+            self._x("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)", (key, str(value)))
+            return self.get_meta(key)
 
     @property
     def clone_id(self) -> str:
@@ -1929,17 +1939,48 @@ class Ledger:
             return False
         return True
 
+    @staticmethod
+    def _reclaim_stale_claims(path: Path) -> None:
+        """Put back (or, when a newer pick exists, remove) the claims of hooks that died after claiming the note."""
+        try:
+            prefix = path.name + ".claimed."
+            for name in os.listdir(
+                path.parent
+            ):  # cheaper than a glob: this runs in every hook that opens the ledger
+                if not name.startswith(prefix):
+                    continue
+                claim = path.parent / name
+                try:
+                    stamp = int(name[len(prefix) :].split("-", 1)[0])
+                    if 0 <= _now() - stamp < CLAIM_STALE:
+                        continue  # a taker is probably still at work
+                    if _is_link(claim) or os.path.lexists(path):
+                        os.unlink(claim)
+                    else:
+                        os.replace(claim, path)
+                except (ValueError, IndexError, OSError):
+                    pass
+        except OSError:
+            pass
+
     def take_pending_attach(self, session_id: str, *, ttl: int = PENDING_TTL) -> str:
         """Attach `session_id` to the item set_pending_attach recorded for this work tree and delete the note; returns the
         item's ID, or "" when there is no note, it is older than `ttl` seconds, or the item is no longer open here. A note
         that is a link, is not plain JSON or names anything but an open item of this work tree attaches nothing. The note
-        is claimed first (renamed to <note>.claimed, which only one hook can do), deleted once it cannot be used (stale,
-        unusable, closed item) or after the attach was committed, and put back when the attach fails (a busy ledger
-        raises EngError and loses nothing). The first hook of the work tree takes it, whichever session."""
+        is claimed first (renamed to <note>.claimed.<time>-<random>, a name of its own, which only one hook can do),
+        deleted once it cannot be used (stale, unusable, closed item) or after the attach was committed, and put back when
+        the attach fails (a busy ledger raises EngError and loses nothing). A claim that a crashed hook left for more than
+        CLAIM_STALE seconds is put back (or removed when a newer pick exists) by the next call. The first hook of the work
+        tree takes it, whichever session."""
         path = pending_path(self.common, self.tree_label)
-        if not os.path.lexists(path) or not _TOKEN.match(str(session_id or "")) or _is_link(path):
+        if not _TOKEN.match(str(session_id or "")):
             return ""
-        claim = path.with_name(path.name + ".claimed")
+        self._reclaim_stale_claims(path)
+        if not os.path.lexists(path) or _is_link(path):
+            return ""
+        import secrets
+
+        claim = path.with_name(f"{path.name}.claimed.{_now()}-{secrets.token_hex(4)}")
         try:
             os.replace(path, claim)  # atomic: a second hook finds no note and attaches nothing
         except OSError:
