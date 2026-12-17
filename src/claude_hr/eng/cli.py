@@ -1475,7 +1475,12 @@ def _finish_triggers(
                 facts = cli_ext._review_facts(ctx, led, item, milestone)
                 base = max(
                     min(first) if first else 0,
-                    checks.review_baseline(led, work_id, str(item.get("plan") or "")),
+                    checks.review_baseline(
+                        led,
+                        work_id,
+                        str(item.get("plan") or ""),
+                        cli_ext._plan_revision_log(ctx, item),
+                    ),
                 )
                 scope = cli_ext._scope_facts(ctx, item, base)
                 facts.update(scope)

@@ -932,12 +932,15 @@ def _norm_rel(value: Any) -> str:
 
 def plan_read_revision(ledger, work_id: str, plan_rel: str, current: int) -> int:
     """The revision of the plan `plan_rel` that the independent plan reviewer READ: the plan_revision stored on the newest
-    counted plan-reviewer dispatch FOR THAT PLAN (the dispatch hook stores the plan path with it), capped at `current`.
-    0: no such dispatch (a reviewer or architect read no plan, a dispatch for another plan says nothing about this one)."""
+    plan-reviewer dispatch FOR THAT PLAN (the dispatch hook stores the plan path with it), capped at `current`. A plan-reviewer
+    sent before the item existed (the eng-plan flow: plan new, plan-reviewer, work new) counts: unlike every other review
+    subject there is no last-change time bound, the stored plan path and revision already limit what it covers. An asked
+    dispatch counts once a non-failed observe shows it ran. 0: no such dispatch (a reviewer or architect read no plan, a
+    dispatch for another plan says nothing about this one)."""
     want = _norm_rel(plan_rel)
     found = [
         d
-        for d in _counted_dispatches(ledger, work_id, ("plan-reviewer",))
+        for d in _role_dispatches(ledger, work_id, ("plan-reviewer",))
         if want and _norm_rel(d["plan"]) == want
     ]
     if not found:
@@ -1012,44 +1015,66 @@ def plan_reviewed_revision(
 ) -> int:
     """The newest revision of the plan `plan_rel` that an independent plan review of `work_id` covers (0: none).
 
-    Only an approving, non-self_approved `plan` review counts (a plan-reviewer dispatch alone never does: it only makes a
-    later approval independent). A review made now stores the plan it is about and the revision the reviewer READ
+    Only an approving, non-self_approved, non-imported `plan` review counts (also under plan-review-due, scope-change or
+    requirements-intake; a plan-reviewer dispatch alone never does: it only makes a later approval independent). It may
+    be recorded on any other item of this work tree that links the plan, and a newer rejection on any of them cancels it
+    (_items_of_plan, _plan_reviews). A review made now stores the plan it is about and the revision the reviewer READ
     (review_record), capped here at `revision` (the plan's current one, when given); one about another plan covers nothing.
     A review recorded before that was stored (no plan path: 0.7.0 or an early 0.7.1) covers the revisions of the plan
     `revisions` (its revision log: {rev, date}) dated on or before the day of the review, never every revision."""
     want = _norm_rel(plan_rel)
+    reviews = _plan_reviews(ledger, work_id, want)
+    # the newest rejection of ANY item of the plan cancels the approvals before it (events.seq is one counter for the ledger)
+    cancelled = max((r[0] for r in reviews if not r[1]), default=0)
     best = 0
-    for item_id in _items_of_plan(ledger, work_id, want):
-        for r in _reviews(ledger, item_id):
-            if r["subject"] != "plan":
-                continue
-            stored = _norm_rel(r["data"].get("plan"))
-            if stored:
-                if stored != want:
-                    continue
-                covered = _int_or_zero(r["data"].get("plan_revision"))
-            elif item_id == work_id:
-                covered = _legacy_covered(revisions, int(r.get("at") or 0))
-            else:
-                continue  # another item's review without a stored plan says nothing about this plan
-            best = max(best, covered)
+    for seq, approving, ev, data, stored in reviews:
+        if not approving or seq <= cancelled:
+            continue
+        covered = (
+            _int_or_zero(data.get("plan_revision"))
+            if stored
+            else _legacy_covered(revisions, int(ev.get("at") or 0))
+        )
+        best = max(best, covered)
     return min(best, int(revision)) if revision else best
 
 
 def _items_of_plan(ledger, work_id: str, plan_rel: str) -> list[str]:
-    """`work_id` and every other work item that links the same plan: a plan review is about the plan, so one independent
-    review of a revision covers the sibling items of that plan too (the review is read from the item that recorded it)."""
+    """`work_id` and every other work item OF THIS WORK TREE that links the same plan and was not imported: a plan review is
+    about the plan, so one independent review of a revision covers the sibling items of that plan too (the review is read
+    from the item that recorded it). An item of another work tree (the same path, another branch's text) and one hydrated
+    from state.json (a committed file anybody can write) never lend their reviews."""
     ids = [work_id]
     if plan_rel:
         try:
             ids += [
                 r["id"]
-                for r in ledger.list_work(here_only=False)
-                if r["id"] != work_id and _norm_rel(r.get("plan")) == plan_rel
+                for r in ledger.list_work(here_only=True)
+                if r["id"] != work_id
+                and r.get("origin") != "imported"
+                and _norm_rel(r.get("plan")) == plan_rel
             ]
         except Exception:  # noqa: BLE001 - the item's own reviews still count
             pass
     return ids
+
+
+def _plan_reviews(ledger, work_id: str, want: str) -> list[tuple]:
+    """(seq, approving, event, data, stored plan path) of every counted review of the plan `want` (any subject that answers
+    plan-review-due: plan, plan-review-due, scope-change, requirements-intake) over the items of that plan. A review of
+    another plan, one without a stored plan of another item, a self_approved and an imported one are left out."""
+    out = []
+    for item_id in _items_of_plan(ledger, work_id, want):
+        for ev, data, subject, verdict in _countable_reviews(ledger, item_id, trusted=True):
+            stored = _norm_rel(data.get("plan"))
+            if TRIGGER_SUBJECTS.get(subject, subject) != "plan" or (
+                want and stored and stored != want
+            ):
+                continue
+            if not stored and item_id != work_id:
+                continue  # another item's review without a stored plan says nothing about this plan
+            out.append((int(ev.get("seq") or 0), verdict in APPROVING, ev, data, stored))
+    return out
 
 
 def _legacy_covered(revisions, at: int) -> int:
@@ -1073,32 +1098,27 @@ def _legacy_covered(revisions, at: int) -> int:
 
 def plan_review_verdict_open(ledger, work_id: str, plan_rel: str = "") -> str:
     """The verdict of the item's newest plan review (rejected, changes-requested...) when it does not approve and no approving
-    one is newer, else "". A review of another plan (its stored path differs) is not this plan's. A self_approved or
-    future-dated record does not count."""
-    want = _norm_rel(plan_rel)
+    one is newer, else "". The items of the plan are the same set plan_reviewed_revision reads. A review of another plan (its
+    stored path differs) is not this plan's. A self_approved, future-dated or imported record does not count."""
     newest: tuple[int, str] = (0, "")
-    for item_id in _items_of_plan(ledger, work_id, want):
-        for ev, data, subject, verdict in _countable_reviews(ledger, item_id):
-            stored = _norm_rel(data.get("plan"))
-            if TRIGGER_SUBJECTS.get(subject, subject) != "plan" or (stored and stored != want):
-                continue
-            if not stored and item_id != work_id:
-                continue  # another item's review without a stored plan says nothing about this plan
-            seq = int(ev.get("seq") or 0)
-            if seq > newest[0]:
-                newest = (seq, verdict)
+    for seq, _ok, _ev, data, _stored in _plan_reviews(ledger, work_id, _norm_rel(plan_rel)):
+        if seq > newest[0]:
+            newest = (seq, str(data.get("verdict") or "").strip().lower())
     return "" if newest[1] in APPROVING else newest[1]
 
 
-def _countable_reviews(ledger, work_id: str) -> list[tuple]:
+def _countable_reviews(ledger, work_id: str, *, trusted: bool = False) -> list[tuple]:
     """(event, data, subject, verdict) of the review events that can count: not dated after now (a forged or imported event)
-    and not self_approved (claimed without an observed independent reviewer: it neither clears nor cancels anything)."""
+    and not self_approved (claimed without an observed independent reviewer: it neither clears nor cancels anything).
+    `trusted`: also not imported (a review of a hydrated state.json: shown, never counted for plan coverage or the baseline)."""
     out = []
     horizon = int(time.time()) + 300
     for ev in ledger.events(work_id, _EVENT_SCAN):
         if ev["kind"] != "review" or int(ev.get("at") or 0) > horizon:
             continue
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        if trusted and data.get("imported") is True:
+            continue
         verdict = str(data.get("verdict") or "").strip().lower()
         if verdict != SELF_APPROVED:
             out.append((ev, data, str(data.get("subject") or ""), verdict))
@@ -1648,21 +1668,26 @@ def unchecked_builds(recipe) -> list[Blocker]:
     return out
 
 
-def review_baseline(ledger, work_id: str, plan_rel: str = "") -> int:
-    """The plan revision the item's last APPROVING plan review looked at (0: none recorded). It is built from `_reviews`, so a
-    review that was only claimed (self_approved), one dated in the future and an approval that a newer rejection cancelled
-    feed nothing; with `plan_rel`, a review that names another plan is left out. A review recorded before 0.7.1 carries no
-    revision: it counts as covering every revision so far (a huge number; plan_scope_facts counts nothing after it)."""
-    want = _norm_rel(plan_rel)
+def review_baseline(ledger, work_id: str, plan_rel: str = "", revisions=()) -> int:
+    """The plan revision the last APPROVING plan review of the item (or of a sibling item of the same plan, the set
+    plan_reviewed_revision reads) looked at (0: none recorded). A review that was only claimed (self_approved), one dated in
+    the future, an imported one and an approval that a newer rejection of the plan cancelled feed nothing; with `plan_rel`, a
+    review that names another plan is left out. A review recorded before 0.7.1 carries no revision: it covers the revisions
+    of the plan log `revisions` dated on or before its day (as plan_reviewed_revision does), never a later one; without a
+    readable log it counts as covering every revision so far (a huge number; plan_scope_facts counts nothing after it)."""
+    reviews = _plan_reviews(ledger, work_id, _norm_rel(plan_rel))
+    cancelled = max((r[0] for r in reviews if not r[1]), default=0)
     best = 0
-    for r in _reviews(ledger, work_id):
-        if r["subject"] not in _PLAN_REVIEW_SUBJECTS:
+    for seq, approving, ev, data, _stored in reviews:
+        if not approving or seq <= cancelled:
             continue
-        stored = _norm_rel(r["data"].get("plan"))
-        if want and stored and stored != want:
-            continue
-        raw = r["data"].get("plan_revision")
-        best = max(best, raw if isinstance(raw, int) and raw >= 0 else 10**9)
+        raw = data.get("plan_revision")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            best = max(best, raw)
+        else:
+            best = max(
+                best, _legacy_covered(revisions, int(ev.get("at") or 0)) if revisions else 10**9
+            )
     return best
 
 

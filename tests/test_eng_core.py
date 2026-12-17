@@ -930,6 +930,31 @@ def test_hydrate_into_a_second_clone(led: Ledger, repo: Path, tmp_path: Path) ->
         assert third.conflicts == ["HOT"] and fresh.get("HOT")["next_step"] == "local edit wins"
 
 
+def test_hydrate_marks_every_imported_review_event(led: Ledger) -> None:
+    # R4-SEC-1: shown, never counted for plan coverage (checks._countable_reviews trusted=True): also for a payload that is not
+    # a dict, one too big to keep and one that claims it is not imported
+    big = {"subject": "plan", "verdict": "approved", "findings": ["x" * 200] * 200}
+    events = [
+        {"at": 1, "kind": "review", "data": {"subject": "plan", "verdict": "approved"}},
+        {"at": 2, "kind": "review", "data": ["not", "a", "dict"]},
+        {"at": 3, "kind": "review", "data": big},
+        {"at": 4, "kind": "review", "data": {"subject": "plan", "imported": False}},
+        {"at": 5, "kind": "review"},
+        {"at": 6, "kind": "note", "data": {"x": 1}},
+    ]
+    item = {"id": "W", "objective": "ship", "criteria": [{"text": "x"}], "events": events}
+    state.hydrate(led, {"schema": 1, "work": [item]})
+    rows = led.events("W", 50)
+    reviews = [e for e in rows if e["kind"] == "review"]
+    assert len(reviews) == 5 and all(e["data"]["imported"] is True for e in reviews)
+    assert [e["data"] for e in rows if e["kind"] == "note"] == [
+        {"x": 1}
+    ]  # other events are as they were
+    # a review recorded here afterwards is not marked
+    led.event("W", "review", "mine", {"subject": "plan", "verdict": "approved"})
+    assert "imported" not in led.events("W", 1)[0]["data"]
+
+
 def test_hydrate_refuses_newer_or_broken_state(led: Ledger) -> None:
     with pytest.raises(EngError) as err:
         state.hydrate(led, {"schema": 2, "work": []})
