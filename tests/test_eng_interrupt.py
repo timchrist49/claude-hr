@@ -759,7 +759,6 @@ STRICT_YES = [
     "Urgent - the export is corrupt",
     "hotfix needed for the login page",
     "Hotfix: the login page returns 500",
-    "drop everything and look at the login page",
     "production is down",
     "Production is down, customers cannot pay",
     "stop what you are doing",
@@ -774,14 +773,21 @@ STRICT_YES = [
     "Urgent bug in the export",
     "Urgent, the export is corrupt",
     "Switch to the tests right now",
+    # fix round 5 (h3, R4-FG3-4): real requests that the narrower rule had refused
+    "Urgent: login, checkout and search are down",
+    "Urgent: CI/CD is red",
+    "Urgent: payments return 500\nhttps://sentry.io/issues/1",
+    "Urgent: checkout broken\nTypeError: x is undefined",
+    "Hotfix. Login is down",
+    "Emergency. Login is down",
+    "Urgent: ticket #4512 breaks the login page",
 ]
 # an explicit request after a first sentence is strict too, although priority_switch only reads the start of a prompt
 STRICT_YES_LATE = [
-    "OK. drop everything and fix login",
     "Fine. Stop what you're doing, the login page is broken",
-    "OK. Drop everything and fix login",
+    "OK. Stop what you are doing and look at the login page",
 ]
-# only "stop what you are doing" and "drop everything and" count after a sentence boundary; everything else counts only
+# only "stop what you are doing" counts after a sentence boundary; everything else counts only
 # at the very start (fix round 4: R3-FF3-1, R3-FF3-2, hotfix file names)
 FALSE_POSITIVES = [
     "Keep the id column. Drop everything else.",
@@ -805,9 +811,22 @@ FALSE_POSITIVES = [
     "Hotfix-branches are cut from main; document that.",
     "Emergency.py needs a docstring",
     "Emergency-contacts need a table",
+    # fix round 5 (h3, R4-FG3-4): "drop everything and" is an ordinary database instruction (the base priority-switch
+    # rule still checkpoints it); data lines that start like an assignment, an annotation or a list item
+    "Drop everything and recreate the tables from the migrations",
+    "Reset the dev DB.\nDrop everything and reseed it from fixtures",
+    "OK. drop everything and fix login",
+    "drop everything and look at the login page",
+    "urgent: optional[bool] = None",
+    "urgent: true  # default for new tickets",
+    "- urgent: page on-call for sev1 tickets",
 ]
 STRICT_NO = [
     *FALSE_POSITIVES,
+    # a real request with fewer than STRICT_URGENT_WORDS words after the colon only checkpoints (the price of refusing
+    # "urgent: true"): the person types "Urgent - ..." or a longer sentence to open a child
+    "urgent: fix login",
+    "Urgent: disk full",
     "Drop everything after the first comma in the parser",
     "Set ticket.urgent to false by default",
     "sort them, e.g. urgent ones first",
@@ -1041,7 +1060,25 @@ def test_a_resume_without_assumptions_ends_the_assumptions_of_the_interruption(t
 def test_an_explicit_request_after_a_first_sentence_opens_a_child(tmp_path):
     top = work_repo(tmp_path)
     start(top, "s1")
-    assert "is paused" in line_of(prompt(top, "OK. drop everything and fix login"))
+    assert "is paused" in line_of(prompt(top, "OK. Stop what you're doing, fix login"))
+    assert len(children(top)) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Urgent: login, checkout and search are down",
+        "Hotfix. Login is down",
+        "Urgent: payments return 500\nhttps://sentry.io/issues/1",
+    ],
+)
+def test_the_real_prompt_hook_opens_a_child_for_the_requests_the_narrow_rule_refused(
+    tmp_path, text
+):
+    """R4-FG3-4: through the hook, not only the detector."""
+    top = work_repo(tmp_path)
+    start(top, "s1")
+    assert "is paused" in line_of(prompt(top, text))
     assert len(children(top)) == 1
 
 
@@ -1069,6 +1106,34 @@ def test_a_prompt_does_not_claim_there_is_no_item_when_the_layout_cannot_be_read
     monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
     assert prompt(top, SUBSTANTIAL[0], session="s9") is None
     monkeypatch.undo()
+
+
+def test_the_once_per_session_mark_is_not_used_up_when_git_finds_an_open_item(
+    tmp_path, monkeypatch
+):
+    """R4-FG3 (missed #2): in a layout only git reads, the mark means `the line was shown`, not `git was asked`."""
+    top = work_repo(tmp_path)
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # git finds W open: nothing is printed
+    with Ledger.open(top) as led:
+        led.cancel("W", note="not needed")
+    assert "no active work item" in line_of(prompt(top, SUBSTANTIAL[0], session="s9"))
+    assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # now it is once per session
+
+
+def test_a_correction_and_a_pending_pick_still_work_in_a_layout_only_git_can_read(
+    tmp_path, monkeypatch
+):
+    """R4-FG3 (missed #3): the correction line and the pick of `eng resume ID` are not skipped on such a prompt."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        assert led.set_pending_attach("B2") is True
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    out = prompt(top, "No, that is the wrong file", session="s5")
+    assert out is not None and "reads like a correction" in out["systemMessage"]
+    assert "work B2" in out["systemMessage"]  # the session was attached to the pick first
+    monkeypatch.undo()
+    assert current_item(top, "s5") == "B2"
 
 
 def test_the_cooldown_write_failing_still_names_the_child_that_was_opened(tmp_path, monkeypatch):
@@ -1245,6 +1310,54 @@ def test_the_stale_claim_of_a_crashed_taker_yields_to_a_newer_pick(tmp_path):
         assert led.set_pending_attach("B2") is True
         assert led.take_pending_attach("x") == "B2"
         assert not claims(path)
+
+
+def test_a_claim_left_after_the_attach_commit_is_not_used_a_second_time(tmp_path):
+    """R4-FG3-6 (a): the hook died between the attach commit and the deletion of its claim; a minute later the claim must
+    not come back as a note that attaches another session."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("A1") is True
+        note = path.read_text(encoding="utf-8")
+        assert led.take_pending_attach("s1") == "A1"
+        stale = path.with_name(f"{path.name}.claimed.{int(time.time()) - 61}-cccc")
+        stale.write_text(note, encoding="utf-8")  # the unlink that never ran
+        assert led.take_pending_attach("s2") == ""
+        assert not path.exists() and not claims(path)
+        assert [s["session_id"] for s in led.sessions("A1")] == ["s1"]
+
+
+def test_a_claim_left_before_the_attach_is_put_back_once(tmp_path):
+    """R4-FG3-6 (a, other side): the hook died after claiming and before the attach: the pick is not lost."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("B2") is True
+        stale = path.with_name(f"{path.name}.claimed.{int(time.time()) - 61}-dddd")
+        os.replace(path, stale)
+        assert led.take_pending_attach("s1") == "B2"
+        assert led.take_pending_attach("s2") == ""
+        assert not path.exists() and not claims(path)
+        assert [s["session_id"] for s in led.sessions("B2")] == ["s1"]
+
+
+def test_a_claim_stamped_in_the_future_is_fresh_and_a_newer_note_is_never_overwritten(tmp_path):
+    """R4-FG3-6 (b, c): the clock went back, so the claim is not stale; and a stale claim never replaces a note."""
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("A1") is True
+        future = path.with_name(f"{path.name}.claimed.{int(time.time()) + 30}-eeee")
+        os.replace(path, future)
+        assert led.take_pending_attach("s1") == "" and future.exists()
+        assert not path.exists() and led.sessions("A1") == []
+        os.unlink(future)
+        assert led.set_pending_attach("A1") is True
+        old = path.with_name(f"{path.name}.claimed.{int(time.time()) - 120}-ffff")
+        old.write_text(json.dumps({"work": "B2", "at": int(time.time())}), encoding="utf-8")
+        assert led.take_pending_attach("s2") == "A1"  # the note that was there, not the old claim's
+        assert not claims(path) and led.sessions("B2") == []
 
 
 def test_two_sessions_that_first_speak_together_agree_on_the_key_of_the_child_ids(
