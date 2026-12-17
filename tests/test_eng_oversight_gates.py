@@ -1766,6 +1766,12 @@ def test_a_hydrated_review_is_shown_never_counted(tmp_path, eng, monkeypatch):
         assert led.get("X")["origin"] == "imported"
     assert "4 requirements and no plan review has read it" in plan_reason(top, ctx)
     assert "4 requirements and no plan review has read it" in plan_reason(top, ctx, "X")
+    # a state hydrated before events were marked: its item (origin imported) still lends no review to a sibling
+    with Ledger.open(top) as led:
+        with led.tx():
+            led._x("UPDATE events SET data=json_remove(data, '$.imported') WHERE work='X'")
+        assert checks.plan_reviewed_revision(led, "W1", PLAN_REL, revision=1) == 0
+        assert checks.plan_review_verdict_open(led, "W1", PLAN_REL) == ""
     # a review recorded locally counts as before
     plan_dispatch(top, 1, work="W1")
     assert record(eng, top, "plan", "approved").code == 0
