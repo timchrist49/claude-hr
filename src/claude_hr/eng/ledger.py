@@ -2087,6 +2087,11 @@ class Ledger:
             kind = str(ev.get("kind") or "")
             if not _KIND.match(kind):
                 continue
+            payload = _bounded(ev.get("data"))
+            # an imported review is shown, never counted (checks._countable_reviews trusted=True)
+            if kind == "review":
+                body = json.loads(payload) if payload else None
+                payload = _dumps({**(body if isinstance(body, dict) else {}), "imported": True})
             self._x(
                 "INSERT INTO events(work, at, kind, note, data) VALUES(?, ?, ?, ?, ?)",
                 (
@@ -2094,7 +2099,7 @@ class Ledger:
                     ev_at,
                     kind,
                     short(str(ev.get("note") or ""), NOTE_LIMIT),
-                    _bounded(ev.get("data")),
+                    payload,
                 ),
             )
         if cp:

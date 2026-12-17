@@ -1438,6 +1438,18 @@ def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
     return oversight.plan_scope_facts(loaded, since)
 
 
+def _plan_revision_log(ctx: Any, item: dict | None) -> list:
+    """The revision log ({rev, date, ...} rows) of the item's plan, [] when the item links none or it cannot be read
+    (checks.review_baseline dates a review that stored no revision against it)."""
+    from . import plan as planmod
+
+    rel = str((item or {}).get("plan") or "")
+    try:
+        return list(planmod.load_plan(ctx.top, rel).revisions) if rel else []
+    except EngError:
+        return []
+
+
 def _plan_review_reason(ctx: Any, led: Any, item: dict | None) -> str:
     """Why `item`'s own plan needs a plan review now, or "". Only a plan this item links. A review COVERS a revision only when it
     is an approving, independent `plan` review of this plan that names the revision its reviewer read (a plan-reviewer
@@ -1598,7 +1610,8 @@ def review_record(args: Any) -> int:
         raise EngError(
             f"not a review subject: {_short(args.subject, 40)!r}",
             code="bad-subject",
-            hint="check-definition, milestone, plan, failed-hypotheses or conflicting-evidence (or the name of a trigger)",
+            hint="check-definition, milestone, plan, failed-hypotheses or conflicting-evidence (or the name of a trigger; "
+            "plan-review-due, scope-change and requirements-intake are the subject plan)",
         )
     if (args.verdict or "").strip().lower() not in _VERDICTS:
         raise EngError(
@@ -1616,18 +1629,12 @@ def review_record(args: Any) -> int:
     with led:
         led.get(args.id)  # an unknown work ID is a refusal before anything is written
         extra: dict[str, Any] = {}
-        if args.verdict in checksmod.APPROVING and evidence:
-            extra["independent_evidence"] = evidence
-        elif args.verdict in checksmod.APPROVING and not checksmod.independent_dispatch_seen(
-            led, args.id
-        ):
-            # no reviewer, plan-reviewer or architect was dispatched here since the last change: stored, but it clears nothing
-            extra["claimed_verdict"] = args.verdict
-            args.verdict = checksmod.SELF_APPROVED
+        read = 0
         if args.subject in checksmod._PLAN_REVIEW_SUBJECTS:
             # the plan this review is about and the revision its reviewer READ: that of the newest counted plan-reviewer
-            # dispatch for this plan (a plan revised after the reviewer ran is not covered), or, when a person vouches
-            # with --independent-evidence, the revision as it is now (plan-review-due and review_baseline read both)
+            # dispatch for this plan (a plan revised after the reviewer ran is not covered; one sent before the item was
+            # opened counts), or, when a person vouches with --independent-evidence, the revision as it is now
+            # (plan-review-due and review_baseline read both)
             from . import plan as planmod
 
             rel, current = "", 0
@@ -1642,9 +1649,19 @@ def review_record(args: Any) -> int:
                 current = 0
             if rel:
                 extra["plan"] = rel
-            extra["plan_revision"] = (
-                current if evidence else checksmod.plan_read_revision(led, args.id, rel, current)
-            )
+            read = checksmod.plan_read_revision(led, args.id, rel, current)
+            extra["plan_revision"] = current if evidence else read
+        if args.verdict in checksmod.APPROVING and evidence:
+            extra["independent_evidence"] = evidence
+        elif (
+            args.verdict in checksmod.APPROVING
+            and not read
+            and not checksmod.independent_dispatch_seen(led, args.id)
+        ):
+            # no reviewer, plan-reviewer or architect was dispatched here since the last change (for a plan: none sent to
+            # this plan at any time): stored, but it clears nothing
+            extra["claimed_verdict"] = args.verdict
+            args.verdict = checksmod.SELF_APPROVED
         seq = checksmod.record_review(
             led,
             args.id,

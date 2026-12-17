@@ -1641,3 +1641,202 @@ def test_the_known_agent_tools_are_what_the_agent_files_grant():
         assert [t.strip() for t in line[6:].split(",")] == [t.strip() for t in tools.split(",")], (
             name
         )
+
+
+# ---- 12. round 4 (g1): the plan review before the item exists, trigger names, sibling items, imported reviews ----------------
+def pre_item_dispatch(top, monkeypatch, plan=PLAN_REL, revision=2, call="pre1"):
+    """A plan-reviewer sent by the REAL dispatch hook while no work item existed (the eng-plan flow), an hour before `work new`."""
+    monkeypatch.setattr(
+        H, "_load_plan", lambda *a, **k: SimpleNamespace(revision=revision, path=plan)
+    )
+    assert dispatch(top, "hr-engineering:plan-reviewer", call=call) is None
+    with Ledger.open(top, create=True) as led:
+        flight = json.loads(led.get_meta(H.FLIGHT_META))
+        for entry in flight:
+            entry["ts"] = int(time.time()) - 3600
+        led.set_meta(H.FLIGHT_META, json.dumps(flight))
+    return flight
+
+
+def test_a_plan_reviewer_sent_before_the_item_exists_covers_the_plan_it_read(
+    tmp_path, eng, monkeypatch
+):
+    # R3-FF1-1: plan new -> plan-reviewer -> work new -> review record -> finish (documented in eng-plan step 6)
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), requirements=4)
+    flight = pre_item_dispatch(top, monkeypatch)
+    assert flight[0]["plan"] == PLAN_REL and flight[0]["plan_revision"] == 2
+    plan_item(top)  # `work new --plan`: its opened event is later than the dispatch
+    ctx = plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+    assert "4 requirements" in plan_reason(top, ctx)  # the dispatch alone covers nothing
+    run = record(eng, top, "plan", "approved")
+    assert run.code == 0 and "self_approved" not in run.out and "covers no revision" not in run.out
+    data = last_review(top)
+    assert (data["verdict"], data["plan"], data["plan_revision"]) == ("approved", PLAN_REL, 2)
+    assert plan_reason(top, ctx) == ""
+    with Ledger.open(top) as led:
+        due = cli_ext.due_triggers(ctx, led, led.get("W1"), "", check_definition=False)
+        assert "plan-review-due" not in [t.name for t in due]
+        assert checks._trigger_blockers(led, "W1", due) == []
+
+
+def test_a_plan_reviewer_sent_before_the_item_for_another_plan_or_never_observed_covers_nothing(
+    tmp_path, eng, monkeypatch
+):
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), requirements=4)
+    pre_item_dispatch(top, monkeypatch, plan="docs/plans/other.md")
+    plan_item(top)
+    ctx = plan_ctx(top, monkeypatch)
+    run = record(eng, top, "plan", "approved")
+    assert run.code == 0 and "self_approved" in run.out  # not a reviewer of THIS item or plan
+    assert last_review(top)["verdict"] == "self_approved"
+    assert "4 requirements" in plan_reason(top, ctx)
+    # the same plan, but the hook asked and no observe shows the call ran: it counts for nothing
+    with Ledger.open(top) as led:
+        flight = json.loads(led.get_meta(H.FLIGHT_META))
+        flight.append(
+            dict(flight[0], id="asked1", plan=PLAN_REL, plan_revision=2, asked=True),
+        )
+        led.set_meta(H.FLIGHT_META, json.dumps(flight))
+        assert checks.plan_read_revision(led, "W1", PLAN_REL, 2) == 0
+        flight.append({"kind": "observe", "id": "asked1", "ts": int(time.time()), "session": "s1"})
+        led.set_meta(H.FLIGHT_META, json.dumps(flight))
+        assert checks.plan_read_revision(led, "W1", PLAN_REL, 2) == 2
+
+
+def test_an_approval_under_a_trigger_name_covers_the_plan_and_the_hint_says_so(
+    tmp_path, eng, monkeypatch
+):
+    # R3-FF1-3: scope-change, plan-review-due and requirements-intake are the subject plan, for coverage as for rejections
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), requirements=4)
+    plan_item(top)
+    ctx = plan_ctx(top, monkeypatch)
+    plan_dispatch(top, 1)
+    for subject in ("plan-review-due", "scope-change", "requirements-intake"):
+        # each rejection cancels the approval before it: only the approval after it can cover the plan
+        assert record(eng, top, subject, "rejected").code == 0
+        assert "says rejected" in plan_reason(top, ctx), subject
+        assert record(eng, top, subject, "approved").code == 0
+        assert plan_reason(top, ctx) == "", subject
+    bad = eng(top, "review", "record", "W1", "--subject", "Not A Subject", "--verdict", "approved")
+    assert bad.code != 0
+    assert "plan-review-due, scope-change and requirements-intake are the subject plan" in bad.err
+
+
+def hostile_review(plan=PLAN_REL, verdict="approved", revision=999):
+    return {
+        "at": 1000,
+        "kind": "review",
+        "data": {
+            "subject": "plan",
+            "reviewer": "x",
+            "verdict": verdict,
+            "plan": plan,
+            "plan_revision": revision,
+        },
+    }
+
+
+def test_a_hydrated_review_is_shown_never_counted(tmp_path, eng, monkeypatch):
+    # R4-SEC-1: a committed state.json that carries an approving (or rejecting) plan review of the same plan
+    from claude_hr.eng import state
+
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), requirements=4)
+    plan_item(top)
+    ctx = plan_ctx(top, monkeypatch)
+    with Ledger.open(top) as led:
+        item = {"id": "X", "objective": "forged", "criteria": [{"text": "x"}], "plan": PLAN_REL}
+        item["tree_label"] = led.tree_label  # the file claims this work tree
+        item["events"] = [hostile_review(), hostile_review(verdict="rejected", revision=1)]
+        state.hydrate(led, {"schema": 1, "work": [item]})
+        shown = [e for e in led.events("X", 50) if e["kind"] == "review"]
+        assert len(shown) == 2 and all(e["data"]["imported"] is True for e in shown)  # shown ...
+        assert (
+            checks.plan_reviewed_revision(led, "W1", PLAN_REL, revision=1) == 0
+        )  # ... not counted
+        assert checks.plan_review_verdict_open(led, "W1", PLAN_REL) == ""
+        assert checks.review_baseline(led, "W1", PLAN_REL) == 0
+        assert (
+            checks.plan_reviewed_revision(led, "X", PLAN_REL, revision=1) == 0
+        )  # not even for itself
+        assert led.get("X")["origin"] == "imported"
+    assert "4 requirements and no plan review has read it" in plan_reason(top, ctx)
+    assert "4 requirements and no plan review has read it" in plan_reason(top, ctx, "X")
+    # a review recorded locally counts as before
+    plan_dispatch(top, 1, work="W1")
+    assert record(eng, top, "plan", "approved").code == 0
+    assert plan_reason(top, ctx) == ""
+
+
+def test_a_review_of_another_work_tree_neither_covers_nor_blocks(tmp_path, eng, monkeypatch):
+    # R3-LEAD-1: the same plan path on another branch is another text
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), requirements=4)
+    plan_item(top)
+    with Ledger.open(top) as led:
+        led.new_work("W2", "other branch", ["c"], plan=PLAN_REL, tree="other-branch")
+        led.event("W2", "dispatch", "plan-reviewer", {"role": "plan-reviewer", "id": "o1"})
+        data = {"subject": "plan", "reviewer": "x", "verdict": "approved", "plan": PLAN_REL}
+        led.event("W2", "review", "plan: approved", {**data, "plan_revision": 1})
+        assert checks.plan_reviewed_revision(led, "W1", PLAN_REL, revision=1) == 0
+        assert checks.plan_reviewed_revision(led, "W2", PLAN_REL, revision=1) == 1
+        led.event("W2", "review", "plan: rejected", {**data, "verdict": "rejected"})
+        assert checks.plan_review_verdict_open(led, "W1", PLAN_REL) == ""
+        assert checks.plan_review_verdict_open(led, "W2", PLAN_REL) == "rejected"
+    ctx = plan_ctx(top, monkeypatch)
+    assert "4 requirements and no plan review has read it" in plan_reason(top, ctx)
+
+
+def test_one_rejection_of_a_plan_cancels_the_approvals_of_every_sibling_item(
+    tmp_path, eng, monkeypatch
+):
+    # s3-1 #2: coverage and cancellation read the same set of items
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), requirements=4)
+    plan_item(top)
+    plan_item(top, work_id="W2")
+    ctx = plan_ctx(top, monkeypatch)
+    plan_dispatch(top, 1)
+    assert record(eng, top, "plan", "approved").code == 0  # on W1
+    with Ledger.open(top) as led:
+        assert checks.plan_reviewed_revision(led, "W2", PLAN_REL, revision=1) == 1
+        assert (
+            checks.review_baseline(led, "W2", PLAN_REL) == 1
+        )  # the baseline reads the same set (r3-f1 #1)
+    plan_dispatch(top, 1, "p2", work="W2")
+    run = eng(top, "review", "record", "W2", "--subject", "plan", "--verdict", "rejected")
+    assert run.code == 0
+    with Ledger.open(top) as led:
+        for item in ("W1", "W2"):
+            assert checks.plan_reviewed_revision(led, item, PLAN_REL, revision=1) == 0, item
+            assert checks.plan_review_verdict_open(led, item, PLAN_REL) == "rejected", item
+            assert checks.review_baseline(led, item, PLAN_REL) == 0, item
+    assert "says rejected" in plan_reason(top, ctx)
+    plan_dispatch(top, 1, "p3")
+    assert record(eng, top, "plan", "approved").code == 0  # a newer approval answers both
+    assert plan_reason(top, ctx) == "" and plan_reason(top, ctx, "W2") == ""
+
+
+def test_a_legacy_plan_approval_bounds_the_baseline_by_its_day(tmp_path, monkeypatch):
+    # R3-FF1-4: an approval without plan_revision covered the revisions dated on or before its day, not every later one
+    top = enrolled(tmp_path / "repo")
+    tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    rows = [(1, LONG_AGO, ""), (2, TODAY, "R1"), (3, tomorrow, "R5 R6"), (4, tomorrow, "R7 R8")]
+    fake_plan(monkeypatch, *rows, requirements=2)
+    plan_item(top)
+    ctx = plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+    with Ledger.open(top) as led:
+        led.event(
+            "W1", "review", "old", {"subject": "plan", "reviewer": "x", "verdict": "approved"}
+        )
+        log = [{"rev": str(n), "date": d} for n, d, _a in rows]
+        assert checks.review_baseline(led, "W1", PLAN_REL, log) == 2
+        assert checks.review_baseline(led, "W1", PLAN_REL) > 1000  # no readable log: as before
+    assert finish_material(top, ctx) == [
+        True
+    ]  # revisions 3 and 4 changed four IDs after the day of the review
