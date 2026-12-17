@@ -1676,6 +1676,7 @@ def review_record(args: Any) -> int:
         led.get(args.id)  # an unknown work ID is a refusal before anything is written
         extra: dict[str, Any] = {}
         read = 0
+        fresh_read = False
         if args.subject in checksmod._PLAN_REVIEW_SUBJECTS:
             # the plan this review is about and the revision its reviewer READ: that of the newest counted plan-reviewer
             # dispatch for this plan (a plan revised after the reviewer ran is not covered; one sent before the item was
@@ -1697,15 +1698,19 @@ def review_record(args: Any) -> int:
                 extra["plan"] = rel
             read = checksmod.plan_read_revision(led, args.id, rel, current)
             extra["plan_revision"] = current if evidence else read
+            # a reviewer sent before the item existed vouches only for the plan as it was when it read it: for the plan as it is
+            # now (read == current) it is independent evidence at any age; for a plan revised since, only a dispatch after the
+            # item's last change (the time-bounded check below) is, and the review then covers the revision read
+            fresh_read = bool(read) and read >= current
         if args.verdict in checksmod.APPROVING and evidence:
             extra["independent_evidence"] = evidence
         elif (
             args.verdict in checksmod.APPROVING
-            and not read
+            and not fresh_read
             and not checksmod.independent_dispatch_seen(led, args.id)
         ):
             # no reviewer, plan-reviewer or architect was dispatched here since the last change (for a plan: none sent to
-            # this plan at any time): stored, but it clears nothing
+            # this plan that read its current revision): stored, but it clears nothing
             extra["claimed_verdict"] = args.verdict
             args.verdict = checksmod.SELF_APPROVED
         seq = checksmod.record_review(
@@ -1723,7 +1728,14 @@ def review_record(args: Any) -> int:
     if args.verdict == checksmod.SELF_APPROVED:
         lines.append(
             "this approval is stored as self_approved and clears nothing: no independent reviewer (reviewer, plan-reviewer or "
-            "architect) was observed after the last change of the work item. Dispatch one through the hr-engineering plugin and "
+            "architect) was observed after the last change of the work item"
+            + (
+                f", and no plan-reviewer that read the current revision of {extra['plan']} was seen (one sent to the plan "
+                "before this work item existed counts while the plan has not changed since)"
+                if extra.get("plan")
+                else ""
+            )
+            + ". Dispatch one through the hr-engineering plugin and "
             "record again, or, when the review happened outside Claude Code, record again with --independent-evidence TEXT "
             "(what was reviewed, by whom, where: it is stored and shown in the handoff state)"
         )
@@ -1736,7 +1748,7 @@ def review_record(args: Any) -> int:
         and "independent_evidence" not in extra
     ):
         lines.append(
-            f"no plan-reviewer dispatch for {extra['plan']} was seen since the last change, so this review covers no revision "
+            f"no plan-reviewer dispatch for {extra['plan']} was seen, so this review covers no revision "
             "of it (plan-review-due stays due): send hr-engineering:plan-reviewer to the plan and record again, or record "
             "again with --independent-evidence TEXT"
         )

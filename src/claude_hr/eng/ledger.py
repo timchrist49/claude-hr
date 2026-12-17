@@ -2129,8 +2129,9 @@ class Ledger:
             if not _KIND.match(kind):
                 continue
             payload = _bounded(ev.get("data"))
-            # an imported review is shown, never counted (checks._countable_reviews trusted=True)
-            if kind == "review":
+            # imported reviews and dispatch/observe evidence are shown, never counted (checks._countable_reviews trusted=True,
+            # checks._role_dispatches): a committed state.json is another machine's claim, not this one's observation
+            if kind in ("review", "dispatch", "observe"):
                 body = json.loads(payload) if payload else None
                 payload = _dumps({**(body if isinstance(body, dict) else {}), "imported": True})
             self._x(

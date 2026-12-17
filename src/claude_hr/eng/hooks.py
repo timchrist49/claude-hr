@@ -1371,6 +1371,10 @@ def _record_flight(led, item: dict | None, kind: str, note: str, data: dict) -> 
         for key in ("asked", "plan", "plan_revision", "failed"):
             if data.get(key):
                 entry[key] = data[key]
+        if data.get("plan"):
+            entry["tree"] = (
+                led.tree_label
+            )  # the ledger is shared by every work tree of the clone: the plan is this tree's copy
         if data.get("flight") is False:
             entry["flight"] = 0
         kept = kept[-(FLIGHT_KEEP - 1) :] + [entry]
@@ -1594,18 +1598,45 @@ def _handle_dispatch(payload: dict, env) -> dict | None:
             data["asked"] = True  # counts only once an observe shows the person let it run
         if role == "plan-reviewer":
             # the plan and its revision this reviewer was sent to read (plan-review-due is answered per plan and revision)
-            data["plan"], data["plan_revision"] = _plan_revision(top_dir, item)
+            data["plan"], data["plan_revision"] = _plan_revision(
+                top_dir, item, _plan_named(top_dir, params)
+            )
         _record_flight(led, item, "dispatch", f"{role} dispatched", data)
     return _ask_or_none(ask)
 
 
-def _plan_revision(top_dir: Path, item: dict | None) -> tuple[str, int]:
-    """(repository-relative path, revision) of the plan of `item` (else the authoritative plan); ("", 0) when there is none
-    or it cannot be read."""
+def _plan_named(top_dir: Path, params: dict) -> str:
+    """The plan file the dispatch prompt names (a repository-relative path of one of the project's plan files; the earliest in the
+    text): the reviewer is sent to THAT plan, whatever the authoritative plan or the plan of the attached item is. "" when it
+    names none."""
+    text = " ".join(str(params.get(k) or "") for k in ("prompt", "description"))[:20000].replace(
+        "\\", "/"
+    )
+    if ".md" not in text:
+        return ""
+    try:
+        from . import plan as P
+        from .project import load_project
+
+        cfg = load_project(top_dir)
+        files = P.plan_files(top_dir, cfg.layout if cfg is not None else None)
+    except Exception:  # noqa: BLE001 - a dispatch is never refused for a plan that cannot be found
+        return ""
+    best, at = "", len(text) + 1
+    for rel in files:
+        pos = text.find(rel)
+        if 0 <= pos < at:
+            best, at = rel, pos
+    return best
+
+
+def _plan_revision(top_dir: Path, item: dict | None, named: str = "") -> tuple[str, int]:
+    """(repository-relative path, revision) of the plan the reviewer was sent to: the one the prompt names (`named`), else the
+    plan of `item`, else the authoritative plan; ("", 0) when there is none or it cannot be read."""
     try:
         from .project import load_project
 
-        rel = str((item or {}).get("plan") or "")
+        rel = named or str((item or {}).get("plan") or "")
         plan = _load_plan(top_dir, load_project(top_dir), rel)
         if plan is None:
             return "", 0

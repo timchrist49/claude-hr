@@ -970,9 +970,15 @@ def _role_dispatches(ledger, work_id: str, roles) -> list[dict]:
     mine = {s["session_id"] for i in lineage for s in ledger.sessions(i)}
     others = {s["session_id"] for i in parent if i not in lineage for s in ledger.sessions(i)}
     sent, observed = [], set()
+    try:
+        my_tree = str(ledger.get(work_id).get("tree_label") or "")
+    except Exception:  # noqa: BLE001 - without a tree label every kept entry stays in play (the older behaviour)
+        my_tree = ""
     for item_id in lineage:
         for ev in ledger.events(item_id, _EVENT_SCAN):
             data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if data.get("imported") is True:
+                continue  # a hydrated state.json is another machine's claim: shown, never counted
             if ev["kind"] == "observe" and data.get("id"):
                 if data.get("failed") is not True:
                     observed.add(data["id"])
@@ -988,6 +994,8 @@ def _role_dispatches(ledger, work_id: str, roles) -> list[dict]:
         session = str(e.get("session") or "")
         if session in others and session not in mine:
             continue  # another session's item: its reviewer is not this item's
+        if my_tree and e.get("tree") and e["tree"] != my_tree:
+            continue  # sent from another work tree of this clone: it read that tree's copy of the plan
         if e.get("kind") == "observe" and e.get("id"):
             if e.get("failed") is not True:
                 observed.add(e["id"])

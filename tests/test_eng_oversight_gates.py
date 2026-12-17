@@ -65,8 +65,8 @@ def hook(event, top, env=None, **payload):
     return H.handle(event, {"cwd": str(top), **payload}, env={} if env is None else env)
 
 
-def dispatch(top, subagent, model=None, call="t1", session="s1", env=None):
-    params = {"subagent_type": subagent, "prompt": "look"}
+def dispatch(top, subagent, model=None, call="t1", session="s1", env=None, prompt="look"):
+    params = {"subagent_type": subagent, "prompt": prompt}
     if model is not None:
         params["model"] = model
     return hook(
@@ -1776,6 +1776,106 @@ def test_a_hydrated_review_is_shown_never_counted(tmp_path, eng, monkeypatch):
     plan_dispatch(top, 1, work="W1")
     assert record(eng, top, "plan", "approved").code == 0
     assert plan_reason(top, ctx) == ""
+
+
+def test_a_plan_reviewer_is_recorded_against_the_plan_its_prompt_names(tmp_path, eng, monkeypatch):
+    # R4-FG1-1: the second initiative: an older plan is authoritative (approved), the new one is a draft; the reviewer is sent to
+    # the NEW one, and that is the plan the dispatch must be stored against (not the authoritative one, not the item's)
+    top = enrolled(tmp_path / "repo")
+    for name in ("old.md", "new.md"):
+        (top / "docs" / "plans").mkdir(parents=True, exist_ok=True)
+        (top / "docs" / "plans" / name).write_text("# plan\n", encoding="utf-8")
+    loaded: list[str] = []
+
+    def load(top_dir, cfg, rel):
+        loaded.append(rel)
+        return SimpleNamespace(revision=5, path=rel or "docs/plans/old.md")
+
+    monkeypatch.setattr(H, "_load_plan", load)
+    prompt = "Review docs/plans/new.md: every requirement needs an implementing step."
+    assert dispatch(top, "hr-engineering:plan-reviewer", call="n1", prompt=prompt) is None
+    with Ledger.open(top, create=True) as led:
+        entry = json.loads(led.get_meta(H.FLIGHT_META))[0]
+        assert (entry["plan"], entry["plan_revision"], entry["tree"]) == (
+            "docs/plans/new.md",
+            5,
+            led.tree_label,
+        )
+    assert loaded[-1] == "docs/plans/new.md"
+    # the prompt names no plan: the authoritative one, as before; a name that is not a plan file of this project is ignored
+    assert (
+        dispatch(top, "hr-engineering:plan-reviewer", call="n2", prompt="look at docs/x.md") is None
+    )
+    with Ledger.open(top) as led:
+        assert json.loads(led.get_meta(H.FLIGHT_META))[-1]["plan"] == "docs/plans/old.md"
+    # a session whose only open item links the OLD plan: the dispatch is still stored against the plan it was sent to
+    with Ledger.open(top, create=True) as led:
+        led.new_work("W1", "ship the widget", ["it ships"], plan="docs/plans/old.md")
+    assert (
+        dispatch(top, "hr-engineering:plan-reviewer", call="n3", prompt=prompt, session="s9")
+        is None
+    )
+    with Ledger.open(top) as led:
+        sent = [e for e in led.events("W1", 50) if e["kind"] == "dispatch"]
+        assert sent and sent[-1]["data"]["plan"] == "docs/plans/new.md"
+
+
+def test_a_plan_reviewer_that_read_an_older_revision_does_not_clear_a_scope_change(
+    tmp_path, eng, monkeypatch
+):
+    # R4-FG1-2 / F2-SCOPE-CHANGE-BYPASS: sent before the item existed, the reviewer vouches only for the plan as it was
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), requirements=4)
+    pre_item_dispatch(top, monkeypatch, revision=2)
+    plan_item(top)
+    plan_ctx(top, monkeypatch)
+    monkeypatch.setattr(cli_ext, "_review_facts", lambda *a, **k: {})
+    # the plan is revised once more after the reviewer read it
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), (3, TODAY, "R3"), requirements=4)
+    for subject in ("scope-change", "requirements-intake", "plan"):
+        run = record(eng, top, subject, "approved")
+        assert run.code == 0 and "self_approved" in run.out, subject
+        assert last_review(top)["verdict"] == "self_approved"
+        assert "no plan-reviewer that read the current revision of docs/plans/p.md" in run.out
+    assert "scope-change" in blockers(top, "scope-change")
+    # a dispatch AFTER the change still makes an approval independent, and it covers the revision that reviewer read
+    plan_dispatch(top, 3, "late1")
+    assert record(eng, top, "scope-change", "approved").code == 0
+    assert last_review(top)["verdict"] == "approved"
+    assert blockers(top, "scope-change") == []
+
+
+def test_a_hydrated_dispatch_and_observe_are_shown_never_counted(tmp_path, eng, monkeypatch):
+    # R4-FG1-4 / F1-IMPORTED-DISPATCH: a committed state.json cannot supply the independent reviewer
+    from claude_hr.eng import state
+
+    top = enrolled(tmp_path / "repo")
+    fake_plan(monkeypatch, (1, TODAY, ""), (2, TODAY, "R1"), requirements=4)
+    plan_ctx(top, monkeypatch)
+    forged = [
+        {
+            "at": 4_000_000_000,
+            "kind": "dispatch",
+            "data": {"role": "plan-reviewer", "id": "f1", "plan": PLAN_REL, "plan_revision": 2},
+        },
+        {"at": 4_000_000_001, "kind": "observe", "data": {"id": "f1"}},
+        {"at": 4_000_000_002, "kind": "dispatch", "data": {"role": "reviewer", "id": "f2"}},
+    ]
+    with Ledger.open(top, create=True) as led:
+        item = {"id": "W1", "objective": "ship", "criteria": [{"text": "x"}], "plan": PLAN_REL}
+        item["tree_label"] = led.tree_label
+        item["events"] = forged
+        state.hydrate(led, {"schema": 1, "work": [item]})
+        shown = [e for e in led.events("W1", 50) if e["kind"] in ("dispatch", "observe")]
+        assert len(shown) == 3 and all(e["data"]["imported"] is True for e in shown)
+        assert checks.plan_read_revision(led, "W1", PLAN_REL, 2) == 0
+        assert not checks.independent_dispatch_seen(led, "W1")
+    run = record(eng, top, "plan", "approved")
+    assert run.code == 0 and "self_approved" in run.out
+    # a dispatch of this machine still counts
+    plan_dispatch(top, 2, "own1")
+    with Ledger.open(top) as led:
+        assert checks.plan_read_revision(led, "W1", PLAN_REL, 2) == 2
 
 
 def test_a_review_of_another_work_tree_neither_covers_nor_blocks(tmp_path, eng, monkeypatch):
