@@ -931,7 +931,7 @@ def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
             try:
                 shared = _person(s.group(2), "approver", "self-approval"), s.group(1)
             except EngError:
-                return None
+                continue  # a share line that names an agent proves nothing: the older lines still decide
         m = _PROMOTER.match(line)
         if m:
             if line[m.end() :].startswith(" (trials passed") or LessonStore._gate(lesson):
@@ -1707,13 +1707,14 @@ class LessonStore:
         # The newest promotion or demotion line is the Log's proof of who approved, and the newest seal line the record of
         # when a 0.7.0 approval was converted: trimming never drops either.
         old = lesson.sections["Log"].split("\n")
-        pinned = [
-            next((ln for ln in reversed(old) if rx.match(ln)), None)
+        places = (  # their places in the old Log: lost lines go back in the order they had
+            next((n for n in range(len(old) - 1, -1, -1) if rx.match(old[n])), None)
             for rx in (_STATE_LINE, _SEAL_LINE)
-        ]
+        )
+        pinned = sorted({n for n in places if n is not None})
         _append(lesson, "Log", f"- {stamp} {text}", MAX_LOG_LINES)
         kept = lesson.sections["Log"].split("\n")
-        lost = [ln for ln in pinned if ln and ln not in kept]
+        lost = [old[i] for i in pinned if old[i] not in kept]
         if lost:
             lesson.sections["Log"] = "\n".join(lost) + "\n" + lesson.sections["Log"]
 

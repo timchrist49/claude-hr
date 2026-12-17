@@ -66,6 +66,10 @@ PENDING_TTL = (
     1800  # seconds a pending session attachment (set_pending_attach) waits for the next hook
 )
 CLAIM_STALE = 60  # seconds after which the claimed note of a hook that did not finish is put back
+USED_CLAIMS_KEY = (
+    "pending.used"  # meta: the nonces of the last USED_CLAIMS_KEPT claims whose attach committed
+)
+USED_CLAIMS_KEPT = 20
 _KIND = re.compile(r"[a-z][a-z0-9_.-]{0,39}\Z")
 _CRIT_KEY = re.compile(r"C[1-9][0-9]{0,3}\Z")
 _RUN_ID = re.compile(r"[0-9]{14}-[0-9a-f]{6}\Z")
@@ -1939,16 +1943,32 @@ class Ledger:
             return False
         return True
 
+    @staticmethod
+    def _claim_nonce(claim: Path) -> str:
+        """<stamp>-<random>, the part of a claim's name that no other claim shares (a reclaimed name may end in more)."""
+        return claim.name.rsplit(".claimed.", 1)[-1].split(".", 1)[0]
+
     def _claim_used(self, claim: Path, stamp: int) -> bool:
-        """Was the note in this claim already used: the ledger has a 'picked' attach for its item at or after the claim
-        stamp (the hook that claimed it died between the attach commit and the deletion)? A claim that cannot be read
-        or asked about counts as used by nobody and is left alone by the caller (it raises)."""
+        """Was the note in this claim already used: the ledger recorded the claim's nonce when its attach committed (the
+        last USED_CLAIMS_KEPT, so a later attach of the same session to the same item cannot hide it), or has a 'picked'
+        attach for its item at or after the claim stamp (the hook that claimed it died between the attach commit and the
+        deletion)? A claim that cannot be read or asked about counts as used by nobody and is left alone by the caller
+        (it raises)."""
+        if self._claim_nonce(claim) in self._used_claims():
+            return True
         with open(claim, encoding="utf-8") as handle:
             work_id = str(json.loads(handle.read(4096))["work"])
         row = self._x(
             "SELECT 1 FROM sessions WHERE work=? AND source='picked' AND at>=?", (work_id, stamp)
         ).fetchone()
         return row is not None
+
+    def _used_claims(self) -> list[str]:
+        try:
+            used = json.loads(self.get_meta(USED_CLAIMS_KEY) or "[]")
+        except ValueError:
+            return []
+        return [u for u in used if isinstance(u, str)] if isinstance(used, list) else []
 
     def _reclaim_stale_claims(self, path: Path) -> None:
         """Put back (or remove) the claims of hooks that died after claiming the note. A claim whose note the ledger shows
@@ -2049,6 +2069,12 @@ class Ledger:
                     drop()
                     return ""
                 self._attach(session_id, work_id, "picked")
+                self._set_meta(  # in the same commit: the proof that this claim was used
+                    USED_CLAIMS_KEY,
+                    json.dumps(
+                        [*self._used_claims(), self._claim_nonce(claim)][-USED_CLAIMS_KEPT:]
+                    ),
+                )
         except BaseException:
             restore()  # a busy ledger or a failed commit: the next hook gets the note
             raise
