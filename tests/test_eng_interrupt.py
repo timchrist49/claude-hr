@@ -34,11 +34,16 @@ OFF = {**os.environ, "CLAUDE_HR_ENGINEERING__AUTO_CHILD": "0"}
 
 
 @pytest.fixture(autouse=True)
-def _no_hidden_crash(tmp_path, monkeypatch):
+def _no_hidden_crash(
+    tmp_path, monkeypatch, sandbox
+):  # `sandbox`: the env is set before this reads it
     """handle() swallows every exception: a test that asserts a result must not pass on a crash."""
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "no-project"))
+    home = Path(
+        os.environ["CLAUDE_HR_HOME"]
+    )  # taken now: a test that ends with monkeypatch.undo() takes the sandbox env away
     yield
-    crash = Path(os.environ["CLAUDE_HR_HOME"]) / "logs" / "crash.log"
+    crash = home / "logs" / "crash.log"
     assert not crash.exists(), crash.read_text(encoding="utf-8")[-2000:]
 
 

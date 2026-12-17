@@ -4261,7 +4261,7 @@ def _apply_engineering(
                         head = (
                             f"  {label} {f.rel} is the project's boundary file and is never written or replaced by an "
                             "import (allowed providers, denied tools, GitHub repository, budgets): read the incoming copy "
-                            f"in the review folder ({_printable(dest, 200)})"
+                            f"in the review folder ({_printable(dest, 400)})"
                         )
                         if st == "differs" and not _is_stub_file(p.target, f, cap):
                             cmp = _copy_command(dest, local, compare=True)

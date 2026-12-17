@@ -591,7 +591,12 @@ class Machine:
                     if not in_hr:
                         seen[rel] = ("dir", None)
                 else:
-                    seen[rel] = ("file", sha256(path.read_bytes()))
+                    try:
+                        seen[rel] = ("file", sha256(path.read_bytes()))
+                    except (
+                        FileNotFoundError
+                    ):  # git's background maintenance made it and removed it while we walked
+                        continue
         return seen
 
     def temp_clones(self) -> list[Path]:
