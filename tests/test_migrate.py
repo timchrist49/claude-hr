@@ -6321,6 +6321,31 @@ def test_a_folder_or_unreadable_boundary_file_is_odd(tmp_path, monkeypatch):
     assert migrate._boundary_need(tmp_path, 1 << 20) == "odd"
 
 
+def test_a_link_at_the_boundary_file_is_never_opened(tmp_path, monkeypatch):
+    """R6-FH2-2 / S5-4: a link (or a FIFO or a device) is judged by lstat and never opened, whatever it holds; where links
+    cannot be made (a Windows account without the right) the lstat answer is faked."""
+    local = tmp_path / ".claude/hr-eng.toml"
+    local.parent.mkdir(parents=True)
+    local.write_text("[project]\n", encoding="utf-8")
+    real = os.lstat
+
+    def fake(path, *a, **k):
+        st = real(path, *a, **k)
+        if str(path).endswith("hr-eng.toml"):
+            fields = list(st)
+            fields[0] = stat.S_IFLNK | 0o777  # st_mode
+            return os.stat_result(fields)
+        return st
+
+    def never(*a, **k):
+        raise AssertionError("opened a link")
+
+    monkeypatch.setattr(migrate.os, "lstat", fake)
+    monkeypatch.setattr(migrate.os, "open", never)
+    monkeypatch.setattr("builtins.open", never)
+    assert migrate._boundary_need(tmp_path, 1 << 20) == "odd"
+
+
 def test_a_clone_path_with_a_character_outside_plain_ascii_gets_no_command_and_names_the_review_folder(
     world,
 ):
