@@ -12,7 +12,7 @@ An enrolled project can always answer what was asked, what is missing, what pass
 - Original deliverables: D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14
 
 ## Open work
-- R071 (active, revision 1): Release claude-hr 0.7.1: the audit fixes, the v8-to-v9 map, the decision records and the qualification record; next: Release 0.7.1 is built and reviewed; next is the final suite, CI and the owner's go to merge and tag
+- R071 (active, revision 1): Release claude-hr 0.7.1: the audit fixes, the v8-to-v9 map, the decision records and the qualification record; next: Release 0.7.1 is built and reviewed; next is CI and the owner's go to merge and tag
 
 ## Last interruption
 - none recorded
@@ -21,8 +21,8 @@ An enrolled project can always answer what was asked, what is missing, what pass
 - Live-worker items L1 to L7 cannot be verified on this PC; they are reported as deferred, not claimed.
 
 ## Next action
-- Work R071: Release 0.7.1 is built and reviewed; next is the final suite, CI and the owner's go to merge and tag
-- Plan: Release 0.7.1 is built and reviewed; next is the final suite, CI and the owner's go to merge and tag (work item R071). Then: L1 to L7 need a live worker (what each needs is in [docs/QUALIFICATION.md](../QUALIFICATION.md)); each release reaches a worker only through a new pilot package (workers do not follow tags); the Headroom start-up stall has no known cause (since 0.5.1 the update report names the stage that failed…
+- Work R071: Release 0.7.1 is built and reviewed; next is CI and the owner's go to merge and tag
+- Plan: Release 0.7.1 is built and reviewed; next is CI and the owner's go to merge and tag (work item R071). Then: L1 to L7 need a live worker (what each needs is in [docs/QUALIFICATION.md](../QUALIFICATION.md)); each release reaches a worker only through a new pilot package (workers do not follow tags); the Headroom start-up stall has no known cause (since 0.5.1 the update report names the stage that failed…
 - Next check: `claude-hr-ctl eng check run --work R071`
 
 ## Synchronization

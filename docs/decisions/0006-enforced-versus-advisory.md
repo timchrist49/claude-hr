@@ -48,7 +48,7 @@ on the machine, and a pull request reviews those files.
   and queues nothing, also offline; making the write queue instead was not built.
 - Bad: the `ask` rules match the command line as typed. The `eng` parsers accept no abbreviated flag (`bind check --pin` and `lesson curate
   --seal` are usage errors), but another spelling of the same command, such as an absolute path to the executable, a doubled space or an
-  option before `eng`, is not matched by any rule; no test keeps this list in step with `baseline.py`.
+  option before `eng`, is not matched by any rule. A hygiene test checks that SECURITY.md names every Bash rule of `baseline.TAMPER_ASK`.
 - Bad: file claims (`eng work claim`) are advisory. Two subagents that claim under one owner name do not conflict, and no hook
   stops an edit outside a claim.
 - Watch: `eng sync push`, `replay`, `discover` and `resolve` have no managed Bash `ask` rule, so a broad `Bash(claude-hr-ctl *)` allow rule or

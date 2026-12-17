@@ -133,7 +133,9 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   only reads the pin. The record is found through one repository label, `claude-hr-work`, which the tool creates (dropped without a
   word when the token may not create labels). Release and deploy facts come only through the item's own pull request.
   A committed `.claude/hr-eng.toml` that sets any `[tools] deny` entry refuses every delegated agent except the hr-engineering roles and
-  the read-only hr-core agents `explorer`, `log-triage` and `security-reviewer`: review that file like code. `[budget]` limits and
+  the read-only hr-core agents `explorer`, `log-triage` and `security-reviewer`: review that file like code (the exemption trusts those
+  `subagent_type` names; whether a project agent file or another marketplace's plugin can register an agent under one of them was not
+  settled without a live Claude Code, and such an agent is outside what claude-hr checks). `[budget]` limits and
   `[providers] allow` reach agents outside the plugin only when the project set them itself, and a value equal to the packaged default
   counts as not set.
 - **Self-approval.** The baseline's `ask` rules stop a broad `Bash(claude-hr-ctl *)` allow rule from pre-approving `eng lesson
@@ -147,15 +149,21 @@ explicitly, the tracked way (`.claude/hr-eng.toml`, reviewed like code). What th
   `.claude/hr/lessons/**`. There is **no** rule for `docs/lessons/**`: the baseline applies to every project on the machine, and a tracked
   lesson is reviewed as a diff in a pull request; a tracked project whose `[layout]` moved its lessons folder is not covered either. Only
   `approved` clears a review blocker, and the newest review of a subject decides; since 0.7.1 an approval counts only when a
-  reviewer, plan-reviewer or architect dispatch was observed after the item last opened, revised or resumed, or when the person gave
-  `--independent-evidence`, otherwise it is stored as `self_approved` and clears nothing. A lesson is approved only with its own promotion
+  reviewer, plan-reviewer or architect dispatch was observed after the item last opened, revised or resumed (for a plan review: a plan
+  reviewer whose prompt named the plan, at any time in this work tree), or when the person gave
+  `--independent-evidence`, otherwise it is stored as `self_approved` and clears nothing. That evidence is bound to the plan path, the
+  revision number and the work tree, not to the plan's content: a plan re-created at the same path with the same revision number, or a
+  branch switch inside one work tree, is not told apart (the `review record` command is behind an `ask` rule). A lesson is approved only with its own promotion
   record (who, when, trials and a SHA-256 of its content): the digest is a consistency check, not a signature, and whoever can both edit the
   file and recompute the digest can forge it, so the permission prompt on those edits is what protects it (and that does not cover Bash
   writes or a tracked `docs/lessons` store). A lesson with no record is read as approved only with a 0.7.0 `promoted by` Log line **and**
   a Trials history that passes the promotion gate; those trial lines are plain text in the same file, so the gate stops accidental or naive
   hand approval, not an editor who also forges them. A lesson approved under 0.7.0
   has no digest: until a person seals it with `lesson curate --seal-legacy`, its approval is only as strong as its Log line and trials, and
-  it is listed as `approved under 0.7.0, not sealed`. A specialist is activated only
+  it is listed as `approved under 0.7.0, not sealed`. A `shared ... authorized by` Log line never approves a lesson in the project's
+  lessons folder (anybody can type it there); in the user-level client or shared store, which repository content cannot write, it
+  approves a record-less copy as a 0.7.0 legacy approval (listed as `(shared store)` or `(client store)`, sealed by a person, the record
+  naming the sharer). A specialist is activated only
   from a stored qualification, which the person who ran the cases reports (self-reported, not a signature); activation re-validates the whole
   draft file (only `name`, `description`, `model` and `tools` in the front matter; tools beyond Read, Grep, Glob and LSP need
   `--allow-tools`) and, in a privately enrolled clone, refuses unless git ignores the target. `eng sync push`, `replay`, `discover` and `resolve` have no
@@ -210,8 +218,13 @@ nothing is scheduled, and the repository is never guessed. The procedure is in [
   path that is absolute, has `..`, a drive letter, a backslash or `.git`, or is not `.claude/hr-eng.toml` or below `.claude/hr/`, before it writes
   anything. It creates a new file exclusively and never overwrites an existing one: a differing file stays and the incoming copy goes to the
   review folder. `.claude/hr-eng.toml`, which holds the project's boundary (providers, denied tools, GitHub repository, budgets), is **never**
-  written over an existing file, not even an unedited stub: the import prints the command that copies it from the review folder once the person
-  has read it. The one exception is an unedited enrollment stub that is not that file (an empty `CURRENT.md`, the README templates), which the
+  written by an import, in any state (not over a file the person edited, not over an unedited stub, not when none exists): the incoming copy
+  always goes to the review folder, and the import prints the command that copies it only when the local file is missing or is the
+  unedited enrollment stub (for an edited one it prints a compare command, `diff`, or `fc.exe` on Windows, and the person merges by hand;
+  it opens the local path only after `lstat` shows a regular file, never through a link, a folder or a device, with `O_NOFOLLOW` and
+  `O_NONBLOCK` where the system has them). No command is printed for a path with any character outside printable ASCII, on any system, and on
+  Windows not for one with `$`, `%`, a backtick or a double quote, so a pasted line cannot be misread by a shell. The one exception is an
+  unedited enrollment stub that is not that file (an empty `CURRENT.md`, the README templates), which the
   incoming file replaces as a compare-and-swap: the stub is read again just before the replace, and a file that changed meanwhile is kept. An
   export without an origin is imported only into a clone that has no origin either, or the folder the person names, and two exports are never
   guessed into one clone. Imported

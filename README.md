@@ -297,14 +297,16 @@ is part of the one setup and the first session in a git work tree enrols it priv
 - **Stricter since 0.7.1.** `eng work finish` also blocks a plan that says `done` with a requirement still open, and a root item
   that links a plan while an open requirement of that plan has no criterion on any work item of it; a tree with no verification
   recipe (or one with no test, build or package check) still finishes but says so (`locally_checked on criteria only: ...`). `eng review
-  record --verdict approved` clears a blocker only when a reviewer, plan-reviewer or architect dispatch was observed (or
-  `--independent-evidence` says where the review happened); otherwise it is stored as `self_approved`. A lesson counts as approved only with
+  record --verdict approved` clears a blocker only when a reviewer, plan-reviewer or architect dispatch was observed (for a plan review:
+  a plan reviewer whose prompt named the plan file; or `--independent-evidence` says where the review happened); otherwise it is stored
+  as `self_approved`. A lesson counts as approved only with
   its own promotion record (one approved under 0.7.0 is listed as not sealed until you run `eng lesson curate --seal-legacy`), and a
   specialist only with a stored qualification. Every Agent or Task call is judged: the Fable authorization always, and `max_parallel`,
   `max_escalations`, `[providers] allow` and `[tools] deny` for agents outside the plugin only when the project set them itself (a value equal
-  to the packaged default counts as not set). An explicit urgent request ("urgent", "hotfix", "drop everything", "production is down") opens
-  a linked child item by itself, only for those phrases at the start of a short prompt that is not a question (for example `Urgent: ...`, not
-  `Urgent the login ...`; at most one child per session every 10 minutes; `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` turns that off). Its
+  to the packaged default counts as not set). An explicit urgent request ("urgent", "hotfix", "drop everything now", "production is down") opens
+  a linked child item by itself, only for those phrases at the very start of a short prompt that is not a question, a list item or a
+  paste (for example `Urgent: the login is broken`, not `Urgent the login ...`, not `drop everything and ...`; at most one child per
+  session every 10 minutes; `CLAUDE_HR_ENGINEERING__AUTO_CHILD=0` turns that off). Its
   objective is a fixed label, never your text, and when it is finished or cancelled its parent is resumed automatically.
   CI, required checks, release and deployment are separate stages (`eng delivery show`), CI is never stored in a tracked
   file, and `eng bind check` prints what is enforced and what is only advice. Only GitHub writes pin and check the `gh` account. The details are in [ENGINEERING.md](docs/ENGINEERING.md),
@@ -347,9 +349,12 @@ skill `claude-migrate` (`/hr-core:claude-migrate OWNER/NAME`); without the skill
   to name it. `--apply` writes only into a git work tree after git confirms that the private paths are ignored, never overwrites an existing
   file (a differing one stays; the incoming copy goes to the review folder; the exception is an unedited enrollment stub, such as the empty
   `CURRENT.md` a new clone wrote for itself, which the incoming file replaces unless it changed meanwhile) and never touches a tracked file.
-  `.claude/hr-eng.toml` is never written over an existing file, not even an unedited one: the import prints the command that copies it from the
-  review folder once you have read it. Afterwards open a claude-hr session in the clone (it rebuilds the ledger from the carried `state.json`) or
-  run `claude-hr-ctl eng recover` there. The new machine needs
+  `.claude/hr-eng.toml` (the project's boundary) is never written by an import, whatever the clone holds: the incoming copy goes to the
+  review folder, and the import prints the command that copies it once you have read it (only when the clone has none or only the
+  enrollment stub; for a file you edited it prints a compare command, `diff`, or `fc.exe` on Windows, and you merge by hand; for a path with a
+  character outside printable ASCII it prints none). The summary then has one line per clone saying whether to enrol it first, and
+  you run `claude-hr-ctl eng recover` there (a new session rebuilds the ledger from the carried `state.json` only while the ledger has no
+  work items yet). The new machine needs
   claude-hr 0.7.1 or newer (an older importer drops the plans without a word). Not carried: the ledger (`eng recover` rebuilds it from the carried
   handoff `state.json`) and any `.claude/hr` that claude-hr did not create.
 - **Not moved:** session transcripts, background jobs, logins and credentials, logs, and any file that matches a secret pattern (withheld and listed by pattern name). `REPOS.md` does not list the private plans, because it reads `git status`, which does not show excluded files.

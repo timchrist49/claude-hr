@@ -189,7 +189,7 @@
       "hypotheses": [],
       "id": "R071",
       "issue": "",
-      "next_step": "Release 0.7.1 is built and reviewed; next is the final suite, CI and the owner's go to merge and tag",
+      "next_step": "Release 0.7.1 is built and reviewed; next is CI and the owner's go to merge and tag",
       "objective": "Release claude-hr 0.7.1: the audit fixes, the v8-to-v9 map, the decision records and the qualification record",
       "plan": "docs/plans/2026-12-12-v9-engineering-workflow.md",
       "pr": "",

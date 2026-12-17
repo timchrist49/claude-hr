@@ -7,7 +7,7 @@ Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check
   the untracked folder .claude/hr/ and .claude/hr-eng.toml, both in the clone's git info/exclude; every condition and the
   setting `auto_enroll` are in that function), and adds one line to the injection that says so. In a private project it
   re-checks with git that the folder is still excluded and says how to repair it when it is not. Then: rebuilds the ledger
-  from the handoff's state.json on a fresh clone, reattaches the session when
+  from the handoff's state.json when the clone's ledger has no work items at all (otherwise `eng recover`), reattaches the session when
   exactly one open leaf matches this worktree (several: lists them and writes nothing), and injects the framed resume
   brief plus the guidance of data/eng/engineering.md, at most `engineering.inject_chars` (2400) characters. An active
   item is reconciled (the paths changed since its last checkpoint are named, once) on compact or resume, and on startup
@@ -17,15 +17,17 @@ Plugin hr-engineering runs each one through `sh -c` with an enrollment pre-check
   from facts read without git and network; nothing stops the session.
 * prompt (UserPromptSubmit): a typed priority switch is a checkpoint of the session's item plus one line that asks the
   model to run `eng work interrupt`. Only an explicit urgent request (strict_priority_switch: urgent, hotfix, emergency,
-  drop everything, production is down, stop what you are doing, switch to ... now, at the start of the prompt or of a
-  sentence; not a question, not a paste of more than three lines, at most one per session every ten minutes) in a session
+  drop everything now, production is down, switch to ... now, at the very start of the prompt, or stop what you are
+  doing at the start of any sentence; not a question, not a paste of more than three lines, at most one per session every
+  ten minutes) in a session
   whose item is active opens a linked child instead (objective: the fixed label model.AUTO_OBJECTIVE, never prompt text;
   the criterion is generic), pauses the item with its next action kept, attaches the session to the child (so
   PreCompact, Interrupt and Stop act on it) and adds one line; CLAUDE_HR_ENGINEERING__AUTO_CHILD=0 turns the child off
   and CLAUDE_HR_ENGINEERING__NUDGE=0 turns the whole priority-switch reaction off. A finished or cancelled child hands
   its sessions back to the parent (Ledger.cancel, mark_locally_checked) and resumes a parent that only that automatic
   opening paused. An ordinary prompt starts no git process and does not open the ledger (a nudge or a capture opens it
-  without git); only a priority switch does. The substantial-work nudge (no open item here) adds one line once per session;
+  without git; in a layout only git can read, one that is a nudge or a correction asks git at most once per two minutes
+  per session); a priority switch always does. The substantial-work nudge (no open item here) adds one line once per session;
   a correction phrase ("no,", "wrong", "that's not what", "you forgot", "still failing") adds one systemMessage line that
   suggests /hr-engineering:eng-lesson, at most once an hour per session. The detectors are the pure functions
   priority_switch, substantial_without_work and correction_phrase. A pick made with `eng resume ID` (or the child of
