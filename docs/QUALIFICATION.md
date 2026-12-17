@@ -14,7 +14,7 @@ file, and it is only as complete as the table below.
 | 0.5.2 | 2026-12-15 | #18 (3e0716e) merge aca5280 | `v0.5.2` (annotated), aca5280 | 4 | 7 of 7 jobs | not recorded | 25a52ccd |
 | 0.6.0 | 2026-12-15 | #19 (0c99380) merge 663fe6a | `v0.6.0` (annotated), 663fe6a | 6 | 7 of 7 jobs | not recorded | 7a2d8510 |
 | 0.7.0 | 2026-12-16 | #20 (8edeaaa) merge 76f8a6f | `v0.7.0` (annotated), 76f8a6f | 4 | 7 of 7 jobs | Windows, full suite: 6129 passed, 87 skipped. WSL: 5941 passed, 3 failed (WSL only: 2 are identical on 0.6.0, 1 is a timing flake) | 9b251f5e |
-| 0.7.1 | pending release | pending release | pending release | pending release | pending release | pending release | pending release |
+| 0.7.1 | pending release | pending release | pending release | pending release | pending release | On the frozen code head b1d4aee, Windows, full suite: 7656 passed, 112 skipped, 0 failed (2 h 25 min). WSL, same head: 7498 passed, 268 skipped, 2 failed (WSL only: the same 2 tests fail on 0.7.0). Commits after that head (documentation, three small security-review fixes, CI and test-helper fixes): the files they touch were run again (448 passed on the five affected files) and CI runs the whole suite on each push | pending release |
 
 How to read it.
 - **Commits** are `git rev-list --count PREVIOUS_TAG..TAG`, merge commits included.
@@ -39,8 +39,9 @@ How to read it.
 The release is built on branch `release/0.7.1`: seven work packages (migrate and private plans, boundaries and independent review,
 lessons, completion and handoff, GitHub delivery, interruptions and sessions, pilot and CI proof) merged one by one, each after its
 builder ran the test files of its area green (most also showed, by undoing the fix in a copy, that the new tests fail without it). The
-full suite on the merged branch, on Windows and under WSL, the seven (now eight) CI jobs and the digest of the pilot package are
-`pending release`: this row is filled when the release is made, from the commands in the next section.
+full suite on the merged branch is in the row above (Windows and WSL, on the frozen code head). The pull request, the eight CI jobs,
+the tag and the digest of the pilot package are `pending release`: those cells are filled when the release is made, from the
+commands in the next section.
 
 ## Commands that make a row
 
