@@ -887,6 +887,9 @@ _STATE_LINE = re.compile(
 )
 
 
+_SEAL_LINE = re.compile(r"^- \S+ sealed from the promotion by ")
+
+
 def content_digest(lesson: Lesson) -> str:
     """SHA-256 (hex) of what a promotion approves: the procedure and where it fires, not its history."""
     body = [
@@ -934,9 +937,11 @@ def _log_promoter(lesson: Lesson) -> tuple[str, str] | None:
             if line[m.end() :].startswith(" (trials passed") or LessonStore._gate(lesson):
                 return shared  # 0.7.0 promoted only after both trials: a file whose trials say otherwise was not
             try:
-                return _person(m.group(2), "approver", "self-approval"), m.group(1)
+                who = _person(m.group(2), "approver", "self-approval")
             except EngError:
                 return shared
+            # a store copy's newest state line is its share line (what `_log` pins): the sharer is the person of the record
+            return shared or (who, m.group(1))
     return shared
 
 
@@ -1699,14 +1704,18 @@ class LessonStore:
 
     @staticmethod
     def _log(lesson: Lesson, stamp: str, text: str) -> None:
-        # The newest promotion or demotion line is the Log's proof of who approved: trimming never drops it.
-        pinned = next(
-            (ln for ln in reversed(lesson.sections["Log"].split("\n")) if _STATE_LINE.match(ln)),
-            None,
-        )
+        # The newest promotion or demotion line is the Log's proof of who approved, and the newest seal line the record of
+        # when a 0.7.0 approval was converted: trimming never drops either.
+        old = lesson.sections["Log"].split("\n")
+        pinned = [
+            next((ln for ln in reversed(old) if rx.match(ln)), None)
+            for rx in (_STATE_LINE, _SEAL_LINE)
+        ]
         _append(lesson, "Log", f"- {stamp} {text}", MAX_LOG_LINES)
-        if pinned and pinned not in lesson.sections["Log"].split("\n"):
-            lesson.sections["Log"] = pinned + "\n" + lesson.sections["Log"]
+        kept = lesson.sections["Log"].split("\n")
+        lost = [ln for ln in pinned if ln and ln not in kept]
+        if lost:
+            lesson.sections["Log"] = "\n".join(lost) + "\n" + lesson.sections["Log"]
 
     # ---- capture ---------------------------------------------------------------------------------------------------
     def capture(
