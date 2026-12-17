@@ -912,12 +912,38 @@ def independent_dispatch_seen(ledger, work_id: str) -> bool:
     the ledger's flight meta when the session had none). Only the item itself and its ancestors count (a sibling or child
     item, and the meta entries of a session attached to some other item, do not). Same item: the event follows the item's last
     opened/revised/resumed event; ancestors and the meta: the same second or later. A dispatch the hook asked about counts
-    only when an observe of the same call shows it ran."""
+    only when a NON-failed observe of the same call shows it ran (a failed or interrupted call produced nothing)."""
+    return bool(_counted_dispatches(ledger, work_id, INDEPENDENT_ROLES))
+
+
+def _counted_dispatches(ledger, work_id: str, roles) -> list[dict]:
+    """The `_role_dispatches` of `roles` that follow the item's last opened/revised/resumed event."""
     since_seq, since_at = _last_change(ledger, work_id)
-    return any(
-        (d["seq"] > since_seq) if d["own"] else d["ts"] >= since_at
-        for d in _role_dispatches(ledger, work_id, INDEPENDENT_ROLES)
-    )
+    return [
+        d
+        for d in _role_dispatches(ledger, work_id, roles)
+        if ((d["seq"] > since_seq) if d["own"] else d["ts"] >= since_at)
+    ]
+
+
+def _norm_rel(value: Any) -> str:
+    return str(value or "").strip().replace("\\", "/")
+
+
+def plan_read_revision(ledger, work_id: str, plan_rel: str, current: int) -> int:
+    """The revision of the plan `plan_rel` that the independent plan reviewer READ: the plan_revision stored on the newest
+    counted plan-reviewer dispatch FOR THAT PLAN (the dispatch hook stores the plan path with it), capped at `current`.
+    0: no such dispatch (a reviewer or architect read no plan, a dispatch for another plan says nothing about this one)."""
+    want = _norm_rel(plan_rel)
+    found = [
+        d
+        for d in _counted_dispatches(ledger, work_id, ("plan-reviewer",))
+        if want and _norm_rel(d["plan"]) == want
+    ]
+    if not found:
+        return 0
+    newest = max(found, key=lambda d: (d["ts"], d["seq"]))
+    return max(min(newest["plan_revision"], int(current)), 0)
 
 
 def _last_change(ledger, work_id: str) -> tuple[int, int]:
@@ -945,7 +971,8 @@ def _role_dispatches(ledger, work_id: str, roles) -> list[dict]:
         for ev in ledger.events(item_id, _EVENT_SCAN):
             data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
             if ev["kind"] == "observe" and data.get("id"):
-                observed.add(data["id"])
+                if data.get("failed") is not True:
+                    observed.add(data["id"])
             elif ev["kind"] == "dispatch" and data.get("role") in roles:
                 sent.append((item_id == work_id, ev["seq"], int(ev.get("at") or 0), data))
     try:
@@ -959,51 +986,117 @@ def _role_dispatches(ledger, work_id: str, roles) -> list[dict]:
         if session in others and session not in mine:
             continue  # another session's item: its reviewer is not this item's
         if e.get("kind") == "observe" and e.get("id"):
-            observed.add(e["id"])
+            if e.get("failed") is not True:
+                observed.add(e["id"])
         elif e.get("kind") == "dispatch" and e.get("role") in roles:
             sent.append((False, 0, int(e["ts"]), e))
     return [
-        {"own": own, "seq": seq, "ts": ts, "plan_revision": int(data.get("plan_revision") or 0)}
+        {
+            "own": own,
+            "seq": seq,
+            "ts": ts,
+            "plan": _norm_rel(data.get("plan")),
+            "plan_revision": _int_or_zero(data.get("plan_revision")),
+        }
         for own, seq, ts, data in sent
         if not data.get("asked") or data.get("id") in observed
     ]
 
 
-def plan_reviewed_revision(ledger, work_id: str) -> int:
-    """The newest plan revision an independent plan review of `work_id` covered: the plan revision stored on its approving
-    `plan` reviews and on the plan-reviewer dispatches that count for it (0: none). A review or dispatch made before the item's
-    last opened/revised/resumed event is not left out: the revision it names is what it read."""
-    found = [d["plan_revision"] for d in _role_dispatches(ledger, work_id, ("plan-reviewer",))]
-    found += [
-        int(r["data"].get("plan_revision") or 0)
-        for r in _reviews(ledger, work_id)
-        if r["subject"] == "plan"
-    ]
-    return max(found, default=0)
+def _int_or_zero(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-def _reviews(ledger, work_id: str) -> list[dict]:
-    """The approving reviews of a work item whose subject has no NEWER review that does not approve."""
-    every = []
-    horizon = (
-        int(time.time()) + 300
-    )  # a review dated later than this has not happened yet: a forged or imported event
+def plan_reviewed_revision(
+    ledger, work_id: str, plan_rel: str = "", *, revision: int = 0, revisions=()
+) -> int:
+    """The newest revision of the plan `plan_rel` that an independent plan review of `work_id` covers (0: none).
+
+    Only an approving, non-self_approved `plan` review counts (a plan-reviewer dispatch alone never does: it only makes a
+    later approval independent). A review made now stores the plan it is about and the revision the reviewer READ
+    (review_record), capped here at `revision` (the plan's current one, when given); one about another plan covers nothing.
+    A review recorded before that was stored (no plan path: 0.7.0 or an early 0.7.1) covers the revisions of the plan
+    `revisions` (its revision log: {rev, date}) dated on or before the day of the review, never every revision."""
+    want = _norm_rel(plan_rel)
+    best = 0
+    for r in _reviews(ledger, work_id):
+        if r["subject"] != "plan":
+            continue
+        stored = _norm_rel(r["data"].get("plan"))
+        if stored:
+            if stored != want:
+                continue
+            covered = _int_or_zero(r["data"].get("plan_revision"))
+        else:
+            covered = _legacy_covered(revisions, int(r.get("at") or 0))
+        best = max(best, covered)
+    return min(best, int(revision)) if revision else best
+
+
+def _legacy_covered(revisions, at: int) -> int:
+    """The newest revision of a plan log dated on or before the day of `at` (a date that cannot be read counts as before)."""
+    import datetime
+
+    day = datetime.date.fromtimestamp(at)
+    best = 0
+    for row in revisions or ():
+        text = str(row.get("rev", "")).strip() if isinstance(row, dict) else ""
+        if not text.isdigit():
+            continue
+        try:
+            when = datetime.date.fromisoformat(str(row.get("date", "")).strip()[:10])
+        except ValueError:
+            when = None
+        if when is None or when <= day:
+            best = max(best, int(text))
+    return best
+
+
+def plan_review_verdict_open(ledger, work_id: str, plan_rel: str = "") -> str:
+    """The verdict of the item's newest plan review (rejected, changes-requested...) when it does not approve and no approving
+    one is newer, else "". A review of another plan (its stored path differs) is not this plan's. A self_approved or
+    future-dated record does not count."""
+    want = _norm_rel(plan_rel)
+    newest: tuple[int, str] = (0, "")
+    for ev, data, subject, verdict in _countable_reviews(ledger, work_id):
+        stored = _norm_rel(data.get("plan"))
+        if TRIGGER_SUBJECTS.get(subject, subject) != "plan" or (stored and stored != want):
+            continue
+        seq = int(ev.get("seq") or 0)
+        if seq > newest[0]:
+            newest = (seq, verdict)
+    return "" if newest[1] in APPROVING else newest[1]
+
+
+def _countable_reviews(ledger, work_id: str) -> list[tuple]:
+    """(event, data, subject, verdict) of the review events that can count: not dated after now (a forged or imported event)
+    and not self_approved (claimed without an observed independent reviewer: it neither clears nor cancels anything)."""
+    out = []
+    horizon = int(time.time()) + 300
     for ev in ledger.events(work_id, _EVENT_SCAN):
         if ev["kind"] != "review" or int(ev.get("at") or 0) > horizon:
             continue
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-        if str(data.get("verdict") or "").strip().lower() == SELF_APPROVED:
-            continue  # claimed without an observed independent reviewer: it neither clears nor cancels anything
-        every.append((ev, data, str(data.get("subject") or "")))
+        verdict = str(data.get("verdict") or "").strip().lower()
+        if verdict != SELF_APPROVED:
+            out.append((ev, data, str(data.get("subject") or ""), verdict))
+    return out
+
+
+def _reviews(ledger, work_id: str) -> list[dict]:
+    """The approving reviews of a work item whose subject has no NEWER review that does not approve. The names of the plan
+    triggers (scope-change, plan-review-due, requirements-intake) are the subject `plan`: one rejection of the plan cancels
+    the approvals recorded under any of them."""
+    every = _countable_reviews(ledger, work_id)
     newest: dict[str, int] = {}
-    for ev, data, subject in every:
-        verdict = str(data.get("verdict") or "").strip().lower()
+    for ev, _data, subject, verdict in every:
         if verdict not in APPROVING:
-            newest[subject] = max(newest.get(subject, 0), int(ev.get("seq") or 0))
+            key = TRIGGER_SUBJECTS.get(subject, subject)
+            newest[key] = max(newest.get(key, 0), int(ev.get("seq") or 0))
     out = []
-    for ev, data, subject in every:
-        verdict = str(data.get("verdict") or "").strip().lower()
-        if verdict in APPROVING and int(ev.get("seq") or 0) > newest.get(subject, 0):
+    for ev, data, subject, verdict in every:
+        key = TRIGGER_SUBJECTS.get(subject, subject)
+        if verdict in APPROVING and int(ev.get("seq") or 0) > newest.get(key, 0):
             out.append({**ev, "subject": subject, "data": data})
     return out
 
@@ -1112,7 +1205,9 @@ def _trigger_blockers(ledger, work_id: str, triggers) -> list[Blocker]:
         if not name or severity == "info":
             continue
         subjects = {name, TRIGGER_SUBJECTS.get(name, name)}
-        if any(r["subject"] in subjects for r in reviews):
+        # plan-review-due is computed from the reviews that COVER the plan revision (plan_reviewed_revision): when it is due,
+        # no review covers it, and an approval of an older revision (or of another plan) must not clear it
+        if name != "plan-review-due" and any(r["subject"] in subjects for r in reviews):
             continue
         subject = TRIGGER_SUBJECTS.get(name, name)
         out.append(
@@ -1518,18 +1613,20 @@ def unchecked_builds(recipe) -> list[Blocker]:
     return out
 
 
-def review_baseline(ledger, work_id: str) -> int:
-    """The plan revision the item's last recorded plan review looked at (0: none recorded). A review recorded before
-    0.7.1 carries no revision: it counts as covering every revision so far (a huge number). A review that was only
-    claimed (self_approved) clears nothing."""
+def review_baseline(ledger, work_id: str, plan_rel: str = "") -> int:
+    """The plan revision the item's last APPROVING plan review looked at (0: none recorded). It is built from `_reviews`, so a
+    review that was only claimed (self_approved), one dated in the future and an approval that a newer rejection cancelled
+    feed nothing; with `plan_rel`, a review that names another plan is left out. A review recorded before 0.7.1 carries no
+    revision: it counts as covering every revision so far (a huge number; plan_scope_facts counts nothing after it)."""
+    want = _norm_rel(plan_rel)
     best = 0
-    for ev in ledger.events(work_id, _EVENT_SCAN):
-        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-        if ev["kind"] != "review" or str(data.get("subject") or "") not in _PLAN_REVIEW_SUBJECTS:
+    for r in _reviews(ledger, work_id):
+        if r["subject"] not in _PLAN_REVIEW_SUBJECTS:
             continue
-        if str(data.get("verdict") or "").strip().lower() == SELF_APPROVED:
+        stored = _norm_rel(r["data"].get("plan"))
+        if want and stored and stored != want:
             continue
-        raw = data.get("plan_revision")
+        raw = r["data"].get("plan_revision")
         best = max(best, raw if isinstance(raw, int) and raw >= 0 else 10**9)
     return best
 

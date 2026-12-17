@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog=PROG,
         description="The engineering workflow of an enrolled project (docs/ENGINEERING.md section 9). "
         "Exit codes: 0 done, 1 blocked, 2 refused.",
+        allow_abbrev=False,  # the managed ask rules match the flag text as typed: `--pin` must not mean `--pin-account`
     )
     sub = p.add_subparsers(dest="group", metavar="GROUP")
     _register_core(sub)
@@ -77,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _group(sub, name: str, help_text: str) -> argparse._SubParsersAction:
     """A group with verbs; the group alone prints its help and exits 2."""
-    g = sub.add_parser(name, help=help_text, description=help_text)
+    g = sub.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
     inner = g.add_subparsers(dest="verb", metavar="VERB")
     g.set_defaults(fn=lambda a, _g=g: (_g.print_help(), common.EXIT_REFUSED)[1])
     return inner
@@ -85,7 +86,9 @@ def _group(sub, name: str, help_text: str) -> argparse._SubParsersAction:
 
 def _verb(sub, name: str, fn, help_text: str, *, json_flag: bool = True) -> argparse.ArgumentParser:
     parents = [common.json_parent()] if json_flag else []
-    s = sub.add_parser(name, help=help_text, description=help_text, parents=parents)
+    s = sub.add_parser(
+        name, help=help_text, description=help_text, parents=parents, allow_abbrev=False
+    )
     s.set_defaults(fn=fn)
     return s
 
@@ -904,6 +907,10 @@ def _binding(ctx: common.Ctx) -> dict:
         headroom_port=_headroom_port(),
     )
     found = policy.check_binding(pol, facts)
+    if (
+        "providers" not in pol.explicit_bounds()
+    ):  # the packaged allow list is not the owner's choice (as in the hooks)
+        found = [b for b in found if b.subject != "provider"]
     return {"ok": not found, "error": "", "blockers": [b.to_dict() for b in found]}
 
 
@@ -1466,7 +1473,10 @@ def _finish_triggers(
 
             try:  # its own guard: a failure here must not lose the triggers computed above
                 facts = cli_ext._review_facts(ctx, led, item, milestone)
-                base = max(min(first) if first else 0, checks.review_baseline(led, work_id))
+                base = max(
+                    min(first) if first else 0,
+                    checks.review_baseline(led, work_id, str(item.get("plan") or "")),
+                )
                 scope = cli_ext._scope_facts(ctx, item, base)
                 facts.update(scope)
                 findings_out.extend(oversight.deterministic_review(facts))

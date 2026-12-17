@@ -386,9 +386,13 @@ def test_review_baseline_is_the_revision_of_the_last_plan_review_and_ignores_sel
     )
     assert C.review_baseline(led, "W") == 0  # another subject; a claimed approval
     led.event("W", "review", "p", {"subject": "plan", "verdict": "approved", "plan_revision": 3})
+    assert C.review_baseline(led, "W") == 3
     led.event(
-        "W", "review", "p", {"subject": "plan", "verdict": "changes-requested", "plan_revision": 2}
+        "W", "review", "p", {"subject": "plan", "verdict": "changes-requested", "plan_revision": 4}
     )
+    # a review that does not approve moves nothing, and it cancels the approval it follows (R2-FD-2)
+    assert C.review_baseline(led, "W") == 0
+    led.event("W", "review", "p", {"subject": "plan", "verdict": "approved", "plan_revision": 3})
     assert C.review_baseline(led, "W") == 3
     led.event(
         "W", "review", "old", {"subject": "plan", "verdict": "approved"}
