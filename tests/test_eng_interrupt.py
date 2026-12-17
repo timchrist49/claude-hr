@@ -781,6 +781,10 @@ STRICT_YES = [
     "Hotfix. Login is down",
     "Emergency. Login is down",
     "Urgent: ticket #4512 breaks the login page",
+    # fix round 6 (i1, R5-H3-4): a glued "C#" is a word, not the start of a comment; a short list is not a slash list
+    "Urgent: C# service crashes on every request",
+    "Urgent: CI/CD pipeline is red on main",
+    "Urgent: a, b are down for every customer",
 ]
 # an explicit request after a first sentence is strict too, although priority_switch only reads the start of a prompt
 STRICT_YES_LATE = [
@@ -820,6 +824,14 @@ FALSE_POSITIVES = [
     "urgent: optional[bool] = None",
     "urgent: true  # default for new tickets",
     "- urgent: page on-call for sev1 tickets",
+    # fix round 6 (i1, R5-H3-4): a slash list is an enumeration like a comma list; a one-line list item is data whatever
+    # word starts it; an incident that is only a list (a, b, c) is a checkpoint, not a child
+    "Urgent, high/medium/low: add these as ticket priorities",
+    "Urgent, high/medium",
+    "Urgent: high/medium/low are the ticket priorities",
+    "- Hotfix: bump the version in setup.py",
+    "* Emergency: the export is corrupt",
+    "Urgent: a, b, c are down",
 ]
 STRICT_NO = [
     *FALSE_POSITIVES,
@@ -1117,6 +1129,9 @@ def test_the_once_per_session_mark_is_not_used_up_when_git_finds_an_open_item(
     assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # git finds W open: nothing is printed
     with Ledger.open(top) as led:
         led.cancel("W", note="not needed")
+    monkeypatch.setattr(
+        H, "GIT_ASK_SECONDS", 0
+    )  # git asked again (it is limited to once per two minutes)
     assert "no active work item" in line_of(prompt(top, SUBSTANTIAL[0], session="s9"))
     assert prompt(top, SUBSTANTIAL[0], session="s9") is None  # now it is once per session
 
@@ -1328,6 +1343,53 @@ def test_a_claim_left_after_the_attach_commit_is_not_used_a_second_time(tmp_path
         assert [s["session_id"] for s in led.sessions("A1")] == ["s1"]
 
 
+@pytest.mark.parametrize("later", ["auto", "child-done"])
+def test_a_used_claim_stays_used_after_a_later_attach_of_the_same_session_to_the_same_item(
+    tmp_path, monkeypatch, later
+):
+    """R5-H3-5 / S5-5: the 'picked' row is keyed (session, work) and replaced by a compact/resume attach or a child's
+    hand-back; the claim of the hook that died before its unlink must still be known as used (the nonce is in the meta)."""
+    import claude_hr.eng.ledger as L
+
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        path = pending_path(led.common, led.tree_label)
+        assert led.set_pending_attach("A1") is True
+        note = path.read_text(encoding="utf-8")
+        real_unlink, left = os.unlink, []
+
+        def dies_before_unlink(p, *a, **k):
+            if ".claimed." in str(p):
+                left.append(str(p))
+                return None  # the hook was killed here: its claim stays
+            return real_unlink(p, *a, **k)
+
+        with monkeypatch.context() as m:
+            m.setattr(L.os, "unlink", dies_before_unlink)
+            assert led.take_pending_attach("s1") == "A1"
+        (claim,) = claims(path)
+        assert [str(claim)] == left
+        led.attach_session("s1", "A1", later)  # replaces the 'picked' row
+        assert [s["source"] for s in led.sessions("A1")] == [later]
+        real_now = L._now
+        with monkeypatch.context() as m:  # the claim is now more than a minute old
+            m.setattr(L, "_now", lambda: real_now() + 100)
+            assert led.take_pending_attach("s2") == ""
+        assert not path.exists() and not claims(path), note
+        assert [s["session_id"] for s in led.sessions("A1")] == ["s1"]
+        assert len(json.loads(led.get_meta(L.USED_CLAIMS_KEY))) == 1
+
+
+def test_only_the_last_twenty_used_claims_are_remembered(tmp_path):
+    top = two_items(tmp_path)
+    with Ledger.open(top) as led:
+        for n in range(25):
+            assert led.set_pending_attach("A1") is True
+            assert led.take_pending_attach(f"s{n}") == "A1"
+        used = json.loads(led.get_meta("pending.used"))
+        assert len(used) == 20 and len(set(used)) == 20
+
+
 def test_a_claim_left_before_the_attach_is_put_back_once(tmp_path):
     """R4-FG3-6 (a, other side): the hook died after claiming and before the attach: the pick is not lost."""
     top = two_items(tmp_path)
@@ -1384,6 +1446,30 @@ def test_two_sessions_that_first_speak_together_agree_on_the_key_of_the_child_id
     assert blind and "already exists" in line_of(out) and len(children(top)) == 1
     with Ledger.open(top) as led:
         assert led.get_meta("auto_child_key") == key
+
+
+def test_git_is_asked_at_most_once_per_two_minutes_in_a_layout_only_git_can_read(
+    tmp_path, monkeypatch
+):
+    """R5-H3-2 / S5-6: each substantial or correcting prompt used to run Ledger.open through git (three `git rev-parse`)
+    for the whole session; now a session asks git at most once per GIT_ASK_SECONDS, whatever the prompts are."""
+    top = work_repo(tmp_path)
+    monkeypatch.setattr(H, "_git_dirs_without_git", lambda start: None)
+    real, calls = H._open, []
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(H, "_open", counting)
+    for text in (SUBSTANTIAL[0], SUBSTANTIAL[0], "No, that is the wrong file", "this is wrong"):
+        prompt(top, text, session="s7")
+    assert len(calls) == 1
+    prompt(top, SUBSTANTIAL[0], session="s8")  # another session asks for itself
+    assert len(calls) == 2
+    monkeypatch.setattr(H, "GIT_ASK_SECONDS", 0)  # after the two minutes it asks again
+    prompt(top, SUBSTANTIAL[0], session="s7")
+    assert len(calls) == 3
 
 
 def test_the_no_item_nudge_is_shown_once_in_a_layout_only_git_can_read(tmp_path, monkeypatch):

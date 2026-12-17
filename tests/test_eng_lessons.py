@@ -1264,6 +1264,53 @@ def test_a_070_client_copy_keeps_working_through_its_promoted_by_line(tmp_path, 
     assert len(log) <= L.MAX_LOG_LINES + 2
 
 
+def test_a_newer_share_line_that_names_an_agent_does_not_hide_the_older_person_s_approval(
+    tmp_path, user_dir, store
+):
+    """R6 (i1, missed): a 0.7.0 client copy approved by a person whose newest share line names an agent is still sealable:
+    the agent's line proves nothing, the older lines decide (before: the whole approval was lost)."""
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    store.share(lid, to="client", authorized_by="bob", now=at(5))
+    path = user_dir / "acme" / f"{lid}.md"
+    text = re.sub(r"^promotion: .*\n", "", path.read_text(encoding="utf-8"), flags=re.M)
+    text = text.replace(" (trials passed: second-task, counterexample)", "").rstrip("\n")
+    path.write_text(
+        text + f"\n- {at(6)} shared (client) authorized by claude\n", encoding="utf-8", newline="\n"
+    )
+    lone = LessonStore(tmp_path / "lone", client="acme", user_dir=user_dir)
+    got = lone.get(lid)
+    assert (got.status, got.unsealed, got.legacy) == ("approved", "", True)
+    assert lone.seal_legacy(now=at(7)) == [(lid, "bob")]
+
+
+@pytest.mark.parametrize("seal_first", [True, False], ids=["seal-older", "state-older"])
+def test_the_trim_puts_the_pinned_lines_back_in_the_order_they_had(store, seal_first):
+    """R6 (i1, missed): the newest state line and the newest seal line survive a trim; where both were lost they come
+    back in their original relative order (a seal written before a later share stays before it)."""
+    lid = cap(store).lesson.id
+    assert approve(store, lid).ok
+    path = store.lessons_dir / f"{lid}.md"
+    text = path.read_text(encoding="utf-8")
+    head, _, log_text = text.partition("## Log\n")
+    lines = log_text.strip("\n").split("\n")
+    (state,) = [
+        ln for ln in lines if "promoted by alice" in ln
+    ]  # the newest state line the promotion wrote
+    seal = f"- {at(1)} sealed from the promotion by alice"
+    pinned = [seal, state] if seal_first else [state, seal]
+    others = [ln for ln in lines if ln != state]
+    filler = [f"- {at(3)} used on W-{n}: helped" for n in range(L.MAX_LOG_LINES)]
+    path.write_text(
+        head + "## Log\n" + "\n".join([*others, *pinned, *filler]) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    store.record_use(lid, "W-1", "helped", "", at(8))
+    log = store.get(lid).sections["Log"].split("\n")
+    assert log[:2] == pinned and filler[0] not in log[:2]
+
+
 def test_a_record_taken_out_of_a_071_promotion_does_not_make_it_a_070_one(store):
     lid = cap(store).lesson.id
     assert approve(store, lid).ok

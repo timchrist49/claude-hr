@@ -156,10 +156,12 @@ _STRICT_ANY_SENTENCE = re.compile(
 # "urgent:" / "urgent," count with a request after them: not a single word, an enumeration ("urgent, high, low" or
 # "urgent, high" at the end of the line) or a key: / name = value
 _STRICT_URGENT_SEP = re.compile(
-    r"urgent[ \t]*[:,]\s*(?!\w+\s*(?:[|;=]|:(?![\\/])|,\s*\w+[ \t]*(?:,|\n|$)))(\S.*)", re.S
+    r"urgent[ \t]*[:,]\s*(?!\w+\s*(?:[|;=]|:(?![\\/])|,\s*\w+[ \t]*(?:,|\n|$)|/\s*\w+\s*(?:[/,]|\n|$)))(\S.*)",
+    re.S,
 )
-# the text after "urgent:" starts like an assignment or an annotation (name, optional [..], then = or a # comment)
-_ASSIGNMENT = re.compile(r"\w+(?:\[[^\]\n]*\])?\s*(?:=|#(?!\d))")
+# the text after "urgent:" starts like an assignment or an annotation (name, optional [..], then = or a spaced # comment;
+# a glued "C# service" is a word, "#4512" a ticket number)
+_ASSIGNMENT = re.compile(r"\w+(?:\[[^\]\n]*\])?(?:\s*=|\s+#(?!\d))")
 _LIST_ITEM = re.compile(r"[-*•+]\s")
 _BLOCK_LINE = re.compile(
     r"[-*•+]\s|(?!\w+://)(?![\w.\-]*error\s*:)[\w.\-]{1,30}\s*:"
@@ -252,6 +254,10 @@ def strict_priority_switch(prompt: Any) -> bool:
         return False
     if sum(1 for line in prompt.splitlines() if line.strip()) > STRICT_MAX_LINES:
         return False
+    if _LIST_ITEM.match(
+        prompt.lstrip()
+    ):  # a one-line list item ("- urgent: ...", "- Hotfix: ...") is data, like its later lines
+        return False
     lead = _unquoted(prompt[:PROMPT_WINDOW]).lower().lstrip("*_>#-–—:.,!¡ \t\r\n")
     if _STRICT_START.match(lead) or _STRICT_ANY_SENTENCE.search(lead):
         return True
@@ -261,10 +267,6 @@ def strict_priority_switch(prompt: Any) -> bool:
         or len(sep.group(1).split()) < STRICT_URGENT_WORDS
         or _ASSIGNMENT.match(sep.group(1))
     ):
-        return False
-    if _LIST_ITEM.match(
-        prompt.lstrip()
-    ):  # a one-line list item ("- urgent: ...") is data, like its later lines
         return False
     return not any(_BLOCK_LINE.match(line.strip()) for line in lead.splitlines()[1:])
 
@@ -1249,11 +1251,41 @@ def _ledger_proven_absent(top_dir: Path) -> str:
         return "unknown"
 
 
+GIT_ASK_SECONDS = 120
+
+
+def _git_asked_recently(session_id: str) -> bool:
+    """True when this session already made the hook run git in a layout only git can read less than GIT_ASK_SECONDS ago;
+    otherwise records this ask (a marker file's mtime in claude-hr's state folder) and returns False. Fail-open: False."""
+    try:
+        import hashlib
+
+        from .. import paths
+
+        folder = paths.state_dir() / "eng-nudge"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker = folder / (hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32] + ".git")
+        try:
+            if time.time() - os.stat(marker).st_mtime < GIT_ASK_SECONDS:
+                return True
+        except FileNotFoundError:
+            pass
+        os.close(os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600))
+        os.utime(marker)
+        return False
+    except OSError:
+        return False
+
+
 def _prompt_after_git(top_dir: Path, session_id: str, nudge, capture) -> dict | None:
     """The nudge, the correction line and the pending pick for a layout that only git can read (a submodule, a relative
     worktree path): the ledger is opened through git. The once-per-session mark is consumed only when the line is shown
-    (the ledger's own meta row, or the marker file when git finds no ledger). Nothing when anything fails (fail open)."""
+    (the ledger's own meta row, or the marker file when git finds no ledger). Git is asked at most once per
+    GIT_ASK_SECONDS for a session (three `git rev-parse` per prompt would be a cost on every substantial or correcting
+    prompt for the whole session). Nothing when anything fails (fail open)."""
     try:
+        if _git_asked_recently(session_id):
+            return None
         try:
             led = _open(top_dir)
         except Exception as exc:  # noqa: BLE001 - only a missing ledger is "no item"; a link, a busy file or a git error is not

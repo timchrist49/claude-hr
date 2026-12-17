@@ -24,6 +24,7 @@ from claude_hr import procutil
 from claude_hr.eng import cli, project, sync
 from claude_hr.eng.errors import EngError
 from claude_hr.eng.ledger import Ledger
+from claude_hr.eng.model import AUTO_OBJECTIVE
 from claude_hr.eng.remote import FixtureRemote, GhRemote
 from claude_hr.eng.sync import MARKER, WORK_LABEL, MemoryStore, sync_work
 
@@ -1037,18 +1038,139 @@ def test_the_one_just_finished_item_finds_the_pull_request_of_the_branch_with_a_
     assert any("branches/develop/protection" in " ".join(c) for c in gh.calls)
 
 
-def test_several_just_finished_items_take_nothing_from_a_plain_ci(eng, gh, tmp_path):
-    """R4-FG3-1: with several such items none is the sole candidate; none gets HEAD's facts or a merge `none`."""
+def _set_updated(top, work_id: str, when: int) -> None:
+    with Ledger.open(top) as led, led.tx():
+        led._x("UPDATE work SET updated=? WHERE id=?", (when, work_id))
+
+
+def test_the_newest_finished_root_item_takes_a_plain_ci_and_older_ones_are_left_out(
+    eng, gh, tmp_path
+):
+    """R5-H3-1 / S5-7 (the old test pinned the defect: with several finished items none took the pull request): the
+    just-finished item is the newest-updated finished root, not 'the only one in the whole history'; the older finished
+    item is not listed (R5-H3-3) and nothing says that several items are open."""
     top = enrolled(tmp_path, branch="feat/x")
     gh.add_pr("feat/x", head(top))
-    _finished_item(top)
+    _finished_item(top)  # A0, finished
     with Ledger.open(top) as led:
         led.mark_locally_checked("A1", "fp")
+    _set_updated(top, "A0", 1_000_000)
+    _set_updated(top, "A1", 2_000_000)
     run = eng(top, "ci", "--json")
     assert run.code == 0, run.out + run.err
+    assert stored(top, "merge")["state"] == "open" and stored(top, "merge")["ref"] == "#101"
     with Ledger.open(top) as led:
-        assert led.delivery("A1") == {} and led.delivery("A0") == {}
-    assert set(json.loads(run.out)["not_this_commit"]) == {"A0", "A1"}
+        assert led.delivery("A0") == {}
+    report = json.loads(run.out)
+    assert report["not_this_commit"] == {} and report["stored"].keys() == {"A1"}
+    assert "several open items" not in run.out and "A0" not in run.out
+    with Ledger.open(top) as led, led.tx():  # the other way round: the newest one is A0
+        led._x("UPDATE work SET branch='' WHERE id='A1'")
+    _set_updated(top, "A1", 2_000_000)
+    _set_updated(top, "A0", 3_000_000)
+    other = eng(top, "ci", "--json")
+    assert other.code == 0 and set(json.loads(other.out)["stored"]) == {"A0"}, other.out
+
+
+def test_a_finished_auto_child_does_not_hide_the_finished_root_from_a_plain_ci(eng, gh, tmp_path):
+    """R5-H3-1 (missed: children counted): W with an AUTO child; both finished; `gh pr create`; plain `eng ci` stores the
+    pull request for W, nothing for the child, whatever the order they were finished in."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top), base="develop")
+    with Ledger.open(top) as led:
+        led.interrupt("A1", "AUTO-1", AUTO_OBJECTIVE, ["fix"], next_step="back to it")
+        led.mark_locally_checked("AUTO-1", "fp")  # W resumes
+        led.mark_locally_checked("A1", "fp")
+    _set_updated(top, "AUTO-1", 3_000_000)  # the child is the newest-updated one
+    _set_updated(top, "A1", 2_000_000)
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert stored(top, "merge")["state"] == "open" and stored(top, "merge")["ref"] == "#101"
+    with Ledger.open(top) as led:
+        assert led.delivery("AUTO-1") == {}
+    assert "AUTO-1" not in run.out
+
+
+def test_a_second_finished_item_is_served_after_the_first_was_served_by_a_plain_ci(
+    eng, gh, tmp_path
+):
+    """S5-7: A1 was finished and served; A2 is finished later: the plain ci stores for A2 too (the first item no longer
+    blocks every later one), and a new open item does not take the pull request recorded for A1 (R5-H3 #1)."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top))
+    with Ledger.open(top) as led:
+        led.mark_locally_checked("A1", "fp")
+    assert eng(top, "ci").code == 0 and stored(top, "merge")["ref"] == "#101"
+    with Ledger.open(top) as led:
+        assert led.get("A1")["branch"] == "feat/x"  # what the plain ci found is now recorded for it
+        led.new_work("N1", "A new item", ["more"])
+    run = eng(top, "ci", "--json")  # N1 is the only open item, but feat/x is A1's branch
+    assert run.code == 0, run.out + run.err
+    with Ledger.open(top) as led:
+        assert led.delivery("N1") == {}
+    assert "--work ID" in json.loads(run.out)["not_this_commit"]["N1"]
+    with Ledger.open(top) as led:
+        led.mark_locally_checked("N1", "fp")
+    _set_updated(top, "N1", 9_000_000)
+    assert eng(top, "ci").code == 0
+    with Ledger.open(top) as led:
+        assert led.delivery("N1")["merge"]["ref"] == "#101"
+
+
+def test_ci_work_names_only_an_active_paused_or_finished_item_of_this_work_tree(eng, gh, tmp_path):
+    """R5-H3 #3: `--work ID` for a cancelled item or one of another work tree is refused in one line, nothing stored."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top))
+    with Ledger.open(top) as led:
+        led.new_work("C1", "Dropped", ["x"])
+        led.cancel("C1", note="not needed")
+        led.new_work("F1", "Elsewhere", ["x"], tree="other-tree")
+    for bad, why in (("C1", "cancelled"), ("F1", "another work tree")):
+        run = eng(top, "ci", "--work", bad)
+        assert run.code != 0 and why in run.err and len((run.err or "").strip().splitlines()) <= 3
+        with Ledger.open(top) as led:
+            assert led.delivery(bad) == {}
+    with Ledger.open(top) as led:
+        led.mark_locally_checked("A1", "fp")
+    assert eng(top, "ci", "--work", "A1").code == 0 and stored(top, "merge")["state"] == "open"
+
+
+def test_a_finished_item_that_is_not_chosen_is_not_listed_and_the_hint_needs_two_open_items(
+    eng, gh, tmp_path
+):
+    """R5-H3-3: W is the one open item on feat/x with 20 older finished ones: W stores, the output has no line for them
+    and never the 'several open items' text; with two open items that text stays."""
+    top = enrolled(tmp_path, branch="feat/x")
+    gh.add_pr("feat/x", head(top))
+    for n in range(20):
+        _finished_item(top, f"OLD{n}")
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert stored(top, "merge")["ref"] == "#101"
+    report = json.loads(run.out)
+    assert report["not_this_commit"] == {} and "OLD" not in run.out
+    with Ledger.open(top) as led:
+        led.new_work("A2", "Second", ["more"])
+        led.link("A1", branch="")  # nothing recorded: two open items, none chosen
+    two = eng(top, "ci", "--json")
+    assert (
+        "several open items here: name one with --work ID"
+        in json.loads(two.out)["not_this_commit"]["A2"]
+    )
+    assert "OLD" not in two.out
+
+
+def test_a_chosen_item_on_a_detached_head_keeps_its_stored_merge(eng, gh, tmp_path):
+    """R5-H3-6: no branch to look a pull request up by is not proof that there is none: merge stays open #101."""
+    top = enrolled(tmp_path, branch="feat/x")
+    sha = head(top)
+    gh.add_pr("feat/x", sha)
+    assert eng(top, "ci").code == 0 and stored(top, "merge")["ref"] == "#101"
+    git(top, "checkout", "-q", "--detach", sha)
+    run = eng(top, "ci", "--json")
+    assert run.code == 0, run.out + run.err
+    assert stored(top, "merge")["state"] == "open" and stored(top, "merge")["ref"] == "#101"
+    assert "detached HEAD: no pull request lookup" in json.loads(run.out)["not_this_commit"]["A1"]
 
 
 def test_work_id_does_not_lift_the_recorded_branch_of_an_item(eng, gh, tmp_path):

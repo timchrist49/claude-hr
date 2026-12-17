@@ -1080,11 +1080,17 @@ def ci_command(args: Any) -> int:
         branch = gitx.current_branch(top)
         items: list[dict] = []
         if s.led is not None:
-            items = (
-                [s.led.get(args.work)]
-                if args.work
-                else s.led.list_work(states=WORK_STATES, here_only=True)
-            )
+            if args.work:
+                one = s.led.get(args.work)
+                if not one["here"] or one["state"] not in WORK_STATES:
+                    raise EngError(
+                        f"{one['id']} is not an active, paused or finished item of this work tree "
+                        f"({'another work tree' if not one['here'] else one['state']}): nothing was read or stored",
+                        code="bad-work",
+                    )
+                items = [one]
+            else:
+                items = s.led.list_work(states=WORK_STATES, here_only=True)
         elif args.work:
             raise EngError("no engineering ledger in this clone", code="no-ledger")
         from .remote import Offline, RemoteError
@@ -1102,22 +1108,37 @@ def ci_command(args: Any) -> int:
                 return None
 
         # the one open item (active or paused) may take the pull request of the checked-out branch when nothing else
-        # names it; with none open, the one just-finished item without a link and a branch is that item. `--work ID`
-        # is the naming for any other
+        # names it; with none open, the NEWEST-updated finished root item without a link and a branch is that item (a
+        # child never counts). A branch another item recorded is never taken by a new open item. `--work ID` is the
+        # naming for any other
         sole = ""
+        live: list[dict] = []
+        from_done = False
         if s.led is not None and not args.work:
             live = s.led.list_work(states=("active", "paused"), here_only=True)
             if live:
                 sole = live[0]["id"] if len(live) == 1 else ""
+                if (
+                    sole
+                    and branch
+                    and any(i.get("branch") == branch for i in items if i["id"] != sole)
+                ):
+                    sole = ""  # this branch was recorded for another item: not for a new one
             else:
                 done = [
                     i
                     for i in items
                     if i["state"] == "locally_checked"
+                    and not i.get("parent")
                     and not i.get("branch")
+                    and not i.get("pr")
                     and not (s.store.get_link(i["id"]) or {}).get("pr")
                 ]
-                sole = done[0]["id"] if len(done) == 1 else ""
+                if done:
+                    sole = max(done, key=lambda i: (i["updated"], i["created"], i["id"]))["id"]
+                    from_done = True
+
+        left_out: set[str] = set()
 
         def own_pr(item: dict) -> tuple[Any, str, bool]:
             """(the pull request of THIS item, why this commit says nothing about the item, whether the pull request is
@@ -1150,7 +1171,8 @@ def ci_command(args: Any) -> int:
                 )
             chosen = named or bool(mine and mine == branch) or item["id"] == sole
             if chosen and not (branch and branch != "HEAD"):
-                return None, "", False  # no branch to look a pull request up by: no pull request
+                # no branch to look a pull request up by is not proof that there is none: the item keeps what it had
+                return None, "detached HEAD: no pull request lookup", False
             if chosen:
                 try:
                     return s.remote.find_pr(branch), "", False
@@ -1163,8 +1185,17 @@ def ci_command(args: Any) -> int:
                         False,
                     )
             # not chosen (not named, no link, not its branch, not the sole item): nothing here is about it, and the
-            # shared HEAD reading must not be stored for it
-            return None, "several open items here: name one with --work ID", False
+            # shared HEAD reading must not be stored for it. A finished item is not open: it is left out of the output.
+            if item["state"] not in OPEN:
+                left_out.add(item["id"])
+                return None, "left out", False
+            if len(live) >= 2:
+                return None, "several open items here: name one with --work ID", False
+            return (
+                None,
+                "this branch is recorded for another item: name this one with --work ID",
+                False,
+            )
 
         def own_stages(pr: Any) -> dict:
             """merge, release and deploy of a pull request that is not at this commit: they come from the pull request,
@@ -1205,6 +1236,8 @@ def ci_command(args: Any) -> int:
         shown_pr = False
         for item in items:
             pr, why, other = own_pr(item)
+            if item["id"] in left_out:
+                continue
             if why:  # nothing this commit says is about the item: it keeps what it had
                 kept[item["id"]] = why
                 stored[item["id"]] = (
@@ -1218,6 +1251,9 @@ def ci_command(args: Any) -> int:
                     pr is not None,
                 )  # the report shows the first item that has a pull request
             stored[item["id"]] = _store_delivery(s.led, item["id"], got[0])
+            if from_done and item["id"] == sole and pr is not None:
+                s.led.link(sole, branch=branch)  # later plain runs know whose branch this is
+        items = [i for i in items if i["id"] not in left_out]
         if shown is None:
             shown = reading(branch_pr())
         facts, required, source, dropped = shown

@@ -6176,6 +6176,14 @@ def test_the_boundary_file_is_never_written_and_the_copy_hint_fits_the_local_sta
     ):  # `blocked` is a stub on disk that only the plan saw as unusable
         assert "only the enrollment stub" in mine_line
         assert mine_line.index("copy the reviewed") < mine_line.index("eng recover")
+        # R6-FH2-3: 'the command printed above' only where a command was printed; else the review folder
+        assert ("the command printed above" in mine_line) == (state == "stub"), mine_line
+        assert ("by hand from the review folder" in mine_line) == (state == "blocked")
+    elif state == "dir":  # R6-FH2-1: eng recover refuses a folder there: no step that fails
+        assert (
+            "inspect it by hand (it is a link, a folder or not readable), then enrol" in mine_line
+        )
+        assert "there now" not in mine_line
     else:
         assert mine_line.endswith("run `claude-hr-ctl eng recover` there now")
         assert "enroll" not in mine_line
@@ -6206,6 +6214,164 @@ def test_the_import_summary_names_per_clone_which_one_needs_enrolling_first(worl
     second = next(ln for ln in lines if str(two) in ln)
     assert first.endswith("there now") and "enroll" not in first
     assert "not enrolled" in second and second.index("eng enroll") < second.index("eng recover")
+
+
+def _plans_only_archive(world, name: str = "app", files=None):
+    """Machine A's work tree has plans but no boundary file, so the archive carries none; returns machine B's clone."""
+    app_a = make_worktree(
+        world.a,
+        "app",
+        origin=APP_ORIGIN,
+        files=files or {".claude/hr/plans/p1.md": PLAN_P1},
+    )
+    (app_a / ".claude/hr-eng.toml").unlink()
+    world.export()
+    return world.machine_b()
+
+
+def _summary_line(run) -> str:
+    (line,) = [ln for ln in run.text.splitlines() if ln.startswith("  app [") and "recover" in ln]
+    return line
+
+
+@pytest.mark.parametrize("state", ["stub", "absent"])
+def test_an_archive_without_a_boundary_file_never_says_a_copy_command_was_printed(world, state):
+    """R6-FH2-3 (c): no review copy exists for this clone, so the stub line says only `recover` and the absent line only
+    the enrol step; neither points at a command or a reviewed file."""
+    b = _plans_only_archive(world)
+    clone = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    if state == "absent":
+        (clone / ".claude/hr-eng.toml").unlink()
+    run = world.importing(b, apply=True)
+    assert run.report.ok, run.text
+    line = _summary_line(run)
+    assert "printed above" not in line and "copy the reviewed" not in line, line
+    if state == "stub":
+        assert "only the enrollment stub" in line and "eng recover" in line
+    else:
+        assert "not enrolled" in line and "eng enroll --private --apply" in line
+
+
+def test_a_link_to_the_stub_is_odd_not_a_stub_and_the_summary_gives_no_step_that_fails(world):
+    """R6-FH2-1 / R6-FH2-2 / S5-4 (r5-h2 #1): `eng recover` refuses a link at .claude/hr-eng.toml, so a link that holds the
+    stub text is not 'only the stub', and it is never followed."""
+    b = _plans_only_archive(world)
+    clone = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    local = clone / ".claude/hr-eng.toml"
+    aside = clone / "stub.copy"
+    aside.write_bytes(local.read_bytes())
+    local.unlink()
+    try:
+        os.symlink(aside, local)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links cannot be made here")
+    run = world.importing(b, apply=True)
+    assert run.report.ok, run.text
+    line = _summary_line(run)
+    assert "inspect it by hand (it is a link, a folder or not readable), then enrol" in line
+    assert "only the enrollment stub" not in line and "there now" not in line
+    assert migrate._boundary_need(clone, 1 << 20) == "odd"
+    local.unlink()  # a dangling link is odd too (not 'not enrolled')
+    os.symlink(clone / "nothing.here", local)
+    assert migrate._boundary_need(clone, 1 << 20) == "odd"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_a_link_to_a_fifo_at_the_boundary_file_never_blocks_the_import(world):
+    """R6-FH2-2 / S5-4: a committed link to a FIFO or a tty must not be opened (it blocked the import in read())."""
+    b = _plans_only_archive(world)
+    clone = make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    local = clone / ".claude/hr-eng.toml"
+    fifo = clone / "pipe"
+    os.mkfifo(fifo)
+    keep = os.open(
+        fifo, os.O_RDWR | os.O_NONBLOCK
+    )  # a writer, and bytes: the unfixed code reads them instead of hanging
+    try:
+        os.write(keep, b"x" * 64)
+        local.unlink()
+        os.symlink(fifo, local)
+        run = world.importing(b, apply=True)
+        assert run.report.ok, run.text
+        assert "inspect it by hand" in _summary_line(run)
+        local.unlink()
+        os.rename(fifo, local)  # the FIFO itself, no link
+        assert migrate._boundary_need(clone, 1 << 20) == "odd"
+        assert os.read(keep, 64) == b"x" * 64  # nobody read from it
+    finally:
+        os.close(keep)
+
+
+def test_a_folder_or_unreadable_boundary_file_is_odd(tmp_path, monkeypatch):
+    """R6-FH2-1: a folder, a file that cannot be read: `odd`, never `now` (recover refuses both)."""
+    (tmp_path / ".claude/hr-eng.toml").mkdir(parents=True)
+    assert migrate._boundary_need(tmp_path, 1 << 20) == "odd"
+    (tmp_path / ".claude/hr-eng.toml").rmdir()
+    assert migrate._boundary_need(tmp_path, 1 << 20) == "enrol"
+    (tmp_path / ".claude/hr-eng.toml").write_text("[project]\n", encoding="utf-8")
+    assert migrate._boundary_need(tmp_path, 1 << 20) == "now"
+    real = os.open
+
+    def refuse(path, *a, **k):
+        if str(path).endswith("hr-eng.toml"):
+            raise PermissionError(13, "denied")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(migrate.os, "open", refuse)
+    assert migrate._boundary_need(tmp_path, 1 << 20) == "odd"
+
+
+def test_a_clone_path_with_a_character_outside_plain_ascii_gets_no_command_and_names_the_review_folder(
+    world,
+):
+    """R6-FH2-3 (b) / s5-1 #1: no command is printed for such a path; the summary does not point at one."""
+    make_worktree(
+        world.a,
+        "app",
+        origin=APP_ORIGIN,
+        files={".claude/hr-eng.toml": A_BOUNDARY, ".claude/hr/plans/p1.md": PLAN_P1},
+    )
+    world.export()
+    b = world.machine_b()
+    clone = make_worktree(b, "one/appé", origin=APP_CLONE_ORIGIN)
+    run = world.importing(b, apply=True)
+    assert run.report.ok, run.text
+    assert "then copy it by hand (no command is printed for this path" in run.text
+    assert "the incoming copy is in the review folder" in run.text
+    line = next(ln for ln in run.text.splitlines() if "recover" in ln and str(clone)[-6:] in ln)
+    assert "printed above" not in line and "by hand from the review folder" in line
+    for bad in ("é", "“", "”", "‘", "„", "а"):
+        assert migrate._copy_command(Path(f"/r/x{bad}/a"), Path("/w/b")) == ""
+        assert migrate._copy_command(Path("/r/a"), Path(f"/w/b{bad}"), compare=True) == ""
+    assert migrate._copy_command(Path("/r/a b/a"), Path("/w/b")) != ""
+
+
+def test_a_clone_whose_restore_was_partial_is_told_so(world, monkeypatch):
+    """r5-h2 #2: one plan file of a clone failed after another was written: the summary does not say `recover now`."""
+    make_worktree(
+        world.a,
+        "app",
+        origin=APP_ORIGIN,
+        files={
+            ".claude/hr-eng.toml": A_BOUNDARY,
+            ".claude/hr/plans/p1.md": PLAN_P1,
+            ".claude/hr/plans/p2.md": "# Plan two\n",
+        },
+    )
+    world.export()
+    b = world.machine_b()
+    make_worktree(b, "app", origin=APP_CLONE_ORIGIN)
+    real = migrate._create_new
+
+    def flaky(path, data, mode):
+        if str(path).endswith("p2.md"):
+            raise PermissionError(13, "denied")
+        return real(path, data, mode)
+
+    monkeypatch.setattr(migrate, "_create_new", flaky)
+    run = world.importing(b, apply=True)
+    assert "FAILED" in run.text
+    assert "the restore is partial" in _summary_line(run)
 
 
 def test_the_compare_command_on_windows_is_fc_exe_not_the_powershell_alias(monkeypatch):
