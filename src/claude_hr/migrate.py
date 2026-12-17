@@ -2188,10 +2188,13 @@ This repository holds the TEXT state of another machine. It does not hold sessio
    URL; `--engineering-map SLUG=PATH` names one). A file you already have is kept and the incoming copy is put in the review
    folder, except an unedited stub that enrollment wrote itself (CURRENT.md, the README templates): the incoming file replaces
    that. `.claude/hr-eng.toml` (the project's boundary: allowed providers, denied tools, GitHub repository, budgets) is never
-   replaced, not even an unedited stub: the import prints the command that copies it from the review folder after you have read it.
+   written or replaced, not even an unedited stub or when none exists: the incoming copy waits in the review folder. The import
+   prints the command that copies it only when your file is the unedited enrollment stub (or missing); a file you edited is
+   compared and merged by hand.
    A repository that has no clone here yet: clone it, run claude-hr once in it (with auto-enrollment
-   off: `claude-hr-ctl eng enroll --private --apply` in it), then import again. Afterwards open a claude-hr session in the clone
-   (SessionStart rebuilds the ledger from the restored state.json) or run `claude-hr-ctl eng recover` there.
+   off: `claude-hr-ctl eng enroll --private --apply` in it), then import again. Afterwards run `claude-hr-ctl eng recover`
+   in the clone (a new session rebuilds the ledger from the restored state.json by itself only while the ledger has no work
+   items yet).
 4. Add the MCP servers again with `claude mcp add ...` (secrets were masked: supply them again), reinstall plugins with
    `claude plugin ...`, and clone the repositories listed in `state/REPOS.md` (branches that existed ONLY on the old machine are lost
    unless they were pushed).
@@ -4047,6 +4050,18 @@ def _eng_state(target: Path, f: _EngFile, cap: int) -> str:
     return st
 
 
+def _is_stub_file(target: Path, f: _EngFile, cap: int) -> bool:
+    """True when the file of `f` in `target` is exactly the unedited stub that a private enrollment wrote."""
+    from .eng import enroll
+
+    try:
+        with open(_fs(target / f.rel), "rb") as fh:
+            old = fh.read(cap + 1)
+    except OSError:
+        return False
+    return len(old) <= cap and enroll.is_private_stub(target, f.rel, old)
+
+
 _ENG_STATE = {
     "new": "new",
     "stub": "replaces a stub",
@@ -4074,7 +4089,8 @@ def _print_engineering(say: _Reporter, projects: list[_EngProject], notes: list[
     say(
         f"  private plans (.claude/hr/, .claude/hr-eng.toml) of {len(projects)} work tree(s) of the old machine "
         "(a file that is already there is kept, its incoming copy goes to the review folder; an unedited stub that enrollment "
-        "wrote is replaced, except .claude/hr-eng.toml, which is never replaced):"
+        "wrote is replaced, except .claude/hr-eng.toml, which is never written or replaced, also when none exists: "
+        "it goes to the review folder):"
     )
     for p in projects:
         label = f"{_safe_text(p.name, 60)} [{p.slug}]"
@@ -4094,7 +4110,8 @@ def _print_engineering(say: _Reporter, projects: list[_EngProject], notes: list[
             f"    {label} -> {_printable(p.target, 200)}: {n['new']} new, {stubs}{n['unchanged']} unchanged, {n['differs']} differ"
         )
         for f in sorted(p.files, key=lambda f: f.rel)[:40]:
-            say(f"      {_ENG_STATE.get(f.state, f.state):<19} {_printable(f.rel, 200)}")
+            word = "new->review only" if f.rel == ENG_PATHS[0] and f.state == "new" else None
+            say(f"      {word or _ENG_STATE.get(f.state, f.state):<19} {_printable(f.rel, 200)}")
         if len(p.files) > 40:
             say(f"      ... and {len(p.files) - 40} more")
     return counts
@@ -4120,16 +4137,20 @@ def _stub_unchanged(path: Path, cap: int, sig: tuple[int, int, str]) -> None:
         raise _ChangedWhileImporting(str(path))
 
 
-def _copy_command(src: Path, dst: Path) -> str:
-    """The shell command that copies `src` over `dst` (`cp` on POSIX, `copy` on Windows), '' when a path holds a character
-    that cannot be quoted safely: the person then copies the file by hand."""
+def _copy_command(src: Path, dst: Path, *, compare: bool = False) -> str:
+    """The shell command that copies `src` over `dst` (`cp` on POSIX, `copy` on Windows; with `compare` the command that
+    shows how they differ: `diff`, `fc`), '' when a path holds a character that cannot be quoted safely: the person then
+    does it by hand. On Windows the shell expands `$name`, `%VAR%` and backticks inside double quotes: none is allowed."""
     import shlex
 
-    if not (str(src) + str(dst)).isprintable():
+    both = str(src) + str(dst)
+    if not both.isprintable():
         return ""
     if paths.IS_WINDOWS:
-        return f'copy "{src}" "{dst}"' if '"' not in str(src) + str(dst) else ""
-    return f"cp {shlex.quote(str(src))} {shlex.quote(str(dst))}"
+        if any(c in both for c in '"$%`'):
+            return ""
+        return f'{"fc" if compare else "copy"} "{src}" "{dst}"'
+    return f"{'diff' if compare else 'cp'} {shlex.quote(str(src))} {shlex.quote(str(dst))}"
 
 
 def _save_incoming(review_root: Path, rel: str, data: bytes) -> Path:
@@ -4190,7 +4211,9 @@ def _apply_engineering(
             try:
                 if st == "unchanged":
                     res["eng_unchanged"] += 1
-                elif st == "new":
+                elif (
+                    st == "new" and f.rel != ENG_PATHS[0]
+                ):  # the boundary file is never written by an import
                     try:
                         _create_new(p.target / f.rel, f.data, "600")
                         res["eng_written"] += 1
@@ -4227,12 +4250,35 @@ def _apply_engineering(
                     dest = _save_incoming(review_root, f"engineering/{p.slug}/{f.rel}", f.data)
                     res["eng_incoming"] += 1
                     if f.rel == ENG_PATHS[0]:
-                        cmd = _copy_command(dest, p.target / f.rel)
-                        say(
-                            f"  {label} {f.rel} is the project's boundary file and is never replaced by an import, "
-                            "not even an unedited stub: read the incoming copy in the review folder"
-                            + (f", then copy it with: {cmd}" if cmd else ", then copy it by hand")
+                        local = p.target / f.rel
+                        head = (
+                            f"  {label} {f.rel} is the project's boundary file and is never written or replaced by an "
+                            "import (allowed providers, denied tools, GitHub repository, budgets): read the incoming copy "
+                            f"in the review folder ({_printable(dest, 200)})"
                         )
+                        if st == "differs" and not _is_stub_file(p.target, f, cap):
+                            cmp = _copy_command(dest, local, compare=True)
+                            say(
+                                f"{head}. Your file has local edits: compare: {cmp or 'by hand'}; merge what you want "
+                                "by hand, it is never replaced automatically"
+                            )
+                        elif st in (
+                            "new",
+                            "differs",
+                        ):  # no file here, or only the unedited enrollment stub
+                            cmd = _copy_command(dest, local)
+                            say(
+                                head
+                                + (
+                                    f", then copy it with: {cmd}"
+                                    if cmd
+                                    else ", then copy it by hand"
+                                )
+                            )
+                        else:  # a folder, a link or a blocked path is in the way: no command can be right
+                            say(
+                                f"{head}. {_ENG_STATE.get(st, st)} at {local}: nothing was written, look at it by hand"
+                            )
             except (OSError, MigrateError) as exc:
                 res["eng_failed"] += 1
                 say(
@@ -4357,8 +4403,9 @@ def import_state(opts: ImportOptions, cfg, backend: Backend | None = None, *, ou
         )
         if eres["eng_written"] or eres["eng_replaced"]:
             say(
-                "  to pick up a restored work tree: open a claude-hr session in that clone (SessionStart rebuilds the ledger from "
-                "the restored state.json) or run `claude-hr-ctl eng recover` there, then `claude-hr-ctl eng status`"
+                "  to pick up a restored work tree: run `claude-hr-ctl eng recover` in that clone (a new session rebuilds "
+                "the ledger from the restored state.json by itself only while the ledger has no work items yet), then "
+                "`claude-hr-ctl eng status`"
             )
     say(f"  applied from commit {commit} of {slug}")
     rdir = ""
