@@ -43,6 +43,10 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 # A branch name we are willing to put into a query: git's own rules are wider, but nothing here needs more.
 _BRANCH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}\Z")
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}\Z")
+_LABEL = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,49}\Z"
+)  # a label GitHub accepts (at most 50 characters), nothing odd
+_LABEL_PAGES = 100  # pages of 100 read from the label lookup (10 000 records of ours; every one carries the marker)
 # Who may have opened a record that find_issue / find_pr adopts: GitHub's author_association for a maintainer. Anyone can
 # open an issue that carries a guessable marker; such a record is listed in `untrusted` and never returned.
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -52,7 +56,12 @@ GH_HOSTNAME = "github.com"
 
 
 class Offline(Exception):
-    """The host could not be reached (or answered with a transient failure): queue the operation and retry later."""
+    """The host could not be reached (or answered with a transient failure): queue the operation and retry later.
+    `status` is the HTTP status of a transient answer (429, 5xx), 0 when nothing came back (timeout, no network)."""
+
+    def __init__(self, message: str = "GitHub could not be reached", status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class Conflict(Exception):
@@ -114,6 +123,9 @@ class RemotePR:
     url: str = ""
     head_sha: str = ""
     merged: bool = False
+    merge_sha: str = (
+        ""  # the commit a merged pull request produced on its base ("" when open or not known)
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -135,9 +147,10 @@ class Remote(Protocol):
 
     repo: str
 
-    def find_issue(self, marker: str) -> RemoteIssue | None:
-        """The oldest issue a maintainer opened that holds `marker`. Matches opened by anyone else are not returned:
-        their numbers are left in the optional attribute `untrusted` (a list, reset by every find_issue / find_pr)."""
+    def find_issue(self, marker: str, label: str = "") -> RemoteIssue | None:
+        """The oldest issue a maintainer opened that holds `marker` (`label`: the record's own label, a second way to
+        find it). Matches opened by anyone else are not returned: their numbers are left in the optional attribute
+        `untrusted` (a list, reset by every find_issue / find_pr)."""
         ...
 
     def create_issue(self, title: str, body: str, labels: Iterable[str] = ()) -> RemoteIssue: ...
@@ -157,6 +170,10 @@ class Remote(Protocol):
     def update_pr(self, number: int, body: str, *, expect_etag: str) -> RemotePR: ...
 
     def checks(self, sha: str) -> list[RemoteCheck]: ...
+
+    # Optional (read with getattr; absent or failing means "unknown"): required_checks(branch) -> list[str] | None,
+    # deployment(sha) -> {"state", "ref", "url"} | None, release(tag) -> {"tag", "url", "draft"} | None; for the
+    # work label: ensure_label(name) -> bool (it exists, or was made) and add_label(number, name).
 
 
 def _need_repo(repo: str) -> str:
@@ -301,6 +318,7 @@ class FixtureRemote:
         rec = self._pr_rec(state, number)
         rec["state"] = "merged"
         rec["merged"] = True
+        rec["merge_sha"] = f"{number:04d}" + "f" * 36
         rec["version"] += 1
         self._save(state)
         return self._pr(rec)
@@ -372,6 +390,7 @@ class FixtureRemote:
             url=f"https://github.invalid/{self.repo}/pull/{rec['number']}",
             head_sha=rec["head_sha"],
             merged=rec["merged"],
+            merge_sha=rec.get("merge_sha", ""),
         )
 
     def _run_interleaved(self) -> None:
@@ -379,7 +398,7 @@ class FixtureRemote:
             self._interleave.pop(0)()
 
     # ---- Remote
-    def find_issue(self, marker: str) -> RemoteIssue | None:
+    def find_issue(self, marker: str, label: str = "") -> RemoteIssue | None:
         self._gate()
         self.untrusted = []
         state = self._load()
@@ -428,6 +447,17 @@ class FixtureRemote:
         self._save(state)
         self._answer()
         return self._issue(rec)
+
+    def ensure_label(self, name: str, color: str = "5319e7", description: str = "") -> bool:
+        self._gate()
+        return True
+
+    def add_label(self, number: int, name: str) -> None:
+        self._gate()
+        state = self._load()
+        rec = self._issue_rec(state, number)
+        rec["labels"] = sorted({*rec["labels"], str(name)})
+        self._save(state)
 
     def find_pr(self, head: str) -> RemotePR | None:
         self._gate()
@@ -492,6 +522,36 @@ class FixtureRemote:
         self._gate()
         rows = self._load()["checks"].get(sha, [])
         return [RemoteCheck(r["name"], r["state"], r["url"], r["required"]) for r in rows]
+
+    # ---- delivery (test controls and the optional reads of the Remote protocol)
+    def _put(self, bucket: str, key: str, value: Any) -> None:
+        state = self._load()
+        state.setdefault(bucket, {})[key] = value
+        self._save(state)
+
+    def set_required(self, branch: str, names: Iterable[str] | None) -> None:
+        """What the branch's protection requires (None: GitHub cannot say)."""
+        self._put("required", branch, None if names is None else sorted({str(n) for n in names}))
+
+    def set_deployment(
+        self, sha: str, state: str, environment: str = "production", url: str = ""
+    ) -> None:
+        self._put("deployments", sha, {"state": state, "ref": environment, "url": url})
+
+    def set_release(self, tag: str, url: str = "", draft: bool = False) -> None:
+        self._put("releases", tag, {"tag": tag, "url": url, "draft": bool(draft)})
+
+    def required_checks(self, branch: str = "") -> list[str] | None:
+        self._gate()
+        return self._load().get("required", {}).get(branch or "main")
+
+    def deployment(self, sha: str) -> dict[str, str] | None:
+        self._gate()
+        return self._load().get("deployments", {}).get(sha)
+
+    def release(self, tag: str) -> dict[str, Any] | None:
+        self._gate()
+        return self._load().get("releases", {}).get(tag)
 
 
 # ---- GhRemote --------------------------------------------------------------------------------------------------------
@@ -577,6 +637,7 @@ class GhRemote:
             None  # the account gh is logged in as, read once ("" when it cannot be read)
         )
         self.untrusted: list[int] = []  # records the last find_* passed over: opened by a stranger
+        self._labels: dict[str, bool] = {}  # ensure_label: what GitHub said, once per run
 
     # ---- who opened a record
     def _own_login(self) -> str:
@@ -644,7 +705,7 @@ class GhRemote:
         if status in (409, 412):
             return Conflict("GitHub refused the write: the record changed")
         if status == 429 or 500 <= status <= 599:
-            return Offline(f"GitHub is unavailable (HTTP {status})")
+            return Offline(f"GitHub is unavailable (HTTP {status})", status)
         if status:
             return RemoteError(status)
         low = stderr.lower()
@@ -688,38 +749,114 @@ class GhRemote:
             url=str(data.get("html_url") or ""),
             head_sha=str(head.get("sha") or ""),
             merged=merged,
+            merge_sha=str(data.get("merge_commit_sha") or "") if merged else "",
         )
 
     # ---- Remote
-    def find_issue(self, marker: str) -> RemoteIssue | None:
-        # The issue list, not the search API: search is indexed with a delay, and a retry right after a lost response
-        # must find the record it just created.
+    def find_issue(self, marker: str, label: str = "") -> RemoteIssue | None:
+        """The record holding `marker`, looked for in three ways so that it is found however many issues the repository
+        has: the issues that carry `label` (the label every record gets when it is created: listed to the end, no index
+        lag, so a retry right after a lost create response finds it), then the search API (finds a record made before the
+        label existed in a huge repository, but is indexed with a delay), then the plain issue list, oldest first, at
+        most `max_pages` pages of 100 (a repository of more than that many issues is only covered by the first two ways).
+        A transport failure (nothing came back) stops the search; a refusal or an HTTP 429/5xx of the label lookup or of
+        the search goes on to the next way, and so does the plain list, except that a failure after its first page is
+        Offline (the write is queued and retried, never a second record made on a half-read list)."""
         self.untrusted = []
         if not marker:
             return None
-        for page in range(1, self._max_pages + 1):
-            rows = self._api(
-                "GET",
-                f"repos/{self.repo}/issues",
-                params={
-                    "state": "all",
-                    "per_page": "100",
-                    "page": str(page),
-                    "sort": "created",
-                    "direction": "asc",
-                },
-            )
-            if not isinstance(rows, list):
-                return None
-            for row in rows:
+        strangers: set[int] = set()
+
+        def scan(rows: Any) -> RemoteIssue | None:
+            for row in rows if isinstance(rows, list) else ():
                 if isinstance(row, dict) and "pull_request" not in row:
                     if marker in (row.get("body") or ""):
                         if self._trusted(row):
                             return self._issue(row)
-                        self.untrusted.append(int(row["number"]))
-            if len(rows) < 100:
-                return None
-        return None
+                        strangers.add(int(row["number"]))
+            return None
+
+        def finish(found: RemoteIssue | None) -> RemoteIssue | None:
+            self.untrusted = sorted(strangers)
+            return found
+
+        def listing(extra: dict[str, str], pages: int) -> RemoteIssue | None:
+            for page in range(1, pages + 1):
+                try:
+                    rows = self._api(
+                        "GET",
+                        f"repos/{self.repo}/issues",
+                        params={
+                            "state": "all",
+                            "per_page": "100",
+                            "page": str(page),
+                            "sort": "created",
+                            "direction": "asc",
+                            **extra,
+                        },
+                    )
+                except (RemoteError, Offline) as exc:
+                    if isinstance(exc, Offline) and not exc.status:
+                        raise  # nothing came back: stop, the write is queued
+                    if extra:
+                        return None  # the label lookup is a shortcut: the next way follows
+                    if page == 1 or isinstance(exc, Offline):
+                        raise
+                    raise Offline("the issue list could not be read to the end") from None
+                if not isinstance(rows, list):
+                    return None
+                found = scan(rows)
+                if found is not None or len(rows) < 100:
+                    return found
+            return None
+
+        if _LABEL.match(label or ""):
+            found = listing({"labels": label}, _LABEL_PAGES)
+            if found is not None:
+                return finish(found)
+        query = f'"{marker.replace(chr(34), " ")}" repo:{self.repo} in:body is:issue'
+        try:
+            data = self._api(
+                "GET",
+                "search/issues",
+                params={"q": query, "sort": "created", "order": "asc", "per_page": "100"},
+            )
+        except (RemoteError, Offline) as exc:
+            if isinstance(exc, Offline) and not exc.status:
+                raise
+            data = None  # search is rate limited (30 a minute) and may be unavailable: the other ways still work
+        found = scan(data.get("items") if isinstance(data, dict) else None)
+        if found is not None:
+            return finish(found)
+        return finish(listing({}, self._max_pages))
+
+    def ensure_label(self, name: str, color: str = "5319e7", description: str = "") -> bool:
+        """Make sure the repository has label `name` (once per run): True when it exists (created now, or `already_exists`),
+        False when GitHub refused (no right to create labels: the record is then made without it). Offline is raised."""
+        if not _LABEL.match(name or ""):
+            return False
+        ready = self._labels
+        if name not in ready:
+            body = {"name": name, "color": color, "description": description[:100]}
+            try:
+                self._api("POST", f"repos/{self.repo}/labels", body=body)
+                ready[name] = True
+            except Offline as exc:
+                if not exc.status:
+                    raise
+                ready[name] = False
+            except RemoteError as exc:
+                ready[name] = (
+                    exc.status == 422
+                )  # 422 is `already_exists` (or an invalid name: then create_issue drops it)
+        return ready[name]
+
+    def add_label(self, number: int, name: str) -> None:
+        """Put label `name` on issue `number` (an existing record that was made before the label existed)."""
+        if _LABEL.match(name or ""):
+            self._api(
+                "POST", f"repos/{self.repo}/issues/{int(number)}/labels", body={"labels": [name]}
+            )
 
     def create_issue(self, title: str, body: str, labels: Iterable[str] = ()) -> RemoteIssue:
         payload: dict[str, Any] = {"title": title, "body": body}
@@ -808,3 +945,88 @@ class GhRemote:
             )
             found[name] = (0, check)
         return [found[name][1] for name in sorted(found)]
+
+    # ---- protection, deployments and releases (optional reads; callers treat any failure as "unknown")
+    def required_checks(self, branch: str = "") -> list[str] | None:
+        """The check names the branch's protection or rulesets require (the default branch when `branch` is empty); None
+        when GitHub could not say (no right to read protection, offline): never a guess."""
+        if branch and (not _BRANCH.match(branch) or ".." in branch):
+            raise ValueError("not a branch name this tool accepts")
+        try:
+            if not branch:
+                repo = self._api("GET", f"repos/{self.repo}")
+                branch = str(repo.get("default_branch") or "") if isinstance(repo, dict) else ""
+                if not _BRANCH.match(branch) or ".." in branch:
+                    return None
+            names: set[str] = set()
+            read = False
+            try:
+                prot = self._api(
+                    "GET", f"repos/{self.repo}/branches/{branch}/protection/required_status_checks"
+                )
+            except RemoteError:
+                prot = None  # not protected, or no right to read it
+            if isinstance(prot, dict):
+                read = True
+                names.update(str(c) for c in prot.get("contexts") or () if c)
+                names.update(
+                    str(c["context"])
+                    for c in prot.get("checks") or ()
+                    if isinstance(c, dict) and c.get("context")
+                )
+            try:
+                rules = self._api("GET", f"repos/{self.repo}/rules/branches/{branch}")
+            except RemoteError:
+                rules = None
+            if isinstance(rules, list):
+                read = True
+                for rule in rules:
+                    if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+                        params = rule.get("parameters")
+                        for c in (params or {}).get("required_status_checks") or ():
+                            if isinstance(c, dict) and c.get("context"):
+                                names.add(str(c["context"]))
+            return sorted(names) if read else None
+        except (Offline, RemoteError):
+            return None
+
+    def deployment(self, sha: str) -> dict[str, str] | None:
+        """The latest status of the newest deployment of commit `sha`: {"state", "ref" (the environment), "url"}."""
+        if not _SHA.match(sha or ""):
+            raise ValueError("not a commit id")
+        rows = self._api(
+            "GET", f"repos/{self.repo}/deployments", params={"sha": sha, "per_page": "10"}
+        )
+        rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+        if not rows:
+            return None
+        newest = max(rows, key=lambda r: str(r.get("created_at") or ""))
+        statuses = self._api(
+            "GET",
+            f"repos/{self.repo}/deployments/{int(newest['id'])}/statuses",
+            params={"per_page": "1"},
+        )
+        last = statuses[0] if isinstance(statuses, list) and statuses else {}
+        state = re.sub(r"[^a-z0-9_]", "", str(last.get("state") or "pending").lower()) or "pending"
+        url = str(
+            last.get("log_url") or last.get("environment_url") or last.get("target_url") or ""
+        )
+        return {"state": state, "ref": str(newest.get("environment") or ""), "url": url}
+
+    def release(self, tag: str) -> dict[str, Any] | None:
+        """The GitHub release made for `tag`, None when there is none (a tag alone is not a release)."""
+        if not _BRANCH.match(tag or "") or ".." in tag:
+            raise ValueError("not a tag name this tool accepts")
+        try:
+            data = self._api("GET", f"repos/{self.repo}/releases/tags/{tag}")
+        except RemoteError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not isinstance(data, dict):
+            return None
+        return {
+            "tag": tag,
+            "url": str(data.get("html_url") or ""),
+            "draft": bool(data.get("draft")),
+        }

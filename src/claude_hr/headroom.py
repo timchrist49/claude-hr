@@ -24,6 +24,8 @@ from .config import Config
 from .filelock import LockTimeout, locked
 from .jsonio import atomic_write_text, read_json
 
+LOG_ROTATE_BYTES = 50 * 1024 * 1024  # the proxy log grew to 331 MB in ten weeks on a busy machine
+
 # Quiet-CLI defaults copied in spirit from headroom wrap: they only silence zero-signal chatter
 # (progress bars, funding banners, version nags, telemetry pings), never diffs/errors/results.
 QUIET_CLI_ENV = {
@@ -47,6 +49,7 @@ SETTINGS_ENV = (
     "HEADROOM_OUTPUT_HOLDOUT",
     "HEADROOM_BEACON",
     "HEADROOM_UPDATE_CHECK",
+    "HEADROOM_DEDUPE",
 )
 
 
@@ -369,6 +372,9 @@ class Headroom:
             env["DO_NOT_TRACK"] = "1"
         if not bool(h.get("update_check", False)):
             env["HEADROOM_UPDATE_CHECK"] = "off"
+        # The coding profile replaces repeated tool output with "[41L same as msg 2: ...]", a pointer the model cannot open
+        # (headroom issue 5064). It saves about 1% of what Headroom saves and costs the text the model just asked for.
+        env.setdefault("HEADROOM_DEDUPE", "0")
         if self._offline_models():
             env["HF_HUB_OFFLINE"] = "1"
         # Do not mark this proxy as wrap-owned: it must outlive every session.
@@ -489,7 +495,13 @@ class Headroom:
             | getattr(os, "O_BINARY", 0)
             | getattr(os, "O_NOFOLLOW", 0)
         )
-        fd = os.open(paths.logs_dir() / "headroom-proxy.log", flags, 0o600)
+        path = paths.logs_dir() / "headroom-proxy.log"
+        try:  # a running proxy holds the file open, so a start is the only moment to rotate it (the retention job drops .old)
+            if os.lstat(path).st_size > LOG_ROTATE_BYTES:
+                os.replace(path, path.with_suffix(".log.old"))
+        except OSError:
+            pass
+        fd = os.open(path, flags, 0o600)
         if hasattr(os, "fchmod"):
             try:
                 os.fchmod(fd, 0o600)  # a log created by an older version was 0644
@@ -685,8 +697,10 @@ class Headroom:
         if pin:
             return pin
         try:
-            return (paths.state_dir() / "serena-pin.txt").read_text(encoding="utf-8").strip()
-        except OSError:
+            pin = (paths.state_dir() / "serena-pin.txt").read_text(encoding="utf-8").strip()
+            # before 2.0.0 opening a repository could run code from its .serena/cache (GHSA-pp6p-xvxf-8hhx): resolve it again
+            return pin if int(pin.split(".")[0]) >= 2 else ""
+        except (OSError, ValueError):
             return ""
 
     def resolve_serena_pin(self, cooldown_days: float = 5.0) -> str:
@@ -714,7 +728,7 @@ class Headroom:
 
     def serena_spec(self) -> dict:
         pin = self.serena_pin()
-        src = f"serena-agent=={pin}" if pin else "serena-agent"
+        src = f"serena-agent=={pin}" if pin else "serena-agent>=2.0.0"  # never a cached older one
         return {
             "type": "stdio",
             "command": "uvx",

@@ -63,6 +63,15 @@ class Exercise(F.LaterSteps):
         """`claude-hr-ctl eng <cmd>` as a subprocess (the real entry point); cmd is shell text."""
         return self.d.ctl(*shlex.split(cmd), cwd=top or self.top, **kw)
 
+    def plan_review(self, top: Path | None = None) -> None:
+        """The independent plan review a plan of three requirements is due for (the exercise has no live Claude Code to
+        dispatch the plan-reviewer, so it records the review with the documented evidence for a review held elsewhere)."""
+        note = "plan-reviewer read the plan in a fresh context"
+        self.c(
+            f"review record {WORK} --subject plan --verdict approved --independent-evidence '{note}'",
+            top,
+        )
+
     def e(self, cmd: str, top: Path | None = None, **kw) -> F.Run:
         """The same command in-process (claude_hr.eng.cli.main), for set-up."""
         return self.d.eng(*shlex.split(cmd), cwd=top or self.top, **kw)
@@ -277,7 +286,10 @@ class Exercise(F.LaterSteps):
         self.e(f"work note {WORK} 'C1 passes; the CLI capitalizes the name before greeting'")
         self.e(f"work next {WORK} 'check C2 (the --name option), then the archive'")
         prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": URGENT}
-        line = context(d.hook("prompt", prompt, cwd=top)[0])
+        # the explicit-interrupt path: the default (the hook opens the child itself) is tests/test_eng_interrupt.py
+        line = context(
+            d.hook("prompt", prompt, cwd=top, env={"CLAUDE_HR_ENGINEERING__AUTO_CHILD": "0"})[0]
+        )
         rec.show(line, limit=2)
         with self.ledger() as led:
             ck = led.last_checkpoint(WORK)
@@ -408,7 +420,17 @@ class Exercise(F.LaterSteps):
         ok = out.stdout.strip() == "Hello, Ada!"
         self.check("the real archive prints Hello, Ada!", ok, out.stdout + out.stderr)
         self.check("criteria C1..C3 recorded on the fixed tree", self.record_criteria())
-        self.check("the Stop hook now lets the stop through (nothing blocks)", not self.stop())
+        # the build went from failed to passing since the session's last Stop: no block, one line offering /eng-lesson
+        data = self.stop()
+        ok = "decision" not in data and "eng-lesson" in data.get("systemMessage", "")
+        self.check("the Stop hook now lets the stop through (nothing blocks)", ok, data)
+        # the plan was revised in step 2 (material), so the review findings now ask for the plan's own statement that the
+        # requirements are done: the checks pass, so the person says so (this is what the finding's own text asks for)
+        for req in ("R1", "R2", "R3"):
+            self.c(
+                f"plan set {self.plan_rel} {req} --disposition done --evidence 'criteria C1..C3 pass'"
+            )
+        self.plan_review()
         r = self.c(f"work finish {WORK}", quiet=False, limit=1)
         ok = r.code == 0 and "locally_checked" in r.out
         self.check("finish exits 0: locally_checked", ok, r.out)
@@ -589,17 +611,17 @@ class Exercise(F.LaterSteps):
             with self.ledger(two) as led:
                 g1, ci = led.get(WORK), led.delivery(WORK).get("ci", {})
                 items = {w["id"] for w in led.list_work(states=STATES)}
-            ok = g1["issue"] and g1["pr"] and ci.get("state") == "success"
+            ok = (
+                g1["issue"] and g1["pr"] and not ci
+            )  # CI is per commit: it is read again, never shared in state.json
             ok = ok and {WORK, CHILD} <= items
-            label = (
-                "the rebuilt ledger holds the open items, the linked issue and PR and the CI state"
-            )
+            label = "the rebuilt ledger holds the open items and the linked issue and PR, and no stored CI state"
             self.check(label, ok, (g1["issue"], g1["pr"], ci, items))
             ok = Path(F.DECISION).name in (two / self.plan_rel).read_text(encoding="utf-8")
             self.check("the plan the brief names links the decision record", ok)
-            ok = g1["issue"] in brief and g1["pr"] in brief and "success" in brief
-            ok = ok and "0001" in brief
-            label = "the brief itself shows the linked issue and PR, the CI state and the decisions"
+            ok = g1["issue"] in brief and g1["pr"] in brief and "success" not in brief
+            ok = ok and "look it up on the PR" in brief and "0001" in brief
+            label = "the brief itself shows the linked issue and PR, where to look CI up, and the decisions"
             self.check(label, ok, brief[-200:])
             line = next((ln for ln in brief.splitlines() if ln.startswith("Invalidated:")), "")
             label = (
@@ -616,6 +638,9 @@ class Exercise(F.LaterSteps):
             self.check(label, ok, r.out[:300])
             self.c(f"check run --work {WORK} --tier full", two)
             self.record_criteria(top=two)
+            self.plan_review(
+                two
+            )  # a review is a local fact like the evidence: the clone's own plan review
             r = self.c(f"work finish {WORK}", two, quiet=False, limit=1)
             label = "rerunning the checks in the clone makes them current: finish exits 0"
             self.check(label, r.code == 0, r.out)

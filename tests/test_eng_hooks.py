@@ -575,6 +575,9 @@ def test_a_typed_priority_switch_checkpoints_the_open_item_and_adds_one_line(tmp
         "prompt",
         {"prompt": "urgent: production is down, look at the login", "session_id": "s1"},
         top,
+        {
+            "CLAUDE_HR_ENGINEERING__AUTO_CHILD": "0"
+        },  # the off switch: tests/test_eng_interrupt.py covers the child
     )
     line = context(out)
     assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
@@ -607,7 +610,10 @@ def test_the_nudge_fires_once_per_session_and_never_while_an_item_is_open(tmp_pa
     monkeypatch.setenv("CLAUDE_HR_ENGINEERING__NUDGE", "false")
     assert handle("prompt", top, prompt=prompt, session_id="s4") is None
     monkeypatch.delenv("CLAUDE_HR_ENGINEERING__NUDGE")
-    with Ledger.open(top) as led:
+    assert not list(
+        (top / ".git").glob("claude-hr-eng/*")
+    )  # a prompt does not make a ledger (no git process)
+    with Ledger.open(top, create=True) as led:
         led.new_work("W1", "ship it", ["it ships"])
     assert handle("prompt", top, prompt=prompt, session_id="s5") is None
 
@@ -700,7 +706,9 @@ def reason(out: dict) -> str:
 
 
 def test_dispatch_allows_a_role_on_its_family_and_records_the_dispatch(tmp_path):
-    top = enrolled(tmp_path / "repo")
+    top = enrolled(
+        tmp_path / "repo", max_parallel=10
+    )  # none of the four reports back: each stays in flight
     with Ledger.open(top, create=True) as led:
         led.new_work("W1", "ship", ["it ships"])
     result = hook(
@@ -715,11 +723,17 @@ def test_dispatch_allows_a_role_on_its_family_and_records_the_dispatch(tmp_path)
     )
     assert (result.returncode, result.stdout) == (0, "")
     assert dispatch(top, "planner", "opus", call="t2") is None  # the prefix is optional
-    assert dispatch(top, "general-purpose", "haiku") is None  # not one of ours: not judged
-    assert dispatch(top, "other-plugin:planner", "haiku") is None
+    # not one of ours: judged by the same project bounds (here: allowed), and counted like any other delegate
+    assert dispatch(top, "general-purpose", "haiku", call="t3") is None
+    assert dispatch(top, "other-plugin:planner", "haiku", call="t4") is None
     with Ledger.open(top) as led:
         data = [e["data"] for e in led.events("W1") if e["kind"] == "dispatch"]
-    assert [(d["role"], d["id"]) for d in data] == [("scout", "t1"), ("planner", "t2")]
+    assert [(d["role"], d["id"]) for d in data] == [
+        ("scout", "t1"),
+        ("planner", "t2"),
+        ("", "t3"),
+        ("", "t4"),
+    ]
 
 
 def test_dispatch_denies_a_model_override_of_another_family_or_an_unpinned_id(tmp_path):
@@ -743,6 +757,11 @@ def test_dispatch_denies_fable_without_authorization_a_denied_tool_and_an_exhaus
     top = enrolled(tmp_path / "auto")
     assert "Blocked" in reason(dispatch(top, "hr-engineering:architect"))
     allowed = enrolled(tmp_path / "authorized", fable="authorized")
+    with Ledger.open(
+        allowed, create=True
+    ) as led:  # an architect consult needs a recorded failed hypothesis (else it asks)
+        led.new_work("W1", "debug the crash", ["no crash"])
+        led.hypothesis("W1", "the cache is stale", "clearing it changed nothing")
     assert dispatch(allowed, "hr-engineering:architect") is None
     tools = enrolled(tmp_path / "tools", tools_deny=("Bash",))
     assert "[tools] deny" in reason(dispatch(tools, "hr-engineering:builder"))

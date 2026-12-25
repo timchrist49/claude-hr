@@ -442,6 +442,49 @@ def test_plugins_check_does_not_ask_for_a_plugin_that_sync_will_not_install(
     assert got.fix.startswith("claude-hr-ctl plugins sync")
 
 
+def test_ponytail_without_node_is_a_warning(sandbox, fake_claude, monkeypatch):
+    from claude_hr.claude_setup import ClaudeSetup
+
+    rows = _listing(["ponytail"])
+    monkeypatch.setattr(ClaudeSetup, "_installed_plugins", lambda self: rows)
+    real = doctor.shutil.which
+    monkeypatch.setattr(doctor.shutil, "which", lambda n, *a, **k: None if n == "node" else real(n))
+    assert checks()["node"].status == "warn"
+    rows[0]["enabled"] = False  # switched off: its hooks do not run
+    assert "node" not in checks()
+    rows[0]["enabled"] = True
+    monkeypatch.setattr(
+        doctor.shutil, "which", lambda n, *a, **k: "/x/node" if n == "node" else None
+    )
+    assert "node" not in checks()
+
+
+def test_a_serena_left_from_an_earlier_release_is_a_warning(sandbox, fake_claude, monkeypatch):
+    paths.claude_global_json().write_text(
+        json.dumps({"mcpServers": {"serena": {"command": "uvx"}}}), encoding="utf-8"
+    )
+    assert "serena MCP" not in checks()  # registered by the person, not by claude-hr
+    paths.state_dir().mkdir(parents=True, exist_ok=True)
+    record = paths.state_dir() / "mcp-managed.json"
+    record.write_text('{"serena": {"command": "uvx"}}', encoding="utf-8")
+    got = checks()["serena MCP"]
+    assert got.status == "warn" and "off by default" in got.detail and "setup --only mcp" in got.fix
+
+
+def test_a_wanted_serena_with_an_old_version_is_a_warning(sandbox, fake_claude, monkeypatch):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__CODE_MEMORY", "serena")
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__SERENA_VERSION", "2.1.0")
+    paths.state_dir().mkdir(parents=True, exist_ok=True)
+    spec = Headroom(config.load()).serena_spec()
+    old = {**spec, "args": [a.replace("2.1.0", "1.7.0") for a in spec["args"]]}
+    for entry, warned in ((old, True), (spec, False)):
+        body = json.dumps({"serena": entry})
+        paths.claude_global_json().write_text('{"mcpServers": ' + body + "}", encoding="utf-8")
+        (paths.state_dir() / "mcp-managed.json").write_text(body, encoding="utf-8")
+        got = checks().get("serena MCP")
+        assert (got is not None and "another version" in got.detail) is warned
+
+
 def test_plugins_check_names_a_machine_whose_record_has_no_plugins_entry(
     sandbox, fake_claude, monkeypatch
 ):

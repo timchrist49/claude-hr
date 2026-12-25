@@ -57,13 +57,18 @@ def names(found: list[Trigger]) -> list[tuple[str, str, str]]:
             {"requirements_changed": 2, "requirements_total": 8},
             [
                 ("scope-change", "hr-engineering:plan-reviewer", "review"),
+                ("plan-review-due", "hr-engineering:plan-reviewer", "review"),
                 ("requirements-intake", "hr-engineering:requirements-analyst", "info"),
             ],
         ),
-        # less than a quarter: no plan review, but the analyst still looks at a change since the last review
+        # less than a quarter: no scope-change review, but a plan of 3 or more requirements is due for the plan reviewer
+        # (plan-review-due) and the analyst still looks at a change since the last review
         (
             {"requirements_changed": 1, "requirements_total": 8},
-            [("requirements-intake", "hr-engineering:requirements-analyst", "info")],
+            [
+                ("plan-review-due", "hr-engineering:plan-reviewer", "review"),
+                ("requirements-intake", "hr-engineering:requirements-analyst", "info"),
+            ],
         ),
         ({"new_deliverables": 2}, []),
         (

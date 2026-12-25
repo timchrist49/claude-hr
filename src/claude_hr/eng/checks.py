@@ -31,13 +31,25 @@ Limits and readings (see the deviations in the V9-CHECKS report):
 * A check-definition review is a ledger event of kind `review` whose data has subject `check-definition`; `record_review`
   writes one with the recipe sha it reviewed. A rejecting verdict never clears anything.
 * The fingerprint is the ledger's (fingerprint.ignore_for), so evidence recorded here and judged by the ledger agree.
+* Codes of this module (not in model.BLOCKER_CODES): REQUIREMENT_WITHOUT_CRITERION (a root item that links a plan, while
+  a requirement of it is open or in-progress and no criterion of an item of that same plan that is not cancelled names it),
+  RECIPE_BUILD_NOT_CHECKED (a warning from `unchecked_builds`: a build or package check without `produces`, or that no
+  check `needs`) and the plan module's PLAN_DONE_WITH_OPEN_REQUIREMENTS.
+* A root item finished with no recipe file at all still finishes (a new private repository has none) but carries
+  CRITERIA_ONLY_NOTICE: printed, stored as a `criteria_only` event and shown in the handoff; `recipe_notice(top)` gives the
+  same words to a caller that only has the folder.
+* REVIEW_EVIDENCE_NOT_DONE and REVIEW_NO_NEXT_ACTION block a root item that links a plan (`findings`) only when the plan
+  was materially changed since the item's last recorded plan review, or since its first check (`review_findings`,
+  `review_baseline`); otherwise they are advice. REVIEW_UNCLAIMED_FILES is advice only: no requirement has a Files list.
+* Evidence records the revision of the linked plan, else of the authoritative plan of an enrolled project, else 0.
 
 Errors are EngError: bad-state, no-recipe, unknown-check, unknown-criterion, empty, bad-argv, tree-unavailable and the
 ledger's own codes. Hook-safe entry points (no subprocess beyond git, no network): load_recipe, compute_blockers,
 status, next_check.
 
 Public entry points: load_recipe, run_checks, record_criterion, compute_blockers, finish, status, next_check,
-record_review, effective_kind, RecipeState, CheckOutcome, RunReport, FinishResult, StatusReport.
+record_review, effective_kind, requirement_findings, unchecked_builds, review_findings, recipe_notice, RecipeState,
+CheckOutcome, RunReport, FinishResult, StatusReport.
 """
 
 from __future__ import annotations
@@ -76,13 +88,19 @@ APPROVING = frozenset({"approved", "approve", "accepted", "pass", "passed", "ok"
 # oversight trigger name -> the `eng review record --subject` that answers it
 TRIGGER_SUBJECTS = {
     "milestone": "milestone",
-    "conflicting-evidence": "milestone",
-    "failed-hypotheses": "milestone",
+    # a milestone review does not answer these: it must name the subject (D13: one approval must not clear them all)
+    "conflicting-evidence": "conflicting-evidence",
+    "failed-hypotheses": "failed-hypotheses",
     "scope-change": "plan",
+    "plan-review-due": "plan",
     "requirements-intake": "plan",
     "check-definition-changed": "check-definition",
 }
 _REVISION_EVENTS = ("opened", "revised", "resumed")
+# a review that was claimed but not backed by a dispatch of one of these roles (or evidence the person gave) is stored under
+# this verdict: it does not approve and does not cancel an earlier approval
+SELF_APPROVED = "self_approved"
+INDEPENDENT_ROLES = ("reviewer", "plan-reviewer", "architect")
 _EVENT_SCAN = 5000
 
 
@@ -159,6 +177,7 @@ class FinishResult:
     warnings: list[str]
     state: str  # locally_checked, not_verified (was locally_checked, evidence no longer holds) or the ledger state
     fingerprint: str
+    notice: str = ""  # CRITERIA_ONLY_NOTICE when a root item was finished with no recipe (stored in the ledger too)
 
     def to_dict(self) -> dict:
         return {
@@ -167,6 +186,7 @@ class FinishResult:
             "warnings": list(self.warnings),
             "state": self.state,
             "fingerprint": self.fingerprint,
+            "notice": self.notice,
         }
 
 
@@ -326,8 +346,12 @@ def _env_allow():
 
 
 def _plan_revision(top: Path | None, item: dict) -> int:
-    rel = item.get("plan") or ""
-    if not rel or top is None:
+    """The revision of the item's linked plan, else of the project's authoritative plan (an item without an explicit link
+    still works under that plan), else 0."""
+    if top is None:
+        return 0
+    rel = item.get("plan") or _authoritative_plan(top) or ""
+    if not rel:
         return 0
     try:
         from . import plan as planmod
@@ -853,8 +877,10 @@ def record_review(
     note: str = "",
     findings=(),
     top=None,
+    extra=None,
 ) -> int:
-    """Record an independent review as a ledger event of kind `review` (what `eng review record` writes). For subject
+    """Record an independent review as a ledger event of kind `review` (what `eng review record` writes). `extra`: more keys
+    for the event data (independent_evidence, claimed_verdict). For subject
     check-definition the sha of the recipe as it is now is stored with it, so the review covers exactly that version."""
     subject = " ".join(str(subject or "").split())
     reviewer = " ".join(str(reviewer or "").split())
@@ -866,35 +892,303 @@ def record_review(
         "reviewer": reviewer[:80],
         "verdict": verdict[:40],
         "findings": [short(f, 200) for f in findings or ()][:20],
+        **{str(k): v for k, v in (extra or {}).items()},
     }
+    item = ledger.get(work_id)
+    root = _item_top(ledger, item, top)
     if subject == "check-definition":
-        item = ledger.get(work_id)
-        root = _item_top(ledger, item, top)
         rs = load_recipe(root) if root is not None else None
         data["recipe_sha256"] = rs.sha256 if rs is not None else ""
+    data.setdefault(
+        "plan_revision", _plan_revision(root, item)
+    )  # review_baseline: what this review looked at
     return ledger.event(work_id, "review", note or f"{subject}: {verdict}", data)
 
 
-def _reviews(ledger, work_id: str) -> list[dict]:
-    """The approving reviews of a work item whose subject has no NEWER review that does not approve."""
-    every = []
-    horizon = (
-        int(time.time()) + 300
-    )  # a review dated later than this has not happened yet: a forged or imported event
+def independent_dispatch_seen(ledger, work_id: str) -> bool:
+    """Was an independent reviewer (reviewer, plan-reviewer or architect) dispatched since the item's last material change?
+
+    The PreToolUse dispatch hook records every Agent/Task call of those roles as a `dispatch` event of the session's item (or in
+    the ledger's flight meta when the session had none). Only the item itself and its ancestors count (a sibling or child
+    item, and the meta entries of a session attached to some other item, do not). Same item: the event follows the item's last
+    opened/revised/resumed event; ancestors and the meta: the same second or later. A dispatch the hook asked about counts
+    only when a NON-failed observe of the same call shows it ran (a failed or interrupted call produced nothing)."""
+    return bool(_counted_dispatches(ledger, work_id, INDEPENDENT_ROLES))
+
+
+def _counted_dispatches(ledger, work_id: str, roles) -> list[dict]:
+    """The `_role_dispatches` of `roles` that follow the item's last opened/revised/resumed event."""
+    since_seq, since_at = _last_change(ledger, work_id)
+    return [
+        d
+        for d in _role_dispatches(ledger, work_id, roles)
+        if ((d["seq"] > since_seq) if d["own"] else d["ts"] >= since_at)
+    ]
+
+
+def _norm_rel(value: Any) -> str:
+    return str(value or "").strip().replace("\\", "/")
+
+
+def plan_read_revision(ledger, work_id: str, plan_rel: str, current: int) -> int:
+    """The revision of the plan `plan_rel` that a plan reviewer READ: the plan_revision stored on the newest plan-reviewer
+    dispatch to that plan made in THIS work tree (the dispatch hook stores the plan path with it), capped at `current`.
+    The evidence is bound by plan, revision and work tree, not by session or item: a reviewer sent before the item exists, by
+    another session, or while another item was open still read that plan. 0: no such dispatch. A hydrated (imported) event
+    counts for nothing, a future-dated one neither, and an asked dispatch counts only once a non-failed observe shows it ran."""
+    import json
+    import time
+
+    want = _norm_rel(plan_rel)
+    if not want:
+        return 0
+    my_tree = ledger.tree_label
+    horizon = int(time.time()) + 300
+    sent: list[tuple[int, int, int, dict]] = []  # (ts, seq, plan_revision, data)
+    observed: set[str] = set()
+    for row in ledger.list_work(here_only=True):
+        for ev in ledger.events(row["id"], _EVENT_SCAN):
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if data.get("imported") is True:
+                continue
+            if ev["kind"] == "observe" and data.get("id") and data.get("failed") is not True:
+                observed.add(data["id"])
+            elif ev["kind"] == "dispatch" and data.get("role") == "plan-reviewer":
+                sent.append(
+                    (
+                        int(ev.get("at") or 0),
+                        ev["seq"],
+                        _int_or_zero(data.get("plan_revision")),
+                        data,
+                    )
+                )
+    try:
+        kept = json.loads(ledger.get_meta("hooks.flight") or "[]")
+    except ValueError:
+        kept = []
+    for e in kept if isinstance(kept, list) else ():
+        if not isinstance(e, dict) or not isinstance(e.get("ts"), (int, float)):
+            continue
+        if e.get("kind") == "observe" and e.get("id") and e.get("failed") is not True:
+            observed.add(e["id"])  # a call id is unique: an observe needs no work tree
+        elif (
+            e.get("kind") == "dispatch"
+            and e.get("role") == "plan-reviewer"
+            and e.get("tree")
+            == my_tree  # another work tree's reviewer read that tree's copy of the plan
+        ):
+            sent.append((int(e["ts"]), 0, _int_or_zero(e.get("plan_revision")), e))
+    found = [
+        s
+        for s in sent
+        if _norm_rel(s[3].get("plan")) == want
+        and s[0] <= horizon
+        and (not s[3].get("asked") or s[3].get("id") in observed)
+    ]
+    if not found:
+        return 0
+    newest = max(found, key=lambda s: (s[0], s[1]))
+    return max(min(newest[2], int(current)), 0)
+
+
+def _last_change(ledger, work_id: str) -> tuple[int, int]:
+    """(seq, at) of the item's last opened/revised/resumed event."""
+    since_seq = since_at = 0
+    for ev in ledger.events(work_id, _EVENT_SCAN):
+        if ev["kind"] in _REVISION_EVENTS and ev["seq"] > since_seq:
+            since_seq, since_at = ev["seq"], int(ev.get("at") or 0)
+    return since_seq, since_at
+
+
+def _role_dispatches(ledger, work_id: str, roles) -> list[dict]:
+    """The dispatches of `roles` that count for `work_id` (see independent_dispatch_seen), each as {own, seq, ts,
+    plan_revision}."""
+    import json
+
+    parent = {r["id"]: r.get("parent") for r in ledger.list_work(here_only=False)}
+    lineage = [work_id]
+    while parent.get(lineage[-1]) and parent[lineage[-1]] not in lineage:
+        lineage.append(parent[lineage[-1]])
+    mine = {s["session_id"] for i in lineage for s in ledger.sessions(i)}
+    others = {s["session_id"] for i in parent if i not in lineage for s in ledger.sessions(i)}
+    sent, observed = [], set()
+    try:
+        my_tree = str(ledger.get(work_id).get("tree_label") or "")
+    except Exception:  # noqa: BLE001 - without a tree label every kept entry stays in play (the older behaviour)
+        my_tree = ""
+    for item_id in lineage:
+        for ev in ledger.events(item_id, _EVENT_SCAN):
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if data.get("imported") is True:
+                continue  # a hydrated state.json is another machine's claim: shown, never counted
+            if ev["kind"] == "observe" and data.get("id"):
+                if data.get("failed") is not True:
+                    observed.add(data["id"])
+            elif ev["kind"] == "dispatch" and data.get("role") in roles:
+                sent.append((item_id == work_id, ev["seq"], int(ev.get("at") or 0), data))
+    try:
+        kept = json.loads(ledger.get_meta("hooks.flight") or "[]")
+    except ValueError:
+        kept = []
+    for e in kept if isinstance(kept, list) else ():
+        if not isinstance(e, dict) or not isinstance(e.get("ts"), (int, float)):
+            continue
+        session = str(e.get("session") or "")
+        if session in others and session not in mine:
+            continue  # another session's item: its reviewer is not this item's
+        if my_tree and e.get("tree") and e["tree"] != my_tree:
+            continue  # sent from another work tree of this clone: it read that tree's copy of the plan
+        if e.get("kind") == "observe" and e.get("id"):
+            if e.get("failed") is not True:
+                observed.add(e["id"])
+        elif e.get("kind") == "dispatch" and e.get("role") in roles:
+            sent.append((False, 0, int(e["ts"]), e))
+    return [
+        {
+            "own": own,
+            "seq": seq,
+            "ts": ts,
+            "plan": _norm_rel(data.get("plan")),
+            "plan_revision": _int_or_zero(data.get("plan_revision")),
+        }
+        for own, seq, ts, data in sent
+        if not data.get("asked") or data.get("id") in observed
+    ]
+
+
+def _int_or_zero(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def plan_reviewed_revision(
+    ledger, work_id: str, plan_rel: str = "", *, revision: int = 0, revisions=()
+) -> int:
+    """The newest revision of the plan `plan_rel` that an independent plan review of `work_id` covers (0: none).
+
+    Only an approving, non-self_approved, non-imported `plan` review counts (also under plan-review-due, scope-change or
+    requirements-intake; a plan-reviewer dispatch alone never does: it only makes a later approval independent). It may
+    be recorded on any other item of this work tree that links the plan, and a newer rejection on any of them cancels it
+    (_items_of_plan, _plan_reviews). A review made now stores the plan it is about and the revision the reviewer READ
+    (review_record), capped here at `revision` (the plan's current one, when given); one about another plan covers nothing.
+    A review recorded before that was stored (no plan path: 0.7.0 or an early 0.7.1) covers the revisions of the plan
+    `revisions` (its revision log: {rev, date}) dated on or before the day of the review, never every revision."""
+    want = _norm_rel(plan_rel)
+    reviews = _plan_reviews(ledger, work_id, want)
+    # the newest rejection of ANY item of the plan cancels the approvals before it (events.seq is one counter for the ledger)
+    cancelled = max((r[0] for r in reviews if not r[1]), default=0)
+    best = 0
+    for seq, approving, ev, data, stored in reviews:
+        if not approving or seq <= cancelled:
+            continue
+        covered = (
+            _int_or_zero(data.get("plan_revision"))
+            if stored
+            else _legacy_covered(revisions, int(ev.get("at") or 0))
+        )
+        best = max(best, covered)
+    return min(best, int(revision)) if revision else best
+
+
+def _items_of_plan(ledger, work_id: str, plan_rel: str) -> list[str]:
+    """`work_id` and every other work item OF THIS WORK TREE that links the same plan and was not imported: a plan review is
+    about the plan, so one independent review of a revision covers the sibling items of that plan too (the review is read
+    from the item that recorded it). An item of another work tree (the same path, another branch's text) and one hydrated
+    from state.json (a committed file anybody can write) never lend their reviews."""
+    ids = [work_id]
+    if plan_rel:
+        try:
+            ids += [
+                r["id"]
+                for r in ledger.list_work(here_only=True)
+                if r["id"] != work_id
+                and r.get("origin") != "imported"
+                and _norm_rel(r.get("plan")) == plan_rel
+            ]
+        except Exception:  # noqa: BLE001 - the item's own reviews still count
+            pass
+    return ids
+
+
+def _plan_reviews(ledger, work_id: str, want: str) -> list[tuple]:
+    """(seq, approving, event, data, stored plan path) of every counted review of the plan `want` (any subject that answers
+    plan-review-due: plan, plan-review-due, scope-change, requirements-intake) over the items of that plan. A review of
+    another plan, one without a stored plan of another item, a self_approved and an imported one are left out."""
+    out = []
+    for item_id in _items_of_plan(ledger, work_id, want):
+        for ev, data, subject, verdict in _countable_reviews(ledger, item_id, trusted=True):
+            stored = _norm_rel(data.get("plan"))
+            if TRIGGER_SUBJECTS.get(subject, subject) != "plan" or (
+                want and stored and stored != want
+            ):
+                continue
+            if not stored and item_id != work_id:
+                continue  # another item's review without a stored plan says nothing about this plan
+            out.append((int(ev.get("seq") or 0), verdict in APPROVING, ev, data, stored))
+    return out
+
+
+def _legacy_covered(revisions, at: int) -> int:
+    """The newest revision of a plan log dated on or before the day of `at` (a date that cannot be read counts as before)."""
+    import datetime
+
+    day = datetime.date.fromtimestamp(at)
+    best = 0
+    for row in revisions or ():
+        text = str(row.get("rev", "")).strip() if isinstance(row, dict) else ""
+        if not text.isdigit():
+            continue
+        try:
+            when = datetime.date.fromisoformat(str(row.get("date", "")).strip()[:10])
+        except ValueError:
+            when = None
+        if when is None or when <= day:
+            best = max(best, int(text))
+    return best
+
+
+def plan_review_verdict_open(ledger, work_id: str, plan_rel: str = "") -> str:
+    """The verdict of the item's newest plan review (rejected, changes-requested...) when it does not approve and no approving
+    one is newer, else "". The items of the plan are the same set plan_reviewed_revision reads. A review of another plan (its
+    stored path differs) is not this plan's. A self_approved, future-dated or imported record does not count."""
+    newest: tuple[int, str] = (0, "")
+    for seq, _ok, _ev, data, _stored in _plan_reviews(ledger, work_id, _norm_rel(plan_rel)):
+        if seq > newest[0]:
+            newest = (seq, str(data.get("verdict") or "").strip().lower())
+    return "" if newest[1] in APPROVING else newest[1]
+
+
+def _countable_reviews(ledger, work_id: str, *, trusted: bool = False) -> list[tuple]:
+    """(event, data, subject, verdict) of the review events that can count: not dated after now (a forged or imported event)
+    and not self_approved (claimed without an observed independent reviewer: it neither clears nor cancels anything).
+    `trusted`: also not imported (a review of a hydrated state.json: shown, never counted for plan coverage or the baseline)."""
+    out = []
+    horizon = int(time.time()) + 300
     for ev in ledger.events(work_id, _EVENT_SCAN):
         if ev["kind"] != "review" or int(ev.get("at") or 0) > horizon:
             continue
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-        every.append((ev, data, str(data.get("subject") or "")))
+        if trusted and data.get("imported") is True:
+            continue
+        verdict = str(data.get("verdict") or "").strip().lower()
+        if verdict != SELF_APPROVED:
+            out.append((ev, data, str(data.get("subject") or ""), verdict))
+    return out
+
+
+def _reviews(ledger, work_id: str) -> list[dict]:
+    """The approving reviews of a work item whose subject has no NEWER review that does not approve. The names of the plan
+    triggers (scope-change, plan-review-due, requirements-intake) are the subject `plan`: one rejection of the plan cancels
+    the approvals recorded under any of them."""
+    every = _countable_reviews(ledger, work_id)
     newest: dict[str, int] = {}
-    for ev, data, subject in every:
-        verdict = str(data.get("verdict") or "").strip().lower()
+    for ev, _data, subject, verdict in every:
         if verdict not in APPROVING:
-            newest[subject] = max(newest.get(subject, 0), int(ev.get("seq") or 0))
+            key = TRIGGER_SUBJECTS.get(subject, subject)
+            newest[key] = max(newest.get(key, 0), int(ev.get("seq") or 0))
     out = []
-    for ev, data, subject in every:
-        verdict = str(data.get("verdict") or "").strip().lower()
-        if verdict in APPROVING and int(ev.get("seq") or 0) > newest.get(subject, 0):
+    for ev, data, subject, verdict in every:
+        key = TRIGGER_SUBJECTS.get(subject, subject)
+        if verdict in APPROVING and int(ev.get("seq") or 0) > newest.get(key, 0):
             out.append({**ev, "subject": subject, "data": data})
     return out
 
@@ -989,6 +1283,17 @@ def _needs_blockers(
     return out
 
 
+def _answers_revision(review: dict, fired_at: int) -> bool:
+    """A review answers a scope-change trigger that fired at plan revision `fired_at`, except one whose only independence is a
+    plan reviewer that read an OLDER revision (review_record marks it read_only and stores the revision it read, possibly
+    before the item existed): that approval says nothing about what the later revision changed. Every other review keeps
+    answering as before (a reviewer dispatched after the last change, a person's independent evidence)."""
+    if not review["data"].get("read_only"):
+        return True  # a reviewer dispatched after the last change, or a person's evidence, answers it as it always did
+    stored = _int_or_zero(review["data"].get("plan_revision"))
+    return not (fired_at and stored and stored < fired_at)
+
+
 def _trigger_blockers(ledger, work_id: str, triggers) -> list[Blocker]:
     if not triggers:
         return []
@@ -1003,7 +1308,12 @@ def _trigger_blockers(ledger, work_id: str, triggers) -> list[Blocker]:
         if not name or severity == "info":
             continue
         subjects = {name, TRIGGER_SUBJECTS.get(name, name)}
-        if any(r["subject"] in subjects for r in reviews):
+        # plan-review-due is computed from the reviews that COVER the plan revision (plan_reviewed_revision): when it is due,
+        # no review covers it, and an approval of an older revision (or of another plan) must not clear it
+        if name != "plan-review-due" and any(
+            r["subject"] in subjects and _answers_revision(r, int(get("plan_revision", 0) or 0))
+            for r in reviews
+        ):
             continue
         subject = TRIGGER_SUBJECTS.get(name, name)
         out.append(
@@ -1139,6 +1449,77 @@ def _plan_blockers(top: Path | None, item: dict, plan) -> list[Blocker]:
     return list(planmod.check_plan(top, loaded, brief_bytes=planmod.read_brief(top, loaded)))
 
 
+def _linked_plan(top: Path | None, item: dict, plan):
+    """The plan object the root item owns by an explicit link (its `--plan`, or the `plan` the caller passed), else None.
+    The authoritative-plan fallback is not ownership: an unlinked item is not judged by requirement coverage."""
+    from . import plan as planmod
+
+    src = plan if plan is not None else (item.get("plan") or None)
+    if src is None or top is None:
+        return None
+    try:
+        return planmod.load_plan(top, src) if isinstance(src, (str, os.PathLike)) else src
+    except EngError:
+        return None  # _plan_blockers already reports a missing or unparseable plan
+
+
+def _same_plan(a: str, b: str) -> bool:
+    norm = lambda s: str(s or "").replace("\\", "/").strip().removeprefix("./")  # noqa: E731
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def requirement_findings(ledger, plan, top=None) -> list[Blocker]:
+    """REQUIREMENT_WITHOUT_CRITERION for every requirement still open or in-progress that no criterion of a work item of
+    THIS plan (by plan file and requirement ID: another plan's R2 is another requirement) that is not cancelled names (a
+    criterion's `REQ` is how a requirement gets judged: through that criterion's check). An item counts when it links this
+    plan; one that links no plan counts when this plan is the project's authoritative one (`top`), or when there is no
+    authoritative plan to say otherwise. A deferred, superseded or dropped requirement is exempt: check_plan already
+    demands its reason. A code of this module (not in model.BLOCKER_CODES)."""
+    path = getattr(plan, "path", "") or ""
+    auth = _authoritative_plan(top) if top is not None else None
+    unlinked_here = not auth or _same_plan(auth, path)
+    named = set()
+    items = ledger.list_work(here_only=False)
+    by_id = {it["id"]: it for it in items}
+
+    def plan_of(
+        it: dict,
+    ) -> str:  # a child that links no plan belongs to the plan of its nearest linked ancestor
+        seen: set[str] = set()
+        while it and not it.get("plan") and it.get("parent") and it["id"] not in seen:
+            seen.add(it["id"])
+            it = by_id.get(it["parent"])
+        return (it or {}).get("plan") or ""
+
+    for it in items:
+        if it["state"] == "cancelled":
+            continue
+        linked = plan_of(it)
+        mine = (_same_plan(linked, path) if linked else unlinked_here) or not path
+        if mine:
+            named |= {c["req"] for c in it["criteria"] if c.get("req")}
+    path = path or "PLAN"
+    return [
+        Blocker(
+            "REQUIREMENT_WITHOUT_CRITERION",
+            r.id,
+            f"{r.id} is {r.disposition} and no work item of this plan has a criterion for it, so no check will ever judge it",
+            f"give it a criterion: open its item with {CTL} eng work new ID --objective T --plan {path} --criterion "
+            f"'TEXT::{r.id}::acceptance', or add it to the item that delivers it with {CTL} eng work revise WORK "
+            f"--reason T --criterion 'TEXT::{r.id}::acceptance' --next T (a revision replaces the criteria: repeat each "
+            f"one it keeps); or defer it with the owner's authorization: {CTL} eng plan revise "
+            f"{path} --reason T --change T --defer {r.id}:WHO, then eng plan set {path} {r.id} --disposition deferred",
+        )
+        for r in plan.requirements
+        if r.disposition in ("open", "in-progress") and r.id not in named
+    ]
+
+
+def _coverage_blockers(ledger, top, item: dict, plan) -> list[Blocker]:
+    loaded = _linked_plan(top, item, plan)
+    return requirement_findings(ledger, loaded, top) if loaded is not None else []
+
+
 def _authoritative_plan(top: Path) -> str | None:
     """The project's authoritative plan when the repository is enrolled (its own layout), else None. Never raises: a
     broken configuration or plan folder means no fallback (the explicit plan link still counts)."""
@@ -1180,10 +1561,12 @@ def compute_blockers(
     recipe_state: RecipeState | None = None,
     top=None,
     triggers=None,
+    findings=None,
 ) -> list[Blocker]:
     """Every blocker of docs/ENGINEERING.md section 2 "Finish" for `work_id`, each with the exact next command. Empty: it
     may finish. Hook-safe (git only). `triggers`: oversight.Trigger objects (or dicts) the caller computed; each one of
-    severity review or block without a later recorded review is REVIEW_REQUIRED."""
+    severity review or block without a later recorded review is REVIEW_REQUIRED. `findings`: Blocker objects the caller
+    decided count here (see review_findings); they are added as they are."""
     del project
     item = ledger.get(work_id)
     blockers: list[Blocker] = []
@@ -1278,7 +1661,114 @@ def compute_blockers(
     blockers.extend(_trigger_blockers(ledger, work_id, triggers))
     if as_root:
         blockers.extend(_plan_blockers(root, item, plan))
+        blockers.extend(_coverage_blockers(ledger, root, item, plan))
+        blockers.extend(findings or ())
     return blockers
+
+
+# The words a root item finished with no recipe carries (visible at finish, stored in the ledger event and the handoff)
+CRITERIA_ONLY_NOTICE = (
+    "locally_checked on criteria only: no trusted verification recipe covers build, test or package, "
+    "so a broken build is not detected"
+)
+CRITERIA_ONLY_EVENT = "criteria_only"
+REVIEW_FINDINGS_THAT_BLOCK = ("REVIEW_EVIDENCE_NOT_DONE", "REVIEW_NO_NEXT_ACTION")
+# REVIEW_UNCLAIMED_FILES needs a Files list per requirement, and the plan format has no such column: nothing on the finish
+# path can feed it, so it would be a blocker that never fires. It stays advice (it shows when a caller does supply files).
+REVIEW_FINDINGS_ADVICE_ONLY = ("REVIEW_UNCLAIMED_FILES",)
+_PLAN_REVIEW_SUBJECTS = ("plan", "scope-change", "plan-review-due", "requirements-intake")
+
+
+def recipe_notice(top) -> str:
+    """CRITERIA_ONLY_NOTICE when the work tree has no verification recipe file, or only a trusted one without a test, build
+    or package check (see `_verifies`), else "". Never raises (a hook
+    may call it); it does not block anything: a new private repository has no recipe and must still be usable."""
+    try:
+        return "" if _verifies(load_recipe(Path(top))) else CRITERIA_ONLY_NOTICE
+    except Exception:  # noqa: BLE001 - advice only
+        return ""
+
+
+def _verifies(rs: RecipeState) -> bool:
+    """False when finishing would rest on the criteria alone: no recipe file, or a trusted recipe with no check of kind
+    test, build or package (lint only). An untrusted or invalid recipe blocks finish by itself: no notice for it."""
+    if not rs.exists:
+        return False
+    if rs.error or not rs.trusted or rs.recipe is None:
+        return True
+    return any(
+        effective_kind(c) in ("test", "build", "package")
+        for c in combined_checks(rs.recipe, "full")
+    )
+
+
+def unchecked_builds(recipe) -> list[Blocker]:
+    """RECIPE_BUILD_NOT_CHECKED (a warning, never a blocker) for every build or package check of `recipe` that declares
+    no `produces`, or whose artifact no other check consumes through `needs`: it would finish on the build's exit code
+    alone. Each names the exact fix."""
+    checks = combined_checks(recipe, "full")
+    consumed = {need for c in checks for need in getattr(c, "needs", ())}
+    out = []
+    for check in checks:
+        kind = effective_kind(check)
+        if kind not in ("build", "package"):
+            continue
+        fixes = []
+        if not getattr(check, "produces", ""):
+            fixes.append('give it produces = "{out}/ARTIFACT" (the file it builds)')
+        if check.name not in consumed:
+            fixes.append(
+                f'add a [[full]] check with kind = "smoke" and needs = ["{check.name}"] that runs the artifact'
+            )
+        if fixes:
+            out.append(
+                Blocker(
+                    "RECIPE_BUILD_NOT_CHECKED",
+                    check.name,
+                    f"the {kind} check {check.name} has no checked artifact, so its exit code alone says the build works",
+                    f"in {RECIPE_REL}: " + "; ".join(fixes),
+                )
+            )
+    return out
+
+
+def review_baseline(ledger, work_id: str, plan_rel: str = "", revisions=()) -> int:
+    """The plan revision the last APPROVING plan review of the item (or of a sibling item of the same plan, the set
+    plan_reviewed_revision reads) looked at (0: none recorded). A review that was only claimed (self_approved), one dated in
+    the future, an imported one and an approval that a newer rejection of the plan cancelled feed nothing; with `plan_rel`, a
+    review that names another plan is left out. A review recorded before 0.7.1 carries no revision: it covers the revisions
+    of the plan log `revisions` dated on or before its day (as plan_reviewed_revision does), never a later one; without a
+    readable log it counts as covering every revision so far (a huge number; plan_scope_facts counts nothing after it)."""
+    reviews = _plan_reviews(ledger, work_id, _norm_rel(plan_rel))
+    cancelled = max((r[0] for r in reviews if not r[1]), default=0)
+    best = 0
+    for seq, approving, ev, data, _stored in reviews:
+        if not approving or seq <= cancelled:
+            continue
+        raw = data.get("plan_revision")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            best = max(best, raw)
+        else:
+            best = max(
+                best, _legacy_covered(revisions, int(ev.get("at") or 0)) if revisions else 10**9
+            )
+    return best
+
+
+def review_findings(findings, due, material=None) -> tuple[list[Blocker], list[str]]:
+    """(blockers, advisory lines) from the deterministic review findings of a finish. REVIEW_EVIDENCE_NOT_DONE and
+    REVIEW_NO_NEXT_ACTION block only when the plan was materially changed since the item's last recorded plan review (or,
+    without one, since the item first ran a check): `material` says so (eng work finish computes it from the plan
+    revisions after that point). Otherwise, and for an item that links no plan, they are advice, and so is
+    REVIEW_UNCLAIMED_FILES always. `material=None`: the scope-change trigger in `due` decides. The other findings are not
+    this function's business (conflicting evidence is a trigger already)."""
+    if material is None:
+        material = any(getattr(t, "name", None) == "scope-change" for t in due or ())
+    blocking = [b for b in findings or () if b.code in REVIEW_FINDINGS_THAT_BLOCK]
+    advice = [b for b in findings or () if b.code in REVIEW_FINDINGS_ADVICE_ONLY]
+    if material:
+        return blocking, [b.line() for b in advice]
+    return [], [b.line() for b in blocking + advice]
 
 
 # ---- finish and status ----------------------------------------------------------------------------------------------------
@@ -1289,6 +1779,8 @@ def _warnings(root: Path | None, project, rs: RecipeState | None) -> list[str]:
             f"no {RECIPE_REL}: nothing but the criteria was checked "
             f"({CTL} verify init --write proposes one)"
         )
+    elif rs is not None and rs.trusted and rs.recipe is not None:
+        out.extend(b.line() for b in unchecked_builds(rs.recipe))
     if root is None:
         return out
     try:
@@ -1307,7 +1799,7 @@ def _warnings(root: Path | None, project, rs: RecipeState | None) -> list[str]:
 
 
 def finish(
-    ledger, work_id: str, *, plan=None, project=None, top=None, triggers=None
+    ledger, work_id: str, *, plan=None, project=None, top=None, triggers=None, findings=None
 ) -> FinishResult:
     """Compute the blockers; only without any, mark the item locally_checked. Running it again on a locally_checked item
     recomputes: stale evidence makes it fail and the item reports not_verified (an event records that)."""
@@ -1334,6 +1826,7 @@ def finish(
         recipe_state=rs,
         top=root,
         triggers=triggers,
+        findings=findings,
     )
     warnings = _warnings(root, project, rs)
     if blockers:
@@ -1349,8 +1842,14 @@ def finish(
             except EngError:
                 pass
         return FinishResult(False, blockers, warnings, state, now or "")
+    notice = CRITERIA_ONLY_NOTICE if not _verifies(rs) and _gate(ledger, item)[0] else ""
     ledger.mark_locally_checked(work_id, now or "")
-    return FinishResult(True, [], warnings, "locally_checked", now or "")
+    if notice:
+        try:
+            ledger.event(work_id, CRITERIA_ONLY_EVENT, notice)
+        except EngError:
+            pass  # the notice is still printed; the ledger being busy must not undo a finish
+    return FinishResult(True, [], warnings, "locally_checked", now or "", notice)
 
 
 def status(ledger, work_id: str, *, top=None) -> StatusReport:

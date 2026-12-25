@@ -168,7 +168,10 @@ def tighten_existing() -> None:
     """Make claude-hr's private folders owner-only without creating anything. Called on every entry point so an install
     upgraded from a release that created them world-readable is fixed by the first command that runs, not the first
     scheduled job."""
-    make_private(hr_home(), state_dir(), logs_dir(), backups_dir(), cache_dir())
+    # the last one is made by Headroom itself, with the default mode; it holds plaintext copies of tool output
+    make_private(
+        hr_home(), state_dir(), logs_dir(), backups_dir(), cache_dir(), hr_home() / "headroom"
+    )
 
 
 def make_private(*dirs: Path) -> None:

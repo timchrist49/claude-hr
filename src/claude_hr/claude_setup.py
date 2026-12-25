@@ -440,7 +440,7 @@ class ClaudeSetup:
             wanted["headroom"] = self.hr.mcp_server_spec()
         if (
             bool(h.get("enabled", True))
-            and str(h.get("code_memory", "serena")) == "serena"
+            and str(h.get("code_memory", "none")) == "serena"
             and str(h.get("code_memory_scope", "user")) == "user"
         ):
             if not self.dry and not self.hr.serena_pin():
@@ -473,6 +473,23 @@ class ClaudeSetup:
                 step.add(f"  failed: {(r.stderr or r.stdout).strip()[:200]}")
             else:
                 managed[name] = spec
+        # a Serena that claude-hr registered while headroom.code_memory was "serena"; one the person changed stays
+        if "serena" in managed and str(h.get("code_memory", "none")) != "serena":
+            gone = True
+            if have.get("serena") == managed["serena"]:
+                step.changed = True
+                if self.dry:
+                    step.add("serena: would remove (headroom.code_memory is off)")
+                else:
+                    r = self._claude("mcp", "remove", "--scope", "user", "serena")
+                    gone = r.returncode == 0
+                    if gone:
+                        step.add("serena: removed (headroom.code_memory is off)")
+                    else:  # the record stays, so doctor keeps warning and the next setup tries again
+                        step.ok = False
+                        step.add(f"serena: not removed: {(r.stderr or r.stdout).strip()[:200]}")
+            if gone and not self.dry:
+                del managed["serena"]
         if not self.dry:
             write_json(managed_file, managed)
         return step
@@ -534,7 +551,14 @@ class ClaudeSetup:
             data = data.get("plugins", [])
         if not isinstance(data, list):
             return [], "`claude plugin list --json` printed an unexpected shape"
-        return [p for p in data if isinstance(p, dict) and isinstance(p.get("id"), str)], ""
+        # "@builtin" entries ship inside Claude Code: they cannot be installed, updated or removed on their own
+        return [
+            p
+            for p in data
+            if isinstance(p, dict)
+            and isinstance(p.get("id"), str)
+            and not p["id"].endswith("@builtin")
+        ], ""
 
     def _installed_plugins(self) -> list[dict]:
         return self._plugin_list()[0]

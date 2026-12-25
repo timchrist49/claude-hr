@@ -130,6 +130,27 @@ def test_mcp_specs(sandbox, monkeypatch):
     assert "--project-from-cwd" in h.serena_spec()["args"]
 
 
+@pytest.mark.parametrize(
+    ("stored", "used"), [("2.1.0", "2.1.0"), ("1.7.0", ""), ("1.7.1\n", ""), ("", ""), ("junk", "")]
+)
+def test_a_stored_serena_pin_from_before_the_code_execution_fix_is_not_reused(
+    sandbox, stored, used
+):
+    paths.state_dir().mkdir(parents=True, exist_ok=True)
+    (paths.state_dir() / "serena-pin.txt").write_text(stored, encoding="utf-8")
+    assert hr().serena_pin() == used
+    # no pin could be resolved (PyPI unreachable): a floor, never a bare name
+    assert (f"serena-agent=={used}" if used else "serena-agent>=2.0.0") in hr().serena_spec()[
+        "args"
+    ]
+
+
+def test_the_proxy_never_swaps_repeated_output_for_a_pointer_unless_asked(sandbox, monkeypatch):
+    monkeypatch.delenv("HEADROOM_DEDUPE", raising=False)
+    assert hr().server_env()["HEADROOM_DEDUPE"] == "0"
+    assert hr().server_env({"HEADROOM_DEDUPE": "1"})["HEADROOM_DEDUPE"] == "1"
+
+
 def test_health_down_when_nothing_listens(sandbox, monkeypatch):
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__PORT", "1")  # nothing can listen here
     h = hr().health(timeout=0.3)

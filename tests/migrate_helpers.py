@@ -580,6 +580,10 @@ class Machine:
         seen: dict[str, tuple] = {}
         for root, dirs, files in os.walk(self.home):
             for name in dirs + files:
+                if (
+                    name == "maintenance.lock"
+                ):  # git's background maintenance makes and removes it at any moment
+                    continue
                 path = Path(root) / name
                 rel = path.relative_to(self.home).as_posix()
                 in_hr = rel == ".claude-hr" or rel.startswith(".claude-hr/")
@@ -591,7 +595,12 @@ class Machine:
                     if not in_hr:
                         seen[rel] = ("dir", None)
                 else:
-                    seen[rel] = ("file", sha256(path.read_bytes()))
+                    try:
+                        seen[rel] = ("file", sha256(path.read_bytes()))
+                    except (
+                        FileNotFoundError
+                    ):  # git's background maintenance made it and removed it while we walked
+                        continue
         return seen
 
     def temp_clones(self) -> list[Path]:
@@ -818,3 +827,40 @@ def build_exported(root: Path) -> Exported:
     finally:
         mp.undo()
     return Exported(machine, backend, bare, tree.files, tree.modes, run)
+
+
+# ---- private engineering workspaces (the plans of a work tree that claude-hr enrolled privately) ------------------------------
+def make_worktree(
+    machine: Machine,
+    name: str,
+    *,
+    origin: str | None = None,
+    files: dict[str, str | bytes] | None = None,
+    enroll: bool = True,
+) -> Path:
+    """A git work tree `<home>/work/<name>` (one commit), with an `origin` when given, privately enrolled when `enroll` (which
+    also registers it, in the environment that is ACTIVE: activate the machine first), plus `files` (path -> text) written
+    into it afterwards (untracked: under `.claude/hr/` they are ignored)."""
+    from claude_hr.eng import enroll as eng_enroll
+
+    top = make_repo(machine.home / "work" / name)
+    if origin:
+        git(top, "remote", "add", "origin", origin)
+    if enroll:
+        outcome = eng_enroll.enroll_private(top, apply=True)
+        assert outcome.ok, outcome.reason
+    for rel, data in (files or {}).items():
+        path = top / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
+    return top
+
+
+def exported_from(world: World, run: Run) -> Exported:
+    """What the last export of `world` pushed, as an Exported that `forge` can copy and change."""
+    tree = remote_tree(world.bare)
+    return Exported(world.a, world.backend, world.bare, tree.files, tree.modes, run)
+
+
+def eng_index_of(files: dict[str, bytes]) -> dict:
+    return json.loads(files["state/engineering/index.json"])

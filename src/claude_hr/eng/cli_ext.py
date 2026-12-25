@@ -74,14 +74,16 @@ def _json_parent() -> argparse.ArgumentParser:
 
 def _group(sub: Any, name: str, text: str) -> Any:
     """A command group: `eng NAME COMMAND`. A missing COMMAND is a usage error (exit 2)."""
-    parser = sub.add_parser(name, help=text, description=text)
+    parser = sub.add_parser(name, help=text, description=text, allow_abbrev=False)
     inner = parser.add_subparsers(dest=f"{name}_command", metavar="COMMAND")
     inner.required = True
     return inner
 
 
 def _leaf(inner: Any, name: str, fn: Any, text: str) -> argparse.ArgumentParser:
-    parser = inner.add_parser(name, help=text, description=text, parents=[_json_parent()])
+    parser = inner.add_parser(
+        name, help=text, description=text, parents=[_json_parent()], allow_abbrev=False
+    )
     parser.set_defaults(fn=_C.guarded(fn))
     return parser
 
@@ -468,12 +470,71 @@ def _sync_open(args: Any, *, ledger_required: bool = True) -> _Sync:
     if remote is None:
         from .remote import GhRemote
 
-        remote = GhRemote(repo)
+        remote = GhRemote(repo, required=cfg.github_required_checks)
     origin = gitx.github_repo(ctx.top)
     sync.check_binding(remote, repo, origin)
+    # the gh account is not checked here: only a write pins or refuses on it (_need_write)
     led = _C.open_ledger(ctx) if ledger_required else _ledger_if_any(ctx)
     store = LedgerSyncStore(led) if led is not None else None
     return _Sync(ctx, cfg, led, store, remote, repo, origin)
+
+
+_MILESTONE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ :/-]{0,59}\Z")
+
+
+def _milestone(args: Any) -> str:
+    """The `--milestone NAME` of a GitHub-writing command ("" when not given): a short name, recorded on the write event and
+    shown in the record body."""
+    text = str(getattr(args, "milestone", None) or "").strip()
+    if text and not _MILESTONE.match(text):
+        raise EngError(
+            f"not a milestone name: {_short(text, 40)!r}",
+            code="bad-milestone",
+            hint="up to 60 letters, digits, spaces and . _ : / - (for example pr-ready)",
+        )
+    return text
+
+
+def _need_write(s: _Sync) -> None:
+    """Refuse a write to GitHub when the project says `[github] write = false` (a read, `ci`, `sync status` and `pull`, is
+    always allowed), then when the gh account is not the one this clone is pinned to (check_account: only writes pin or check
+    the account)."""
+    if not s.cfg.github_write:
+        raise EngError(
+            "writing to GitHub is switched off for this project: [github] write = false",
+            code="sync-write-off",
+            hint="`sync status`, `sync pull` and `ci` still read; set write = true under [github] in "
+            ".claude/hr-eng.toml (an edit reviewed like code) to let `sync push`, `replay`, `resolve` and `discover` write",
+        )
+    # after the cheap check above: a switched-off project never starts `gh`
+    check_account(s.ctx, s.remote, s.led)
+
+
+_WROTE = re.compile(r":(?:create|update|overwrite) #")
+
+
+def _write_event(s: _Sync, work_id: str, what: str, milestone: str, actions: list[str]) -> None:
+    """One ledger event for a command that wrote to GitHub: what it did and the milestone it was authorized for."""
+    if s.led is None or not any(_WROTE.search(a) for a in actions):
+        return
+    s.led.event(
+        work_id,
+        "github-write",
+        _short(
+            f"{what}" + (f" at {milestone}" if milestone else "") + ": " + "; ".join(actions), 300
+        ),
+        {"milestone": milestone, "actions": list(actions)},
+    )
+
+
+def _delivery_inputs(s: _Sync, base: str, top: Path) -> tuple[tuple[str, ...], str, int, Any]:
+    """(required check names, where they came from, how many names were dropped as not plain text, the tag finder
+    `tags_for(sha, base)`) for the delivery facts of a commit on `base`; the tag finder tests the base it is given (the
+    pull request's), the default branch when that is empty."""
+    from . import sync
+
+    names, source, dropped = sync.required_checks_for(s.remote, s.cfg.github_required_checks, base)
+    return names, source, dropped, lambda sha, b="": sync.git_release_tags(top, sha, b)
 
 
 def _sync_items(s: _Sync, work_id: str | None) -> list[dict]:
@@ -487,11 +548,13 @@ def _item_top(s: _Sync, item: dict) -> Path:
 
 
 def _store_delivery(led: Any, work_id: str, facts: dict, *, source: str = "github") -> list[str]:
-    """Write the delivery facts that changed (candidate, ci, merge) as ledger rows. Release and deployment come from a person.
-    An unknown fact (GitHub unreachable) never replaces one that is known. Returns the stages written."""
+    """Write the delivery facts that changed (candidate, ci, merge, and release and deploy when a tag or a GitHub deployment
+    says so) as ledger rows. A stage nothing says stays as it is. An unknown fact (GitHub unreachable) never replaces one
+    that is known about the same commit (or about no commit); for another commit it does, so the ledger never shows an
+    older commit's `success` as the state of the candidate. Returns the stages written."""
     have = led.delivery(work_id)
     written: list[str] = []
-    for stage in ("candidate", "ci", "merge"):
+    for stage in ("candidate", "ci", "merge", "release", "deploy"):
         fact = facts.get(stage)
         if not isinstance(fact, dict):
             continue
@@ -499,9 +562,13 @@ def _store_delivery(led: Any, work_id: str, facts: dict, *, source: str = "githu
         if not _STATE_OK.match(state):
             state = "unknown"
         old = have.get(stage) or {}
-        if state == "unknown" and old.get("state") not in (None, "", "unknown"):
-            continue
         ref, detail = str(fact.get("ref") or ""), str(fact.get("detail") or "")
+        if (
+            state == "unknown"
+            and old.get("state") not in (None, "", "unknown")
+            and (not ref or ref == old.get("ref"))
+        ):
+            continue  # nothing new is known about the commit the earlier fact is about; another commit's unknown is shown
         if (old.get("state"), old.get("ref")) == (state, ref) and old.get("detail", "") == detail:
             continue
         led.set_delivery(work_id, stage, state, ref=ref, source=source, detail=detail)
@@ -692,7 +759,9 @@ def sync_status(args: Any) -> int:
         return 1 if conflicts else 0
 
 
-def _push_item(s: _Sync, item: dict, *, create_pr: bool, base: str) -> tuple[Any, str]:
+def _push_item(
+    s: _Sync, item: dict, *, create_pr: bool, base: str, milestone: str = ""
+) -> tuple[Any, str]:
     from . import gitx, sync
 
     top = _item_top(s, item)
@@ -709,6 +778,7 @@ def _push_item(s: _Sync, item: dict, *, create_pr: bool, base: str) -> tuple[Any
             code="no-branch",
             hint="work on a feature branch, push it, and run `sync push --create-pr` there",
         )
+    required, _source, _dropped, tags_for = _delivery_inputs(s, base, top)
     result = sync.sync_work(
         s.remote,
         s.store,
@@ -723,7 +793,11 @@ def _push_item(s: _Sync, item: dict, *, create_pr: bool, base: str) -> tuple[Any
         head=head,
         base=base,
         now=_now(),
+        required_checks=required,
+        tags_for=tags_for,
+        milestone=milestone,
     )
+    _write_event(s, item["id"], "sync push", milestone, result.actions)
     if not result.queued:
         # a write that was already done (same revision, same text) never looks at the remote: look for a person's edit
         for c in _record_drift(s, item):
@@ -762,7 +836,9 @@ def _finish_sync(s: _Sync, outcomes: list[tuple[dict, Any, str]]) -> None:
 
 
 def sync_push(args: Any) -> int:
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
         items = _sync_items(s, args.work)
         if not items:
             _C.emit(s.ctx, {"work": []}, "no open work item here: nothing to synchronize")
@@ -771,7 +847,9 @@ def sync_push(args: Any) -> int:
         lines: list[str] = []
         bad = False
         for item in items:
-            res, head = _push_item(s, item, create_pr=args.create_pr, base=args.base)
+            res, head = _push_item(
+                s, item, create_pr=args.create_pr, base=args.base, milestone=milestone
+            )
             _finish_sync(
                 s, [(item, res, head)]
             )  # one item at a time: a refusal on the next keeps what this one learned
@@ -789,12 +867,17 @@ def sync_push(args: Any) -> int:
 def sync_replay(args: Any) -> int:
     from . import sync
 
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
+        queued_for = sorted({e["work"] for e in s.led.sync_rows(("pending", "failed"))})
         res = sync.replay(
             s.remote, s.store, binding_repo=s.binding, origin_repo=s.origin, now=_now()
         )
         ids = sorted({entry["work"] for entry in s.led.sync_rows()})
         _mirror_links(s, ids)
+        for work_id in queued_for:
+            _write_event(s, work_id, "sync replay", milestone, res.by_work.get(work_id, []))
         lines = ["; ".join(res.actions) if res.actions else "nothing was queued"]
         lines += [_conflict_line(c.get("work", ""), c) for c in res.conflicts]
         lines += [f"ERROR {e}" for e in res.errors]
@@ -842,7 +925,12 @@ def sync_pull(args: Any) -> int:
                 lines.append(f"{item['id']}: {note}: nothing was read")
                 continue
             drift = _drift(s, item, link, issue, pr)
-            facts = sync.delivery_facts(s.remote, pr, s.led.delivery(item["id"]))
+            required, _source, _dropped, tags_for = _delivery_inputs(
+                s, pr.base if pr is not None else "", _item_top(s, item)
+            )
+            facts = sync.delivery_facts(
+                s.remote, pr, s.led.delivery(item["id"]), required, tags_for
+            )
             written = _store_delivery(s.led, item["id"], facts)
             state = ", ".join(
                 f"{name} #{rec.number} {rec.state}"
@@ -897,7 +985,9 @@ def _close_conflict_rows(s: _Sync, work_id: str) -> None:
 def sync_resolve(args: Any) -> int:
     from . import sync
 
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
         item = s.led.get(args.id)
         top = _item_top(s, item)
         _record_drift(s, item)
@@ -933,6 +1023,7 @@ def sync_resolve(args: Any) -> int:
             ) from None
         _mirror_links(s, [args.id])
         _close_conflict_rows(s, args.id)
+        _write_event(s, args.id, "sync resolve", milestone, res.actions)
         lines = ["; ".join(res.actions) if res.actions else "nothing changed"]
         lines += [_conflict_line(args.id, c) for c in res.conflicts]
         _C.emit(s.ctx, res.to_dict(), lines)
@@ -942,7 +1033,9 @@ def sync_resolve(args: Any) -> int:
 def sync_discover(args: Any) -> int:
     from . import sync
 
+    milestone = _milestone(args)
     with contextlib.closing(_sync_open(args)) as s:
+        _need_write(s)
         issue = sync.discover(
             s.remote,
             s.store,
@@ -960,7 +1053,10 @@ def sync_discover(args: Any) -> int:
             _C.emit(s.ctx, {"issue": None, "queued": True}, lines)
             return 0
         s.led.event(
-            args.id, "discovery", _short(f"out-of-scope issue #{issue.number}: {args.title}", 300)
+            args.id,
+            "discovery",
+            _short(f"out-of-scope issue #{issue.number}: {args.title}", 300),
+            {"milestone": milestone} if milestone else None,
         )
         lines = [
             f"out-of-scope issue #{issue.number} {issue.url}".rstrip(),
@@ -984,46 +1080,280 @@ def ci_command(args: Any) -> int:
         branch = gitx.current_branch(top)
         items: list[dict] = []
         if s.led is not None:
-            items = (
-                [s.led.get(args.work)]
-                if args.work
-                else s.led.list_work(states=WORK_STATES, here_only=True)
-            )
+            if args.work:
+                one = s.led.get(args.work)
+                if not one["here"] or one["state"] not in WORK_STATES:
+                    raise EngError(
+                        f"{one['id']} is not an active, paused or finished item of this work tree "
+                        f"({'another work tree' if not one['here'] else one['state']}): nothing was read or stored",
+                        code="bad-work",
+                    )
+                items = [one]
+            else:
+                items = s.led.list_work(states=WORK_STATES, here_only=True)
         elif args.work:
             raise EngError("no engineering ledger in this clone", code="no-ledger")
-        pr = None
-        for item in items:
+        from .remote import Offline, RemoteError
+
+        def branch_pr() -> Any:
+            if not branch or branch == "HEAD":
+                return None
+            try:
+                return s.remote.find_pr(branch)
+            except (
+                Offline,
+                RemoteError,
+                ValueError,
+            ):  # ValueError: a branch name gh is not asked for
+                return None
+
+        # the one open item (active or paused) may take the pull request of the checked-out branch when nothing else
+        # names it; with none open, the NEWEST-updated finished root item without a link and a branch is that item (a
+        # child never counts). A branch another item recorded is never taken by a new open item. `--work ID` is the
+        # naming for any other
+        sole = ""
+        live: list[dict] = []
+        from_done = False
+        if s.led is not None and not args.work:
+            live = s.led.list_work(states=("active", "paused"), here_only=True)
+            if live:
+                sole = live[0]["id"] if len(live) == 1 else ""
+                if (
+                    sole
+                    and branch
+                    and any(
+                        i.get("branch") == branch
+                        for i in items
+                        if i["id"] != sole and i.get("origin") != "imported"
+                    )
+                ):
+                    sole = ""  # this branch was recorded for another item: not for a new one
+            else:
+                done = [
+                    i
+                    for i in items
+                    if i["state"] == "locally_checked"
+                    and i.get("origin")
+                    != "imported"  # a committed state.json is data: it never takes this clone's CI
+                    and not i.get("parent")
+                    and not i.get("branch")
+                    and not i.get("pr")
+                    and not (s.store.get_link(i["id"]) or {}).get("pr")
+                ]
+                if done:
+                    sole = max(done, key=lambda i: (i["updated"], i["created"], i["id"]))["id"]
+                    from_done = True
+
+        left_out: set[str] = set()
+
+        def own_pr(item: dict) -> tuple[Any, str, bool]:
+            """(the pull request of THIS item, why this commit says nothing about the item, whether the pull request is
+            another commit's). The PR is its sync link; else the one on the checked-out branch when that is the item's own
+            recorded branch, or the person named the item with --work, or it is the only open item here with no recorded
+            branch; never another item's. The reason is non-empty when the item's PR could not be read now (a failed read
+            is not `no pull request`), belongs to another commit (the third value: its merge, release and deploy are
+            still read from it) or the item's branch is another one: the item then keeps what it had."""
             number = (s.store.get_link(item["id"]) or {}).get("pr")
             if number:
-                _issue, pr, _note = _read_remote(s, {"pr": number})
-                if pr is not None:
-                    break
-        if pr is None and branch and branch != "HEAD":
-            from .remote import Offline, RemoteError
+                pr = _read_remote(s, {"pr": number})[1]
+                if pr is None:
+                    return None, f"its pull request #{number} could not be read now", False
+                if pr.head_sha not in ("", sha) and pr.head != branch:
+                    return (
+                        pr,
+                        f"its pull request #{number} is at {pr.head_sha[:12]}, not at this commit",
+                        True,
+                    )
+                return pr, "", False
+            mine = item.get("branch") or ""
+            named = bool(args.work)
+            if (
+                mine and mine != branch
+            ):  # --work lifts the sole rule only, never the recorded branch
+                return (
+                    None,
+                    f"its branch is {_short(mine, 60)}, not {_short(branch or 'HEAD', 60)}",
+                    False,
+                )
+            chosen = named or bool(mine and mine == branch) or item["id"] == sole
+            if chosen and not (branch and branch != "HEAD"):
+                # no branch to look a pull request up by is not proof that there is none: the item keeps what it had
+                return None, "detached HEAD: no pull request lookup", False
+            if chosen:
+                try:
+                    return s.remote.find_pr(branch), "", False
+                except ValueError:  # a branch name gh is not asked for: no pull request
+                    return None, "", False
+                except (Offline, RemoteError):
+                    return (
+                        None,
+                        "GitHub could not be reached for the pull request of this branch",
+                        False,
+                    )
+            # not chosen (not named, no link, not its branch, not the sole item): nothing here is about it, and the
+            # shared HEAD reading must not be stored for it. A finished item is not open: it is left out of the output.
+            if item["state"] not in OPEN:
+                left_out.add(item["id"])
+                return None, "left out", False
+            if len(live) >= 2:
+                return None, "several open items here: name one with --work ID", False
+            return (
+                None,
+                "this branch is recorded for another item: name this one with --work ID",
+                False,
+            )
 
-            try:
-                pr = s.remote.find_pr(branch)
-            except (Offline, RemoteError):
-                pr = None
-        facts = sync.delivery_facts(
-            s.remote, pr, {"candidate": {"ref": sha, "state": "recorded", "detail": branch}}
-        )
+        def own_stages(pr: Any) -> dict:
+            """merge, release and deploy of a pull request that is not at this commit: they come from the pull request,
+            not from HEAD (candidate and ci would describe another commit, so they are left out)."""
+            facts = sync.delivery_facts(
+                s.remote,
+                pr,
+                None,
+                (),
+                lambda sha_, b="": sync.git_release_tags(top, sha_, b),
+                commit="",
+                skip_ci=True,
+            )
+            return {k: facts[k] for k in ("merge", "release", "deploy") if k in facts}
+
+        readings: dict[Any, tuple[dict, tuple[str, ...], str, int]] = {}
+
+        def reading(pr: Any) -> tuple[dict, tuple[str, ...], str, int]:
+            key = pr.number if pr is not None else None
+            if key not in readings:
+                required, source, dropped, tags_for = _delivery_inputs(
+                    s, pr.base if pr is not None else "", top
+                )
+                facts = sync.delivery_facts(
+                    s.remote,
+                    pr,
+                    {"candidate": {"ref": sha, "state": "recorded", "detail": branch}},
+                    required,
+                    tags_for,
+                    commit=sha,
+                )
+                readings[key] = (facts, required, source, dropped)
+            return readings[key]
+
         stored: dict[str, list[str]] = {}
+        kept: dict[str, str] = {}
+        shown = None
+        shown_pr = False
         for item in items:
-            stored[item["id"]] = _store_delivery(s.led, item["id"], facts)
+            pr, why, other = own_pr(item)
+            if item["id"] in left_out:
+                continue
+            if why:  # nothing this commit says is about the item: it keeps what it had
+                kept[item["id"]] = why
+                stored[item["id"]] = (
+                    _store_delivery(s.led, item["id"], own_stages(pr)) if other else []
+                )
+                continue
+            got = reading(pr)
+            if shown is None or (pr is not None and not shown_pr):
+                shown, shown_pr = (
+                    got,
+                    pr is not None,
+                )  # the report shows the first item that has a pull request
+            stored[item["id"]] = _store_delivery(s.led, item["id"], got[0])
+            if from_done and item["id"] == sole and pr is not None:
+                s.led.link(sole, branch=branch)  # later plain runs know whose branch this is
+        items = [i for i in items if i["id"] not in left_out]
+        if shown is None:
+            shown = reading(branch_pr())
+        facts, required, source, dropped = shown
         ci = facts.get("ci", {})
         lines = [
             f"commit {sha[:12]}" + (f" on {branch}" if branch else ""),
             f"ci: {ci.get('state', 'unknown')}"
             + (f" ({ci['detail']})" if ci.get("detail") else ""),
+        ]
+        if source == "none" and ci.get("state") == "unknown":
+            lines.append(
+                "hint: no required checks are known, so a skipped or neutral check cannot be judged; list them under "
+                "[github] required_checks in .claude/hr-eng.toml, or protect the branch on GitHub"
+            )
+        lines += [
+            "required checks: "
+            + (
+                f"{', '.join(sync._safe_name(n) for n in required)} ({source})"
+                if required
+                else "none known"
+            )
+            + (f"; {dropped} name(s) ignored: not plain text" if dropped else ""),
             _delivery_line(facts),
         ]
-        if items:
-            lines.append("stored in the ledger for " + ", ".join(i["id"] for i in items))
-        else:
+        for i, why in kept.items():
+            part = ", ".join(stored.get(i) or [])
+            lines.append(
+                f"{i}: not this commit, candidate and ci kept"
+                + (f"; {part} stored from its pull request" if part else "; nothing stored")
+                + f" ({why})"
+            )
+        if items and len(kept) == len(items):  # the facts above are the branch's, not an item's
+            lines.append(
+                "the ci, merge and release above describe the checked-out branch only: no item took them"
+            )
+        if len(kept) < len(items):
+            lines.append(
+                "stored in the ledger for "
+                + ", ".join(i["id"] for i in items if i["id"] not in kept)
+            )
+        elif not items:
             lines.append("no open work item here: nothing was stored")
-        _C.emit(s.ctx, {"commit": sha, "delivery": facts, "stored": stored}, lines)
+        report = {
+            "commit": sha,
+            "delivery": facts,
+            "stored": stored,
+            "branch_only": bool(items) and len(kept) == len(items),
+            "not_this_commit": {i: _short(why, 200) for i, why in kept.items()},
+            "required_checks": [sync._safe_name(n, 200) for n in required],
+            "required_source": source,
+            "required_dropped": dropped,
+        }
+        _C.emit(s.ctx, report, lines)
         return 1 if ci.get("state") == "failure" else 0
+
+
+def delivery_show(args: Any) -> int:
+    """The five delivery stages of each open work item as the ledger holds them (read-only, no GitHub call): a stage
+    nothing has recorded is absent, never guessed."""
+    from .model import DELIVERY_STAGES
+
+    ctx = _ctx(args)
+    _C.require_enrolled(ctx)
+    led = _ledger_if_any(ctx)
+    if led is None:
+        raise EngError("no engineering ledger in this clone", code="no-ledger")
+    with contextlib.closing(led):
+        ids = (
+            [led.get(args.work)["id"]]
+            if args.work
+            else [i["id"] for i in led.list_work(states=WORK_STATES, here_only=True)]
+        )
+        rows: list[dict] = []
+        lines: list[str] = []
+        for work_id in ids:
+            have = led.delivery(work_id)
+            rows.append(
+                {"id": work_id, "delivery": {k: have[k] for k in DELIVERY_STAGES if k in have}}
+            )
+            lines.append(work_id)
+            for stage in DELIVERY_STAGES:
+                fact = have.get(stage)
+                if fact is None:
+                    lines.append(f"  {stage}: -")
+                    continue
+                extra = " ".join(x for x in (fact.get("ref"), f"[{fact.get('source', '')}]") if x)
+                lines.append(
+                    f"  {stage}: {fact.get('state', '?')} {extra}".rstrip()
+                    + (f" ({fact['detail']})" if fact.get("detail") else "")
+                )
+        if not ids:
+            lines.append("no open work item here")
+        _C.emit(ctx, {"work": rows}, lines)
+        return 0
 
 
 def _register_sync(sub: Any) -> None:
@@ -1050,6 +1380,7 @@ def _register_sync(sub: Any) -> None:
     p.add_argument(
         "--base", default="main", metavar="BRANCH", help="the pull request's base (default main)"
     )
+    _milestone_arg(p)
     p = _leaf(
         inner,
         "pull",
@@ -1057,28 +1388,50 @@ def _register_sync(sub: Any) -> None:
         "read the linked records and CI into the ledger; writes nothing to GitHub",
     )
     p.add_argument("--work", metavar="ID")
-    _leaf(
+    p = _leaf(
         inner,
         "replay",
         sync_replay,
         "retry the writes that were queued while GitHub was unreachable",
     )
+    _milestone_arg(p)
     p = _leaf(
         inner, "resolve", sync_resolve, "settle a conflict: keep the person's edit or overwrite it"
     )
     p.add_argument("id", metavar="ID", help="the work item")
     p.add_argument("--take", required=True, choices=("local", "remote"))
+    _milestone_arg(p)
     p = _leaf(inner, "discover", sync_discover, "file an out-of-scope finding as its own issue")
+    _milestone_arg(p)
     p.add_argument("id", metavar="ID", help="the work item it was found during")
     p.add_argument("--title", required=True)
     p.add_argument("--body", default="", help="what was found")
     p = _leaf(sub, "ci", ci_command, "read the CI state of HEAD and store it as delivery facts")
     p.add_argument("--work", metavar="ID")
+    delivery = _group(
+        sub,
+        "delivery",
+        "the candidate, CI, merge, release and deployment states of a work item, kept apart",
+    )
+    p = _leaf(
+        delivery, "show", delivery_show, "what the ledger holds for each stage (no GitHub call)"
+    )
+    p.add_argument(
+        "--work", metavar="ID", help="only this work item (default: every open one here)"
+    )
+
+
+def _milestone_arg(parser: Any) -> None:
+    parser.add_argument(
+        "--milestone",
+        metavar="NAME",
+        help="the milestone this GitHub write is authorized for: recorded on the write event and shown in the record",
+    )
 
 
 # ---- review ---------------------------------------------------------------------------------------------------------------
 
-_SUBJECT_ROLE = {"plan": "plan-reviewer"}
+_SUBJECT_ROLE = {"plan": "plan-reviewer", "failed-hypotheses": "architect"}
 
 
 def _requirement_dicts(plan: Any) -> list[dict]:
@@ -1170,14 +1523,6 @@ def _review_facts(ctx: Any, led: Any, item: dict | None, milestone: str = "") ->
     return facts
 
 
-_ID_TOKEN = re.compile(r"[A-Z]{1,3}[0-9]{1,4}")
-
-
-def _rev_number(row: dict) -> int:
-    text = str(row.get("rev", "")).strip()
-    return int(text) if text.isdigit() else 0
-
-
 def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
     """requirements_changed/_total, plan_revisions and new_deliverables as the plan's own revision log says them.
     `since`: count only the requirement changes of revisions after that plan revision (the scope a work item started
@@ -1195,18 +1540,72 @@ def _scope_facts(ctx: Any, item: dict | None, since: int = 0) -> dict:
         loaded = planmod.load_plan(ctx.top, rel)
     except EngError:
         return {}
-    changed: set[str] = set()
-    for row in loaded.revisions[1:]:  # the first revision is the drafting of the plan itself
-        if since and _rev_number(row) <= since:
-            continue
-        for key in ("added", "superseded", "deferred"):
-            changed |= set(_ID_TOKEN.findall(row.get(key, "")))
-    return {
-        "requirements_changed": len(changed),
-        "requirements_total": len(loaded.requirements),
-        "plan_revisions": loaded.revision,
-        "new_deliverables": len(loaded.deliverables) if loaded.revision <= 1 else 0,
-    }
+    from . import oversight
+
+    return oversight.plan_scope_facts(loaded, since)
+
+
+def _plan_revision_log(ctx: Any, item: dict | None) -> list:
+    """The revision log ({rev, date, ...} rows) of the item's plan, [] when the item links none or it cannot be read
+    (checks.review_baseline dates a review that stored no revision against it)."""
+    from . import plan as planmod
+
+    rel = str((item or {}).get("plan") or "")
+    try:
+        return list(planmod.load_plan(ctx.top, rel).revisions) if rel else []
+    except EngError:
+        return []
+
+
+def _plan_review_reason(ctx: Any, led: Any, item: dict | None) -> str:
+    """Why `item`'s own plan needs a plan review now, or "". Only a plan this item links. A review COVERS a revision only when it
+    is an approving, independent `plan` review of this plan that names the revision its reviewer read (a plan-reviewer
+    dispatch alone covers nothing: it only makes a later approval independent). Due: the newest plan review does not approve
+    (rejected, changes-requested); or a plan of at least PLAN_REVIEW_REQUIREMENTS requirements that no covering review has
+    read, whatever its age; or revisions that changed at least two requirement IDs since the covered revision. The day the
+    item was opened limits only which requirement CHANGES count (the revisions dated before it are the start; a date that
+    cannot be read counts as before it: no review is demanded on a guess)."""
+    rel = str((item or {}).get("plan") or "")
+    if not rel or led is None or item is None:
+        return ""
+    import datetime
+
+    from . import checks as checksmod
+    from . import oversight
+    from . import plan as planmod
+
+    try:
+        loaded = planmod.load_plan(ctx.top, rel)
+    except EngError:
+        return ""
+    opened = datetime.date.fromtimestamp(int(item.get("created") or 0))
+    start = 0
+    for row in loaded.revisions:
+        text = str(row.get("rev", "")).strip()
+        try:
+            when = datetime.date.fromisoformat(str(row.get("date", "")).strip()[:10])
+        except ValueError:
+            when = None
+        if text.isdigit() and (when is None or when < opened):
+            start = max(start, int(text))
+    verdict = checksmod.plan_review_verdict_open(led, item["id"], rel)
+    if verdict:
+        return (
+            f"the newest plan review of this plan says {verdict}: it needs an approving plan review"
+        )
+    covered = checksmod.plan_reviewed_revision(
+        led, item["id"], rel, revision=loaded.revision, revisions=loaded.revisions
+    )
+    total = len(loaded.requirements)
+    if covered == 0 and total >= oversight.PLAN_REVIEW_REQUIREMENTS:
+        return f"the plan has {total} requirements and no plan review has read it"
+    since = max(start, covered)
+    if loaded.revision <= since:
+        return ""
+    changed = oversight.plan_scope_facts(loaded, since)["requirements_changed"]
+    if changed >= 2:
+        return f"{changed} requirement IDs changed after plan revision {since}"
+    return ""
 
 
 def due_triggers(
@@ -1229,6 +1628,8 @@ def due_triggers(
 
     facts = _review_facts(ctx, led, item, milestone or "")
     facts.update(_scope_facts(ctx, item, scope_since))
+    facts["root_item"] = not (item or {}).get("parent")
+    facts["plan_review"] = _plan_review_reason(ctx, led, item)
     if item is not None and led is not None:
         facts["failed_hypotheses"] = len(led.hypotheses(item["id"]))
         if check_definition:
@@ -1280,7 +1681,9 @@ def review_trigger(args: Any) -> int:
                 "record the result with `claude-hr-ctl eng review record "
                 f"{(item or {}).get('id') or 'ID'} --subject SUBJECT --verdict V`"
             )
-        _C.emit(ctx, {"triggers": rows}, lines)
+        flags = lesson_flag_lines(ctx)  # lesson flags for the milestone: shown, never a blocker
+        lines += flags
+        _C.emit(ctx, {"triggers": rows, **({"lesson_flags": flags} if flags else {})}, lines)
         return 0
 
 
@@ -1314,7 +1717,8 @@ def review_record(args: Any) -> int:
         raise EngError(
             f"not a review subject: {_short(args.subject, 40)!r}",
             code="bad-subject",
-            hint="check-definition, milestone or plan (or the name of a trigger)",
+            hint="check-definition, milestone, plan, failed-hypotheses or conflicting-evidence (or the name of a trigger; "
+            "plan-review-due, scope-change and requirements-intake are the subject plan)",
         )
     if (args.verdict or "").strip().lower() not in _VERDICTS:
         raise EngError(
@@ -1327,9 +1731,47 @@ def review_record(args: Any) -> int:
     reviewer = (args.reviewer or "").strip() or "hr-engineering:" + _SUBJECT_ROLE.get(
         args.subject, "reviewer"
     )
+    evidence = _independent_evidence(args)
     led = _C.open_ledger(ctx)
     with led:
         led.get(args.id)  # an unknown work ID is a refusal before anything is written
+        extra: dict[str, Any] = {}
+        read = 0
+        if args.subject in checksmod._PLAN_REVIEW_SUBJECTS:
+            # the plan this review is about and the revision its reviewer READ: that of the newest counted plan-reviewer
+            # dispatch for this plan (a plan revised after the reviewer ran is not covered; one sent before the item was
+            # opened counts), or, when a person vouches with --independent-evidence, the revision as it is now
+            # (plan-review-due and review_baseline read both)
+            from . import plan as planmod
+
+            rel, current = "", 0
+            try:
+                rel = (
+                    str(led.get(args.id).get("plan") or "")
+                    or planmod.authoritative_plan(ctx.top, _layout(ctx))
+                    or ""
+                ).replace("\\", "/")
+                current = planmod.load_plan(ctx.top, rel).revision if rel else 0
+            except (EngError, OSError):
+                current = 0
+            if rel:
+                extra["plan"] = rel
+            read = checksmod.plan_read_revision(led, args.id, rel, current)
+            extra["plan_revision"] = current if evidence else read
+        approving = args.verdict in checksmod.APPROVING
+        if approving and evidence:
+            extra["independent_evidence"] = evidence
+        elif approving:
+            dispatched = checksmod.independent_dispatch_seen(led, args.id)
+            if not dispatched and not read:
+                # no reviewer, plan-reviewer or architect was dispatched here since the last change (for a plan: none sent to
+                # this plan at any time): stored, but it clears nothing
+                extra["claimed_verdict"] = args.verdict
+                args.verdict = checksmod.SELF_APPROVED
+            elif not dispatched:
+                # independent only because a plan reviewer read this plan, possibly before the item existed: the approval
+                # covers the revision it read, and a scope change after that revision is not answered by it
+                extra["read_only"] = True
         seq = checksmod.record_review(
             led,
             args.id,
@@ -1339,8 +1781,36 @@ def review_record(args: Any) -> int:
             note=args.note or "",
             findings=findings,
             top=ctx.top,
+            extra=extra,
         )
     lines = [f"recorded review #{seq} of {args.id}: {args.subject} {args.verdict} by {reviewer}"]
+    if args.verdict == checksmod.SELF_APPROVED:
+        lines.append(
+            "this approval is stored as self_approved and clears nothing: no independent reviewer (reviewer, plan-reviewer or "
+            "architect) was observed after the last change of the work item"
+            + (
+                f", and no plan-reviewer sent to {extra['plan']} was seen (one counts at any time, also before this work item "
+                "existed, when its prompt named the plan file)"
+                if extra.get("plan")
+                else ""
+            )
+            + ". Dispatch one through the hr-engineering plugin and "
+            "record again, or, when the review happened outside Claude Code, record again with --independent-evidence TEXT "
+            "(what was reviewed, by whom, where: it is stored and shown in the handoff state)"
+        )
+    elif "independent_evidence" in extra:
+        lines.append(f"independent evidence recorded: {evidence}")
+    if (
+        args.verdict in checksmod.APPROVING
+        and extra.get("plan")
+        and not extra.get("plan_revision")
+        and "independent_evidence" not in extra
+    ):
+        lines.append(
+            f"no plan-reviewer dispatch for {extra['plan']} was seen, so this review covers no revision "
+            "of it (plan-review-due stays due): send hr-engineering:plan-reviewer to the plan and record again, or record "
+            "again with --independent-evidence TEXT"
+        )
     lines += [f"  finding {f}" for f in findings]
     if args.subject == "check-definition":
         lines.append(
@@ -1356,10 +1826,27 @@ def review_record(args: Any) -> int:
             "verdict": args.verdict,
             "reviewer": reviewer,
             "findings": findings,
+            "independent_evidence": extra.get("independent_evidence", ""),
         },
         lines,
     )
     return 0
+
+
+def _independent_evidence(args: Any) -> str:
+    """The person's statement that an independent review happened outside Claude Code, checked: short, one line, no secret."""
+    from .state import has_absolute_path, scan_secrets
+
+    text = " ".join(str(getattr(args, "independent_evidence", "") or "").split())
+    if not text:
+        return ""
+    if len(text) > 300 or scan_secrets(text) or has_absolute_path(text):
+        raise EngError(
+            "--independent-evidence must be one short statement (at most 300 characters) without a secret or a machine path",
+            code="bad-evidence",
+            hint="say what was reviewed, by whom and where, e.g. 'PR 12 reviewed by A. Smith on GitHub'",
+        )
+    return text
 
 
 def _parse_finding(text: str) -> str:
@@ -1411,7 +1898,10 @@ def _register_review(sub: Any) -> None:
     )
     p.add_argument("id", metavar="ID", help="the work item")
     p.add_argument(
-        "--subject", required=True, metavar="S", help="check-definition, milestone or plan"
+        "--subject",
+        required=True,
+        metavar="S",
+        help="the subject the trigger names: check-definition, milestone, plan, failed-hypotheses or conflicting-evidence",
     )
     p.add_argument(
         "--verdict", required=True, metavar="V", help="approved, changes-requested or rejected"
@@ -1421,37 +1911,22 @@ def _register_review(sub: Any) -> None:
         "--reviewer", metavar="NAME", help="who reviewed (default: the role for the subject)"
     )
     p.add_argument("--note", metavar="T")
+    p.add_argument(
+        "--independent-evidence",
+        metavar="TEXT",
+        help="the review happened outside Claude Code: what was reviewed, by whom, where (an approval without an observed "
+        "reviewer dispatch or this text is stored as self_approved and clears nothing)",
+    )
 
 
 # ---- route ----------------------------------------------------------------------------------------------------------------
 
 
 def _route_counts(led: Any) -> dict[str, int]:
-    """failed hypotheses, escalations and delegates in flight, read from the open work items of this tree."""
-    import json
+    """failed hypotheses, escalations and delegates in flight: the function the dispatch hook calls (hooks.dispatch_counts)."""
+    from .hooks import dispatch_counts
 
-    from .policy import inflight_count
-
-    failed = escalations = 0
-    flight: list[dict] = []
-    for item in led.list_work(states=OPEN, here_only=True):
-        failed = max(failed, len(led.hypotheses(item["id"])))
-        for ev in led.events(item["id"], 500):
-            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-            if ev["kind"] == "dispatch" and data.get("role") == "architect":
-                escalations += 1
-            if ev["kind"] in ("dispatch", "observe"):
-                flight.append({"kind": ev["kind"], "id": data.get("id") or None, "ts": ev["at"]})
-    try:
-        kept = json.loads(led.get_meta(FLIGHT_META) or "[]")
-    except ValueError:
-        kept = []
-    flight += [e for e in kept if isinstance(e, dict)]
-    return {
-        "failed_hypotheses": failed,
-        "escalations": escalations,
-        "parallel": inflight_count(flight, now=time.time()),
-    }
+    return dispatch_counts(led)
 
 
 def route_command(args: Any) -> int:
@@ -1634,6 +2109,31 @@ def _stdin_json() -> Any:
         raise EngError("standard input is not a JSON document", code="model-evidence") from None
 
 
+def _every_role(summary: list[dict], cfg: Any) -> list[dict]:
+    """The report rows of EVERY role of the plugin, in the roles table's order: a role nobody ran is listed as never observed
+    (zero counters), and every row says whether the project's policy lets the role be dispatched now (`unavailable`: why, or
+    ""). The gate is the dispatch hook's own (routing.check_dispatch with no budget used)."""
+    from . import routing
+    from .policy import Policy
+
+    pol = Policy.from_dict(cfg.policy_dict()) if cfg is not None else None
+    seen = {row["role"]: row for row in summary}
+    out = []
+    for role, family in routing.roles().items():
+        row = (
+            seen.pop(role, None) or seen.pop(f"{routing.plugin_name()}:{role}", None)
+        ) or {
+            "role": role, "family": family, "runs": 0, "requested": [], "resolved": {}, "unverified": False,
+            "family_mismatch": False, "pin": "", "pin_mismatch": False, "input_tokens": 0, "output_tokens": 0,
+            "cache_read": 0, "cache_write": 0, "duration_ms": 0, "sources": [],
+        }  # fmt: skip
+        verdict = routing.check_dispatch(f"{routing.plugin_name()}:{role}", policy=pol, counts={})
+        blocked = not verdict.allowed and verdict.code not in ("model-override", "model-forced")
+        out.append({**row, "unavailable": verdict.reason if blocked else ""})
+    out += [{**row, "unavailable": ""} for row in seen.values()]
+    return out
+
+
 def model_report(args: Any) -> int:
     from . import models, policy
 
@@ -1660,13 +2160,21 @@ def model_report(args: Any) -> int:
         lines.append(
             "no model was observed yet (the PostToolUse hook records one per delegated role)"
         )
+    summary = _every_role(summary, cfg)
     for row in summary:
+        if not row["runs"]:
+            lines.append(f"{row['role']} ({row['family'] or '?'}): never observed")
+            if row["unavailable"]:
+                lines.append(f"    UNAVAILABLE: {row['unavailable']}")
+            continue
         resolved = ", ".join(f"{m} x{n}" for m, n in row["resolved"].items()) or "none reported"
         lines.append(
             f"{row['role']} ({row['family'] or '?'}): {row['runs']} run(s); requested "
             f"{', '.join(row['requested']) or '-'}; resolved {resolved}; tokens in {row['input_tokens']} "
             f"out {row['output_tokens']} cache read {row['cache_read']} write {row['cache_write']}"
         )
+        if row["unavailable"]:
+            lines.append(f"    UNAVAILABLE now: {row['unavailable']}")
         if row["pin"]:
             lines.append(
                 f"    pin {row['pin']}" + ("  PIN MISMATCH" if row["pin_mismatch"] else "")
@@ -1696,8 +2204,29 @@ def model_qualify(args: Any) -> int:
     from . import models
 
     ctx = _ctx(args, repo=False)
+    if args.records:
+        data = _read_json_file(args.records)
+        items = data.get("records") if isinstance(data, dict) else data
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise EngError(
+                "the records file must hold a JSON list of run records (or an object with a `records` list)",
+                code="model-evidence",
+                hint="fields: label, task, role, arm, correct, missed_cases, unnecessary_edits, input_tokens, output_tokens, ...",
+            )
+        rows = models.summarize_qualification(items)
+        lines = models.qualification_lines(rows) if rows else ["no run records in the file"]
+        lines.append(
+            "ordered per task: correctness first, then tokens, cache, retries, time and credits; the order is a sort key, not a verdict"
+        )
+        _C.emit(ctx, {"records": rows}, lines)
+        return 0
     text = models.qualification_text()
-    _C.emit(ctx, {"qualification": text}, text.rstrip("\n"))
+    _C.emit(
+        ctx,
+        {"qualification": text, "records": []},
+        text.rstrip("\n")
+        + "\n\nno run records given: pass --records FILE (a JSON list of runs) to print them per role with quality and token columns",
+    )
     return 0
 
 
@@ -1768,7 +2297,15 @@ def _register_model(sub: Any) -> None:
         model_report,
         "per role: requested and resolved model, tokens, pin mismatch, upstream note",
     )
-    _leaf(inner, "qualify", model_qualify, "the procedure and cases for a live qualification run")
+    p = _leaf(
+        inner,
+        "qualify",
+        model_qualify,
+        "the procedure for a live qualification run, or the recorded runs with quality and token columns",
+    )
+    p.add_argument(
+        "--records", metavar="FILE", help="JSON list of run records to print (see the procedure)"
+    )
     p = _leaf(
         inner,
         "compare",
@@ -1785,7 +2322,31 @@ def _register_model(sub: Any) -> None:
 # ---- bind -----------------------------------------------------------------------------------------------------------------
 
 
-def _session_facts(ctx: Any) -> Any:
+_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?\Z")
+ACCOUNT_META = (
+    "bind.gh_account"  # the GitHub account the project's GitHub writes are pinned to (per clone)
+)
+
+
+def gh_account() -> str:
+    """The login `gh` is signed in as, or "" when unknown (no gh, not signed in, no answer in 10 s, odd output). Runs a
+    subprocess: only commands that write to GitHub or run `bind check` call it, never a hook. A token is never read or printed."""
+    from .. import procutil
+    from .remote import _gh_env
+
+    try:
+        proc = procutil.run(
+            ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+            timeout=10,
+            env=_gh_env(),
+        )
+    except Exception:  # noqa: BLE001 - unknown, not an error
+        return ""
+    text = (getattr(proc, "stdout", "") or "").strip()
+    return text if getattr(proc, "returncode", 1) == 0 and _LOGIN.match(text) else ""
+
+
+def _session_facts(ctx: Any, *, account: bool = False) -> Any:
     from . import gitx
     from .policy import SessionFacts
 
@@ -1797,6 +2358,7 @@ def _session_facts(ctx: Any) -> Any:
         env=dict(os.environ),
         cwd=str(ctx.cwd),
         headroom_port=_headroom_port(),
+        gh_account=gh_account() if account else "",
     )
     return facts
 
@@ -1848,19 +2410,33 @@ def bind_check(args: Any) -> int:
     ctx = _ctx(args)
     cfg = _C.require_enrolled(ctx)
     pol = policy.Policy.from_dict(cfg.policy_dict())
-    facts = _session_facts(ctx)
-    bound: dict | None = None
-    if args.work:
-        led = _C.open_ledger(ctx)
+    facts = _session_facts(ctx, account=True)
+    bound: dict = {}
+    if args.pin_account and not facts.gh_account:
+        raise EngError(
+            "cannot pin the GitHub account: gh does not say who it is signed in as",
+            code="no-account",
+            hint="sign in with `gh auth login` (or `gh auth switch`), then run `claude-hr-ctl eng bind check --pin-account` again",
+        )
+    led = _C.open_ledger(ctx) if args.work or args.pin_account else _ledger_if_any(ctx)
+    pinned = ""
+    pinned_now = False
+    if led is not None:
         with led:
-            item = led.get(args.work)
-            where = led.tree_path(item["tree_label"])
-        bound = {
-            "repo_root": str(where) if where is not None else "",
-            "worktree": str(where) if where is not None else "",
-        }
+            if args.work:
+                where = led.tree_path(led.get(args.work)["tree_label"])
+                bound = {"repo_root": str(where or ""), "worktree": str(where or "")}
+            # a plain `bind check` only reads the pin: it is written by `--pin-account` and by the first GitHub write
+            pinned = (
+                pin_account(led, facts.gh_account, replace=True)
+                if args.pin_account
+                else (led.get_meta(ACCOUNT_META) or "").strip()
+            )
+            pinned_now = bool(args.pin_account)
+    bound["gh_account"] = pinned
     problems = policy.check_binding(pol, facts, bound=bound)
     info = policy.classify_provider(facts.env, headroom_port=facts.headroom_port)
+    table = policy.enforcement_lines()
     if ctx.json:
         _C.emit(
             ctx,
@@ -1868,17 +2444,89 @@ def bind_check(args: Any) -> int:
                 "ok": not problems,
                 "blockers": [b.to_dict() for b in problems],
                 "provider": {"kind": info.kind, "host": info.host},
+                "gh_account": {"pinned": pinned, "active": facts.gh_account},
+                "enforcement": policy.enforcement_rows(),
             },
             "",
         )
         return 1 if problems else 0
-    if problems:
-        return _C.blocked(problems)
-    print(
-        f"binding ok: origin, worktree and provider ({info.kind}) match .claude/hr-eng.toml",
-        flush=True,
-    )
-    return 0
+    code = _C.blocked(problems) if problems else 0
+    if pinned_now:
+        print(f"pinned this clone's GitHub writes to account {pinned}", flush=True)
+    if not problems:
+        if not facts.gh_account:
+            account = "; GitHub account unknown (gh not signed in)" + (
+                f", and writes are pinned to {pinned}: they refuse until it can be read"
+                if pinned
+                else ""
+            )
+        elif not pinned:
+            account = f"; GitHub account {facts.gh_account} is active, none pinned yet (the first GitHub write pins it, or `bind check --pin-account`)"
+        else:
+            account = f"; GitHub account {facts.gh_account} is the pinned one"
+        print(
+            f"binding ok: origin, worktree and provider ({info.kind}) match .claude/hr-eng.toml"
+            + account,
+            flush=True,
+        )
+    print("what is enforced and what is advice:\n" + "\n".join(table), flush=True)
+    return code
+
+
+def pin_account(led: Any, active: str, *, replace: bool = False) -> str:
+    """The GitHub account the clone is pinned to: the first one seen (or `active` again with `replace`), kept in the ledger's
+    meta. "" when none is known yet. A mismatch with it is a BINDING_MISMATCH for `bind check` and for GitHub writes. Only
+    GitHub writes (check_account) and `bind check --pin-account` call this with an account to pin."""
+    kept = (led.get_meta(ACCOUNT_META) or "").strip()
+    if active and (replace or not kept):
+        led.set_meta(ACCOUNT_META, active)
+        return active
+    return kept
+
+
+def check_account(ctx: Any, remote: Any, led: Any = None) -> None:
+    """Refuse (BINDING_MISMATCH) a GitHub write while `gh` is signed in as another account than the one this clone is pinned
+    to, or (ACCOUNT_UNREADABLE) while the account cannot be read and one is pinned (fail closed). The first write that can read the account pins
+    it and says so in one line. Only writes call this (`_need_write`); only the real GitHub transport is checked (the fixture
+    has no account). `led`: the open ledger of the command (else the clone's, if it has one)."""
+    from .remote import GhRemote
+
+    if not isinstance(remote, GhRemote):
+        return
+    own = led is None
+    led = _ledger_if_any(ctx) if own else led
+    if led is None:
+        return
+    try:
+        pinned = (led.get_meta(ACCOUNT_META) or "").strip()
+        active = gh_account()
+        if not active and pinned:
+            # not a mismatch: the account could not be read (gh missing, not signed in, offline or slow), so nothing is known
+            raise EngError(
+                f"the GitHub account could not be read: this clone's GitHub writes are pinned to {pinned}, but gh did not say "
+                "which account it is signed in as (gh is missing, not signed in, offline or too slow). Nothing was written "
+                "and nothing was queued",
+                code="ACCOUNT_UNREADABLE",
+                hint="check `gh auth status`, then retry (online); if gh is signed in as the account you want, "
+                "`claude-hr-ctl eng bind check --pin-account` pins it (a person approves that)",
+            )
+        if active and not pinned:
+            pin_account(led, active)
+            print(
+                f"pinned this clone's GitHub writes to account {active} (change it with `bind check --pin-account`)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+    finally:
+        if own:
+            led.close()
+    if active and pinned.lower() != active.lower():
+        raise EngError(
+            f"gh is signed in as {active} but this clone's GitHub writes are pinned to {pinned}",
+            code="BINDING_MISMATCH",
+            hint=f"switch with `gh auth switch --user {pinned}`, or re-pin on purpose with `claude-hr-ctl eng bind check --pin-account`",
+        )
 
 
 def _register_bind(sub: Any) -> None:
@@ -1897,6 +2545,11 @@ def _register_bind(sub: Any) -> None:
     )
     p.add_argument(
         "--work", metavar="ID", help="also require the work tree this item was opened in"
+    )
+    p.add_argument(
+        "--pin-account",
+        action="store_true",
+        help="pin this clone's GitHub writes to the account gh is signed in as now (the first one seen is pinned otherwise)",
     )
 
 
@@ -2066,11 +2719,116 @@ def lesson_share(args: Any) -> int:
 
 def lesson_curate(args: Any) -> int:
     ctx = _ctx(args)
-    findings = _lesson_store(ctx).curate()
-    lines = [f"{f.kind}: {', '.join(f.ids)}: {f.detail}" for f in findings] or [
+    store = _lesson_store(ctx)
+    sealed: list[tuple[str, str]] = []
+    if args.seal_legacy is not None:  # the one write here, and only when a person asks for it
+        sealed = store.seal_legacy(args.seal_legacy)
+    findings = store.curate()
+    lines = [
+        f"sealed {i}: its promotion record now names {who} (from its Log line, as it reads now)"
+        for i, who in sealed
+    ]
+    lines += [f"{f.kind}: {', '.join(f.ids)}: {f.detail}" for f in findings] or [
         "no duplicate, contradiction or stale lesson found"
     ]
-    _C.emit(ctx, {"findings": [f.to_dict() for f in findings]}, lines)
+    _C.emit(
+        ctx,
+        {
+            "findings": [f.to_dict() for f in findings],
+            "sealed": [{"id": i, "by": who} for i, who in sealed],
+        },
+        lines,
+    )
+    return 0
+
+
+def lesson_flag_lines(ctx: Any, limit: int = 5) -> list[str]:
+    """The lesson findings for a milestone as printable lines (never blocks, never raises, writes nothing)."""
+    try:
+        from .lessons import milestone_flags
+
+        cfg = ctx.cfg
+        if cfg is None:
+            return []
+        found = milestone_flags(
+            ctx.top,
+            client=cfg.client,
+            user_dir=_C.lessons_dir(ctx, cfg.client, "client"),
+            lessons_dir=cfg.layout.lessons,
+        )
+        lines = [f"lesson {f.kind}: {', '.join(f.ids)}: {f.detail}" for f in found[:limit]]
+        if len(found) > limit:
+            lines.append(
+                f"{len(found) - limit} more lesson flag(s): claude-hr-ctl eng lesson curate"
+            )
+        return lines
+    except Exception:  # noqa: BLE001 - a flag is a help at a milestone, never a reason to fail it
+        return []
+
+
+def lesson_hint_lines(ctx: Any, text: str) -> list[str]:
+    """At most three approved lessons for these words, bounded, framed as data (no model call; never raises)."""
+    try:
+        from .lessons import render_matches
+
+        matches = _lesson_store(ctx).search(text=text, limit=3, max_chars=1200)
+        return [_FRAME, render_matches(matches)] if matches else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def lesson_doctor_items(ctx: Any) -> list[dict]:
+    """One `eng doctor` item naming the lessons that are read as candidates because their approval is not backed by a
+    promotion record, or the text changed after it (none when all is well)."""
+    try:
+        from .lessons import LEGACY
+
+        every = _lesson_store(ctx).list()
+    except Exception:  # noqa: BLE001
+        return []
+    bad = [le for le in every if le.unsealed]
+    old = [le for le in every if le.legacy and le.status == "approved"]
+    items = []
+    if bad:
+        names = ", ".join(f"{le.id} ({le.unsealed})" for le in bad[:5]) + (
+            " ..." if len(bad) > 5 else ""
+        )
+        items.append(
+            {
+                "name": "lessons",
+                "status": "warn",
+                "detail": f"{len(bad)} lesson(s) say approved but are read as candidates: {names}; review each, then "
+                "`claude-hr-ctl eng lesson promote ID --approver NAME` (`claude-hr-ctl eng lesson curate` lists them)",
+            }
+        )
+    if old:
+        names = ", ".join(le.id for le in old[:5]) + (" ..." if len(old) > 5 else "")
+        items.append(
+            {
+                "name": "lessons-legacy",
+                "status": "warn",
+                "detail": f"{len(old)} lesson(s) {LEGACY}: {names}; they are still retrieved, but only their Log "
+                "line says a person approved them: review them, then run `claude-hr-ctl eng lesson curate --seal-legacy`",
+            }
+        )
+    return items
+
+
+def lesson_propose(args: Any) -> int:
+    from .. import paths
+    from .lessons import existing_skills, lesson_form, match_skill, proposal_text
+
+    ctx = _ctx(args)
+    lesson = _lesson_store(ctx).get(args.id)
+    form = args.form or lesson_form(lesson)
+    skills = existing_skills(ctx.top, paths.claude_home()) if form == "skill-proposal" else []
+    text = proposal_text(lesson, form, skills=skills)
+    close = match_skill(lesson, skills) if skills else None
+    _C.emit(
+        ctx,
+        {"form": form, "patches": close.name if close else "", "text": text},
+        [_FRAME, text.rstrip("\n"), "nothing was written: the proposal is for its owner to review"],
+    )
     return 0
 
 
@@ -2113,19 +2871,86 @@ def lesson_specialist_qualify(args: Any) -> int:
     ctx = _ctx(args)
     _C.require_enrolled(ctx)
     draft = _draft_from(args)
-    ok = qualify_specialist(
-        draft,
-        separate_case_passed=args.separate_case == "passed",
-        counter_case_passed=args.counter_case == "passed",
-    )
+    separate, counter = args.separate_case == "passed", args.counter_case == "passed"
+    ok = qualify_specialist(draft, separate_case_passed=separate, counter_case_passed=counter)
     line = (
         f"{draft.name} qualifies: it passed a separate case and stayed out of the counter case; "
-        "placing it in an agents folder is still a person's act"
+        f"placing it needs `claude-hr-ctl eng lesson specialist activate`, a person's act"
         if ok
         else f"{draft.name} does not qualify: it needs a passed separate case and a counter case it stayed out of"
     )
-    _C.emit(ctx, {"name": draft.name, "qualified": ok}, line)
+    record = None
+    if args.by:  # the result is stored next to the saved draft: activation checks it against the draft's digest
+        record = _lesson_store(ctx).record_qualification(
+            draft,
+            separate_case=args.case_note or "",
+            counter_case=args.counter_note or "",
+            separate_passed=separate,
+            counter_passed=counter,
+            by=args.by,
+            now=_now(),
+        )
+        line += f"; recorded ({record['result']}) for the saved draft"
+    else:
+        line += "; not recorded (add --by NAME --case-note T --counter-note T to store it for the saved draft)"
+    _C.emit(ctx, {"name": draft.name, "qualified": ok, "record": record}, line)
     return 0 if ok else 1
+
+
+def lesson_specialist_list(args: Any) -> int:
+    ctx = _ctx(args)
+    rows = _lesson_store(ctx).specialists()
+    lines = [
+        f"{r['name']}  {r['state']}"
+        + (f" (by {r['by']}, {r['at']})" if r["by"] else "")
+        + (f" at {r['active']}" if r["active"] else "")
+        for r in rows
+    ] or ["no saved specialist drafts"]
+    _C.emit(ctx, {"specialists": rows}, lines)
+    return 0
+
+
+def _require_git_ignored(top: Any, rel: str) -> None:
+    """A privately enrolled clone promises a clean `git status`: refuse a target git would show as untracked."""
+    from .. import gitexclude
+
+    ok, why = gitexclude.check_ignored(top, (rel,))
+    if ok is True:
+        return
+    loc, _ = gitexclude.locate(top)
+    where = str(loc.exclude) if loc is not None else "the clone's .git/info/exclude"
+    raise EngError(
+        f"{rel} is not ignored by git, and this clone is privately enrolled: the agent would be an untracked file in "
+        "the client's work tree" + (f" ({why})" if ok is None else ""),
+        code="not-ignored",
+        hint=f"add the line /{rel} to {where} (it stays out of the client's repository), then run this again",
+    )
+
+
+def lesson_specialist_activate(args: Any) -> int:
+    ctx = _ctx(args)
+    private = bool(ctx.cfg is not None and ctx.cfg.private)
+    allow = [t for t in (args.allow_tools or "").split(",") if t.strip()]
+    where = _lesson_store(ctx).activate_specialist(
+        args.name,
+        agents_dir=args.to,
+        activated_by=args.by,
+        now=_now(),
+        allow_tools=allow,
+        before_write=(lambda rel: _require_git_ignored(ctx.top, rel)) if private else None,
+    )
+    folder = where.rpartition("/")[0] or "."
+    note = (
+        f"; this clone is privately enrolled and git ignores {where}, so it stays untracked"
+        if private
+        else f"; it is a file in the project's work tree ({folder}/): commit it to share it with the team"
+    )
+    _C.emit(
+        ctx,
+        {"name": args.name, "activated": where, "folder": folder, "allow_tools": allow},
+        f"{args.name} placed at {where}: it is an agent from the next session{note}",
+    )
+    return 0
 
 
 def _register_lesson(sub: Any) -> None:
@@ -2216,7 +3041,19 @@ def _register_lesson(sub: Any) -> None:
     p.add_argument("id", metavar="ID")
     p.add_argument("--to", required=True, choices=("client", "shared"))
     p.add_argument("--authorized-by", required=True, dest="authorized_by", metavar="NAME")
-    _leaf(inner, "curate", lesson_curate, "flag duplicate, contradicting and stale lessons")
+    p = _leaf(
+        inner,
+        "curate",
+        lesson_curate,
+        "flag duplicate, contradicting, stale and unpromoted lessons (writes nothing, except with --seal-legacy)",
+    )
+    p.add_argument(
+        "--seal-legacy",
+        nargs="*",
+        metavar="ID",
+        help="a person's act: give the lessons approved under 0.7.0 (a Log line, no record) their promotion record, "
+        "naming whoever the Log line names; all of them, or only these IDs",
+    )
     spec = _group(inner, "specialist", "draft a specialist agent and qualify it on a separate case")
     for name, fn, text in (
         ("draft", lesson_specialist_draft, "validate a specialist draft (nothing is activated)"),
@@ -2253,6 +3090,60 @@ def _register_lesson(sub: Any) -> None:
             p.add_argument(
                 "--counter-case", required=True, choices=("passed", "failed"), dest="counter_case"
             )
+            p.add_argument(
+                "--by",
+                metavar="NAME",
+                help="the person who ran the cases: stores the record (self-reported, not a signature: "
+                "`specialist activate` is the person's decision)",
+            )
+            p.add_argument(
+                "--case-note", dest="case_note", metavar="T", help="the separate case, in words"
+            )
+            p.add_argument(
+                "--counter-note",
+                dest="counter_note",
+                metavar="T",
+                help="the counter case, in words",
+            )
+    _leaf(
+        spec,
+        "list",
+        lesson_specialist_list,
+        "the saved drafts and whether each is qualified or active",
+    )
+    p = _leaf(
+        spec,
+        "activate",
+        lesson_specialist_activate,
+        "copy a qualified, unchanged draft into an agents folder",
+    )
+    p.add_argument("--name", required=True, metavar="NAME")
+    p.add_argument(
+        "--to",
+        required=True,
+        metavar="DIR",
+        help="the project's agents folder, such as .claude/agents: the file is written INTO the work tree. In a privately "
+        "enrolled client clone it would be an untracked file there, so activation refuses unless git ignores it "
+        "(add /.claude/agents/NAME.md to the clone's .git/info/exclude first)",
+    )
+    p.add_argument("--by", required=True, metavar="NAME", help="the person who places it")
+    p.add_argument(
+        "--allow-tools",
+        dest="allow_tools",
+        metavar="NAMES",
+        help="comma separated: tools beyond Read, Grep, Glob and LSP that this person allows the agent to have "
+        "(a builder or tester that needs Bash or Edit); without it activation refuses; the record keeps the choice",
+    )
+    p = _leaf(
+        inner,
+        "propose",
+        lesson_propose,
+        "draft a lesson's proposal (a patch for a close existing skill, else a new one)",
+    )
+    p.add_argument("id", metavar="ID")
+    p.add_argument(
+        "--form", choices=("regression-test", "decision-record", "lesson", "skill-proposal")
+    )
 
 
 # ---- pilot ----------------------------------------------------------------------------------------------------------------
@@ -2328,7 +3219,9 @@ def pilot_apply(args: Any) -> int:
     )
     if args.profile is not None:
         sys.stderr.write(pilot.PROFILE_NOTE + "\n")
-    result = pilot.apply(args.package, expected_sha256=args.sha256)
+    result = pilot.apply(
+        args.package, expected_sha256=args.sha256, force_replace=bool(args.force_replace)
+    )
     _C.emit(bool(args.json), result.to_dict(), result.render().rstrip("\n"))
     return int(result.exit_code)
 
@@ -2374,6 +3267,11 @@ def _register_pilot(sub: Any) -> None:
         "--sha256", required=True, metavar="DIGEST", help="the digest, received out of band"
     )
     p.add_argument("--profile", metavar="NAME", help="ignored since 0.7.0")
+    p.add_argument(
+        "--force-replace",
+        action="store_true",
+        help="replace an installed copy that was edited since the last apply (the snapshot keeps the edit)",
+    )
     _leaf(
         inner,
         "health",

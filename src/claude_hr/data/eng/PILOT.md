@@ -67,16 +67,36 @@ Building the same commit twice gives the same digest.
 
 ## What it leaves alone
 
-`pilot.py` never writes `config.toml`, Claude Code's settings, memory or projects, and never runs or changes the
-`claudehr-omni` launcher: it only hashes it, and `health` fails if the hash changed since the snapshot. The installer and
-`claude-hr-ctl setup` do what they always do.
+`pilot.py` itself never writes `config.toml`, Claude Code's settings, memory or projects, and never runs or changes the
+`claudehr-omni` launcher: it only hashes it, and `health` fails if the hash changed since the snapshot. The installer it runs
+does what `claude-hr-ctl setup` always does, so `preview` lists under "apply re-applies" the managed `settings.json` keys, the
+CLAUDE.md block and the plugins of the Claude config folder, Headroom, the scheduled jobs (your own values stay) and `config.toml`
+(setup rewrites it, and the comments in it are lost, only when a lite Headroom footprint is chosen and not saved in it yet). A
+rollback does not undo any of these. `config.toml` is copied into the snapshot and never restored.
+
+## Health
+
+`health` checks, among other things, `routing`: against the newest snapshot (taken before the apply) the names, never the values, of the
+`settings.json` env keys that hold BASE_URL, GATEWAY, OMNI or PROXY, the hashes of `omni` files (other than the `claudehr-omni`
+launcher, which has its own item) in a few fixed folders only (the uv tool bin folder, `~/.local/bin`, `~/.claude-hr/bin` and the user
+systemd unit folders, never the rest of `PATH`; a file counts as gone or new only in a folder both runs looked in), and the names of
+user unit files with proxy or omni in them (a unit file is never read); and `installed copy`: every source file of this package must be present, unchanged and a
+regular file in `~/.claude-hr/repo` (a worker installed by an older package has no recorded list and passes with a note). A routing
+change you make on purpose after an apply turns `routing` red until the next apply; the item names what changed. `apply` over an
+installed copy that was edited since the last apply exits 2 (`installed-modified`), names the changed files and changes nothing;
+`apply ... --force-replace` goes on (the snapshot keeps your edit), and `preview` lists the edited files.
 
 ## Rollback
 
 `rollback` restores the newest snapshot: the repo folder with its `.git`, the previous tool reinstalled from it
 (`uv tool install --force --reinstall ~/.claude-hr/repo`). A rollback is code only: it leaves the plugins alone. `rollback --profile-only` (the old command that only removed the engineering plugin) is a no-op: it prints `nothing to do: --profile-only is ignored since 0.7.0`, takes no lock, touches no snapshot or journal and exits 0, so it can never roll the code back. Snapshots and
 interrupted journals written by 0.4 to 0.6 (which record a plugin profile) are still read and the profile part is ignored.
-Without a snapshot it refuses; repeating it is safe.
+Without a snapshot it refuses; repeating it is safe. A successful rollback ends with `left as it is (rollback restores the code only)`:
+the managed settings and CLAUDE.md block, the plugins the newer setup added (by name, when the snapshot recorded them), the Headroom
+version and the scheduled jobs. A later `claude-hr-ctl setup` or the update job applies the settings, the block and the plugins again. It
+prints the commands that undo them by hand: `claude plugin uninstall NAME --scope user`, `claude-hr-ctl headroom install --version
+VERSION` and `claude-hr-ctl schedule remove`; or, to remove everything claude-hr set up on this machine, `claude-hr-ctl uninstall` (the
+managed settings keys, the CLAUDE.md block, the MCP entry, the claude-hr plugins and the jobs; it stops Headroom, and your own settings stay).
 
 Caveat: claude-hr older than 0.4.0 refuses a `.claude/hr-verify.toml` that uses the recipe keys `kind`, `produces`, `paths`,
 `needs` or `expect_stdout` (it fails closed). After a rollback to such a version, remove those keys from the recipe of each
