@@ -16,7 +16,7 @@ Headroom 0.41.0) or taken from a cited source. Where neither holds, it says so.
                               ▼                      ┌──────────────────────────────────────────────┐
                            claude ──ANTHROPIC_BASE_URL──►  Headroom proxy  (one, shared, persistent)  │──► api.anthropic.com
                               │                      └──────────────────────────────────────────────┘
-                              └─ MCP: headroom (compress/retrieve/stats), serena     (registered once by setup)
+                              └─ MCP: headroom (compress/retrieve/stats); serena opt-in (registered once by setup)
 
  scheduled (systemd timer | launchd | Task Scheduler | cron):
    warm (login) · monitor (15 min) · update (daily) · maintain (weekly)
@@ -77,9 +77,9 @@ feature-flag fetching (removing `/skill-doctor`, plugin sync and other flagged f
 `claude.privacy = "strict"`.
 
 ### 8. Plugins
-Third-party plugins come only from Anthropic's catalog, where every external entry is pinned to a 40-character SHA, or
+Third-party plugins come only from Anthropic's catalog (external entries are pinned to a 40-character SHA; Anthropic's own follow its main branch), or
 from this repo (the single exception is `headroom-snip` from Headroom's own marketplace, installed when
-`headroom.install_plugins` is true). `plugins sync` treats a plugin as installed if the same *name* is installed from any marketplace (no
+`headroom.install_plugins` is true, which is no longer the default since 0.7.1). `plugins sync` treats a plugin as installed if the same *name* is installed from any marketplace (no
 duplicate skills) and never removes anything without `--prune`. Since 0.7.0 there is one list of eight plugins and no profile
 (`hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip`, `hr-engineering`, the pinned
 `ponytail`): 0.2.0 to 0.6.0 had eight profiles (`minimal` to `complete`) that differed by a few plugins each; the owner replaced them
@@ -93,7 +93,7 @@ missing (SECURITY.md, "Third-party plugin code"); because that is unattended cod
 install without `-y` and without adding a marketplace, and a plugin that needs a decision is reported as pending.
 The Vercel plugin (35 skills, 200+ MCP tools) is *suggested per project*, not installed globally. Headroom's own
 `headroom` hooks plugin is **not** installed: it spawns a Python process on every Bash/PowerShell tool call to
-ensure a `headroom init` deployment that claude-hr already manages. `headroom-snip` (live savings band) is.
+ensure a `headroom init` deployment that claude-hr already manages. `headroom-snip` (live savings band) is, when asked for.
 
 ### 9. CLAUDE.md
 Anthropic documents that longer files and conflicting rules reduce adherence, the files are re-sent every session and

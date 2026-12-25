@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.1 (2026-12-17)
+## 0.7.1 (2026-12-25)
 **A patch release that closes the gaps an audit of 0.7.0 found against the v9 plan: private plans can move to a new machine, a review or an approval can no longer be claimed without an observed cause, every delegated agent is counted and bounded, an urgent request opens its own work item, and the completion, handoff and GitHub states say what they know.** An enrolled engineering project becomes stricter in several places, and the managed `ask` rules grow: read "What changes for you" first. A machine that does not use the engineering workflow sees only the new `ask` rules and the migrate and pilot changes.
 
 **What changes for you**
@@ -48,10 +48,19 @@
 - `pilot health` has two new items. **`routing`** compares with the newest snapshot the names (never values) of `settings.json` env keys that hold BASE_URL, GATEWAY, OMNI or PROXY, the hashes of `omni` launcher files in a few fixed folders only (the uv tool bin folder, `~/.local/bin`, `~/.claude-hr/bin` and the user systemd unit folders, never the rest of `PATH`), and the names of user unit files named proxy or omni (never their content). **`installed copy`** requires every source file of the package to be present and unchanged in `~/.claude-hr/repo` (a worker installed by an older package passes with a note). `pilot apply` over an installed copy that was edited since the last apply exits 2 with `installed-modified` and changes nothing; **`--force-replace`** goes on (the snapshot keeps the edit), and `preview` lists the edited files.
 - **`preview` and `rollback` say what they touch.** `preview` says that apply re-applies the managed `settings.json` keys, the CLAUDE.md block, the plugins, Headroom, the scheduled jobs and `config.toml` (rewritten, with its comments lost, only when a lite Headroom footprint is chosen and not saved in it yet), which rollback does not undo. A successful `rollback` ends with `left as it is (rollback restores the code only)` and the commands that undo the rest by hand (`claude plugin uninstall`, `headroom install --version`, `schedule remove`, or `claude-hr-ctl uninstall` for everything); there is no `setup --skip` line, because a later setup or the update job applies the managed settings, the block and the plugins again.
 
+*Defaults, reviewed before the rollout to more machines*
+- **Repeated tool output is no longer replaced by a pointer.** Headroom's coding profile turned a second identical output into `[41L same as msg 2: ...]`, which the model cannot open (headroom issue 5064). The proxy now starts with `HEADROOM_DEDUPE=0`; a value you set in the environment that starts it wins. `doctor` says when a running proxy still has the old setting.
+- **Serena is off by default** (`headroom.code_memory = "none"`). On one busy PC it was called 2 times in 34,000 tool calls, its start exceeded Claude Code's 30 s limit on some days, and versions before 2.0.0 can run code from a repository you open (GHSA-pp6p-xvxf-8hhx). `claude-hr-ctl setup --only mcp` removes the entry claude-hr registered (never one you changed or added) and `doctor` warns until then; the daily update does not touch MCP servers. If you turn it on, a stored pin from before 2.0.0 is resolved again.
+- **`headroom-snip` is opt-in** (`headroom.install_plugins = false`): it is a Claude Code mod, code that runs unsandboxed with your permissions, from a repository that is not pinned to a commit. The other seven plugins still install by themselves, and the status line still shows the savings. A machine that has it keeps it: `claude plugin uninstall headroom-snip@headroom-marketplace`.
+- `doctor` warns when Ponytail is on and `node` is not on PATH (its hooks need it).
+
 *Documentation*
 - ENGINEERING section 12.1 maps every v8 skill, agent, hook, command and script to its v9 counterpart or to a recorded decision to drop it; `docs/decisions/` has records 0002 to 0006; `docs/QUALIFICATION.md` holds the per-release record from 0.5.0 to 0.7.1 and the live items nobody could check here.
 
 **Fixes**
+- The daily update no longer tries to update the plugins built into Claude Code (`...@builtin`) and no longer reports them as failed.
+- `usage` knows the prices of Opus 5.6, Sonnet 5.6 and Fable 5.2 (they were counted at the higher price of older models).
+- The proxy log is set aside when the proxy starts and the file is over 50 MB (it had no limit: 331 MB in ten weeks on a busy PC). A proxy that runs for months still writes one growing file.
 - The v8 test map in ENGINEERING no longer names tests that do not cover the v8 assertion (the exact sender, add-on pinning, duplicate IDs).
 - A skipped or neutral required check no longer counts as passed in the synchronized CI state (it did in 0.7.0).
 - Sentences that the new behaviour made false are corrected in README, OPERATIONS, SECURITY and ENGINEERING (the old claims that `migrate` does not carry `.claude/hr/`, that required checks are only linked, that release and deployment are set by hand, and the descriptions of the nudge, `lesson curate` and the pilot rollback).

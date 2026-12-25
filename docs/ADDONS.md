@@ -6,8 +6,8 @@ quality*, not popularity.
 ## Included (default)
 | Component | Why |
 |---|---|
-| **Headroom** `headroom-ai[all]` — proxy, SmartCrusher/CodeCompressor/Kompress, CCR, memory and output shaping (both off by default since 0.2.1), `learn`, MCP server, `headroom-snip` plugin | The requested core. All extras that matter for Claude Code are in `[all]`. Framework adapters (`langchain`, `agno`, `strands`, `bedrock`, `anyllm`, `autogen`), `vector` (needs a C++ toolchain), `memory-stack` (Qdrant + Neo4j), `voice-train`, `pytorch-mps` are **not** installed: they serve other stacks or add infrastructure. Add via `headroom.extras` |
-| **Serena** (via Headroom's registration, pinned with `headroom.serena_version`) | Symbol-level navigation; one stdio instance per session, started only when a session calls it |
+| **Headroom** `headroom-ai[all]` — proxy, SmartCrusher/CodeCompressor/Kompress, CCR, memory and output shaping (both off by default since 0.2.1), `learn`, MCP server; the `headroom-snip` plugin is opt-in since 0.7.1 (an unpinned mod, the same reason Ponytail 5.3+ is refused) | The requested core. Since Headroom 0.44 `[all]` leaves out `ml` (PyTorch) and `memory`. Framework adapters (`langchain`, `agno`, `strands`, `bedrock`, `anyllm`, `autogen`), `vector` (needs a C++ toolchain), `memory-stack` (Qdrant + Neo4j), `voice-train`, `pytorch-mps` are **not** installed: they serve other stacks or add infrastructure. Add via `headroom.extras` |
+| **Serena** (via Headroom's registration, pinned with `headroom.serena_version`) | **Off since 0.7.1** (`headroom.code_memory = "serena"` turns it on). Symbol-level navigation; Claude Code starts one instance with every session. Measured on one busy PC: 2 calls in 34,000 tool calls, start-ups over the 30 s MCP limit, `.serena/` written into the repositories it opens; versions before 2.0.0 can run code from a repository's `.serena/cache` (GHSA-pp6p-xvxf-8hhx) |
 | **Native statusLine** | Model, context %, cost, Headroom savings, 5-hour plan usage; no third-party package |
 | **Native usage ledger** (`usage`) | Replaces `ccusage` without an npm dependency; daily snapshot survives Claude's transcript pruning |
 | **Anthropic catalog plugins** | `claude-md-management`, `security-guidance`, `context7`. Measured and trimmed 2026-10-16 (see Admission rule). `superpowers`, `feature-dev`, `claude-security` and `skill-creator` were in the optional profiles `process`, `audit` and `full`; since 0.7.0 there are no profiles and claude-hr no longer installs them (below; for any of the four, `claude plugin install NAME@claude-plugins-official --scope user`) |
@@ -22,7 +22,7 @@ quality*, not popularity.
 | Component | Notes |
 |---|---|
 | **RTK** (rtk-ai/rtk, 83k★) | Filters Bash output via a hook. Independent benchmarks (JetBrains: +7.6% cost at low effort; Quesma: +1% / +17%; PointFive: −2.7%, not significant) found no reliable net saving, truncation can cause re-fetch loops, and `rtk init` can write its own `ANTHROPIC_BASE_URL`, which collides with Headroom. If you try it: answer **N** to its proxy prompt, set `RTK_TELEMETRY_DISABLED=1`, A/B it |
-| **Headroom `--code-graph`** | A per-project file watcher: it only works when the proxy runs from a project root, i.e. with `--hr-wrap` / `headroom.mode = "wrap"`. Serena covers semantic navigation in the default shared-proxy mode |
+| **Headroom `--code-graph`** | A per-project file watcher: it only works when the proxy runs from a project root, i.e. with `--hr-wrap` / `headroom.mode = "wrap"`. Serena (opt-in) covers semantic navigation in the default shared-proxy mode |
 | **CodeGraph** (colbymchenry/codegraph) | Alternative to Serena; vendor-run benchmarks only. Do not run both |
 | **ccstatusline** | Pretty, but its usage widgets call the Anthropic usage API with your credentials |
 | **LSP code-intelligence plugins** (Anthropic catalog) | Add the one for your main language: post-edit type errors improve first-try quality |
@@ -69,7 +69,7 @@ Most are one-liners in `~/.claude-hr/config.toml`, e.g.
 ```toml
 [headroom]
 extras = "all"               # or "proxy,code,ml,memory,mcp,vector" etc.
-code_memory = "none"         # disable Serena
+code_memory = "serena"       # turn Serena on (then: claude-hr-ctl setup --only mcp)
 ```
 then `claude-hr-ctl setup`. A plugin that the setup does not install (Superpowers, feature-dev, claude-security, skill-creator, a language-server plugin) is added by hand with `claude plugin install NAME@claude-plugins-official --scope user`; claude-hr then leaves it alone, unless you run `setup --prune` or `plugins sync --prune`, which remove every user-scope plugin outside the list.
 

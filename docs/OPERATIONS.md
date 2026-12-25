@@ -109,8 +109,8 @@ itself under a running session). The scheduled job counts 75 as success.
 With the `claude` shim installed (`claude-hr-ctl shim install`; run it again after upgrading to 0.3.0), `claude update` typed in a
 terminal means the same as `claude-hr update`; scripts, IDEs and CI that call `claude update` still get Claude Code's own updater.
 `update --check` cannot preview plugin updates (the update asks Claude Code for each plugin): it lists the installed versions.
-**Not updated by any command:** uv, git, Python, the Hugging Face model cache, other uv tools, the Serena pin (changes with a
-claude-hr release) and project-scope plugins.
+**Not updated by any command:** uv, git, Python, the Hugging Face model cache, other uv tools, the Serena pin (resolved once by `setup`; one from
+before 2.0.0 is resolved again by `setup --only mcp`) and project-scope plugins.
 Daily job: 03:17 local (`updates.at`). Log: `~/.claude-hr/logs/update.jsonl`. Pin instead of tracking:
 `claude-hr-ctl config set claude.pin 2.1.292` / `headroom.version 0.40.0`. Release channel for Claude: `claude.channel`
 (`auto` by default = your own `autoUpdatesChannel` from `~/.claude/settings.json`, else `stable`; `stable` ≈ a week behind `latest`; the updater never downgrades you off a newer build unless `--allow-downgrade`).
@@ -119,7 +119,7 @@ claude-hr itself updates to the newest `vX.Y.Z` tag (`self.update_ref`); cut a r
 **After a self-update:** the post steps (the daily `update` job and a full `claude-hr update`, not `--check` or `--only`) bring the machine in line with the new release, once per release. They re-apply the managed settings baseline and the CLAUDE.md block (reversible, ownership-tracked merges) and, since 0.7.0, add the plugins of the one list in `plugins.toml` that are missing (the next section). They never pass `-y`, never add a marketplace and never prune. Each step is re-applied only if `setup` recorded it in `state/applied-version.json` (`{settings, claude-md, plugins, config_dir, ts}`) for an older claude-hr version than the one that runs: a step you skipped with `--skip` or `--only` stays skipped (a later `setup --skip plugins` keeps an earlier `plugins` entry, so it does not switch the convergence off), and the step runs only when the job resolves the same Claude config directory that setup applied it to, because a scheduled job does not inherit the `CLAUDE_CONFIG_DIR` of your shell; otherwise it logs one `deferred` `baseline` row a day in `logs/update.jsonl` / `job-update.log`, and `doctor` says to run `claude-hr-ctl setup`. A machine set up before 0.2.0 has no per-step record yet, so run `claude-hr-ctl setup` once. `uninstall` removes `state/install.json` and the applied-version record.
 
 ### Plugins after an update (convergence, 0.7.0)
-The list in `src/claude_hr/data/plugins.toml` is the same on every machine: `hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip` (left out when `headroom.install_plugins` is false), `hr-engineering` and `ponytail`. Before 0.7.0 an unattended update never installed a plugin, so a plugin a release added waited for a person to run `plugins sync`. Now the baseline step also installs what is missing, under these rules:
+The list in `src/claude_hr/data/plugins.toml` is the same on every machine: `hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip` (only when `headroom.install_plugins` is true; off since 0.7.1), `hr-engineering` and `ponytail`. Before 0.7.0 an unattended update never installed a plugin, so a plugin a release added waited for a person to run `plugins sync`. Now the baseline step also installs what is missing, under these rules:
 - **What it runs.** For each plugin of the list that is not installed at user scope (by name, from any marketplace) it runs `claude plugin install <id> --scope user`, with no `-y`, stdin closed and a limit of 120 s per plugin, after refreshing the local `claude-hr` marketplace. Every one of these `claude plugin` calls runs with claude-hr's state folder (`~/.claude-hr/state`) as its working directory, so `claude-hr-ctl update` started inside a cloned repository does not make claude read that repository's `.claude/settings.json`; claude's own environment is passed on unchanged. Tested for real with Claude Code 2.1.347 on Windows (a throwaway config folder, stdin from `/dev/null`): all eight plugins install without `-y` and without a prompt, in 1.5 to 2.2 s each (adding the official marketplace took 13 s). Claude Code asks for `-y` only for a plugin installed by a command that its marketplace declares; none of the eight is, and for such a plugin claude refuses instead of asking.
 - **What it never does.** It never adds a marketplace (a plugin whose marketplace `setup` did not register is reported as `pending: marketplace X not registered, run setup`; a marketplace counts as pending only when a plugin of the list that is missing belongs to it, so one removed by hand whose plugins are all installed holds nothing up), never passes `-y`, never prunes and never uninstalls.
 - **When.** Only when the claude-hr version changed since `setup` recorded the `plugins` step, and only on a machine that has that record. A machine set up before 0.2.0, with `setup --skip plugins` or with `--only` steps that left out `plugins` has no record and is not touched: `doctor` says `the applied-version record has no plugins entry (set up before 0.7.0, or with --skip plugins/--only), so the daily update does not add them` when a plugin is missing. `claude-hr-ctl plugins sync` installs everything at once, and `claude-hr-ctl setup --only plugins` also records the step. Machines set up by 0.2.0 or later with the plugins step (every machine set up the normal way) converge at the first update to 0.7.0.
@@ -196,7 +196,7 @@ max_sessions = 4            # or "auto"
 memory_max_gb = 8           # per session tree; 0 disables hard caps
 low_priority = true         # below-normal CPU priority
 [headroom]
-footprint = "lite"          # skip ML/memory extras (≈ 600 MB less RAM, far smaller download)
+footprint = "lite"          # fewer extras (proxy, code, mcp): a smaller download and less RAM
 extra_proxy_args = []       # extra flags for `headroom proxy`, e.g. ["--lossless"]
 ```
 `headroom.extra_proxy_args` is passed to `headroom proxy` when claude-hr starts it, so a change applies the next time the proxy
@@ -494,7 +494,28 @@ reverted with Git. `claude-hr-ctl eng pilot ...` runs the same code but refuses 
 installer replaces it): use the standalone `pilot.py`.
 
 ## Moving to a new VM
-Run the installer; copy `~/.claude-hr/config.toml` if you have local overrides. Nothing else of claude-hr is machine-specific.
+**Before you install:** 4 GB of RAM at least (Claude Code's own minimum; 8 GB for parallel sessions), `git`, `curl`, `python3` and
+Node.js (Ponytail's hooks). Log in over SSH as the user who will run Claude, not through `su` or `sudo -i`, or scheduled jobs fall back to
+cron without linger and memory caps. One claude-hr user per machine: a second one would share the first one's proxy on port 8787.
+
+**Decide per machine** and write `~/.claude-hr/config.toml` before the installer runs. Do not copy the file of another machine whole: it
+carries that machine's version pins. The keys worth a decision:
+
+```toml
+[headroom]
+extra_proxy_args = ["--lossless"]           # never shorten tool output lossily; or enabled = false for no proxy at all
+[claude]
+channel = "latest"                          # "stable" can be weeks behind the newest models
+[claude.env]
+CLAUDE_HR_ENGINEERING__AUTO_ENROLL = "0"    # client machines: write no engineering files into any clone
+[monitor]
+alert_ntfy_url = ""                         # one alert channel, or nobody hears about a problem
+```
+
+**Then** run the installer, open a new login, start `claude-hr` and `/login` once, and check: `claude-hr-ctl doctor` exits 0, `claude-hr-ctl
+schedule status` lists the jobs, and after a reboot both still hold. Updates wait while a session or background agent runs, so a machine
+that is never idle never updates: look at `claude-hr-ctl status` weekly and give it an idle window.
+
 For a fleet, put shared overrides in `/etc/claude-hr/config.toml` (Windows `%ProgramData%\claude-hr\config.toml`).
 To bring your Claude text state (memory, your own agents, skills, rules, hooks, plans) along as well, use `migrate` (0.5.0):
 
