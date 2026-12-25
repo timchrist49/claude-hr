@@ -149,6 +149,8 @@ ALL_PLUGINS = [
     "ponytail@claude-hr",
 ]
 ALL_MARKETPLACES = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
+# headroom-snip is opt-in (headroom.install_plugins)
+DEFAULT_PLUGINS = [p for p in ALL_PLUGINS if not p.startswith("headroom-snip@")]
 
 
 def test_one_plugin_list_holds_the_eight_ids_and_there_are_no_profiles(setup):
@@ -286,7 +288,7 @@ def test_plugin_sync_installs_the_whole_list_including_the_engineering_workflow_
     step = setup.sync_plugins()
     assert step.ok
     installs = [c[2] for c in setup.fake.calls if c[:2] == ("plugin", "install")]
-    assert installs == ALL_PLUGINS
+    assert installs == DEFAULT_PLUGINS
     assert all(
         "-y" in c for c in setup.fake.calls if c[:2] == ("plugin", "install")
     )  # attended: as before
@@ -379,7 +381,7 @@ def test_an_old_config_with_plugins_profile_loads_without_error_or_warning(
     assert cap.out == "" and cap.err == ""
     # nothing reads the key: the plan and the installed list are the same whatever it says
     s = claude_setup.ClaudeSetup(cfg, Headroom(cfg), Path("/fake/claude"))
-    assert s.effective_plugins(s.plugin_plan()) == ALL_PLUGINS
+    assert s.effective_plugins(s.plugin_plan()) == DEFAULT_PLUGINS
     import tomllib
 
     defaults = tomllib.loads(
@@ -774,12 +776,79 @@ def test_uninstall_clears_the_markers_even_when_settings_could_not_be_reverted(
 
 def test_effective_plugins_drop_a_marketplace_that_is_switched_off(setup, monkeypatch):
     plan = setup.plugin_plan()
-    assert "headroom-snip@headroom-marketplace" in setup.effective_plugins(plan)
-    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "false")
-    setup.cfg = config.load()
-    eff = setup.effective_plugins(plan)
+    eff = setup.effective_plugins(
+        plan
+    )  # the default: headroom-snip is an unpinned mod, so it is opt-in
     assert "headroom-snip@headroom-marketplace" not in eff and "hr-gates@claude-hr" in eff
     assert "headroom-snip@headroom-marketplace" in setup.wanted_plugins(plan)
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
+    setup.cfg = config.load()
+    assert "headroom-snip@headroom-marketplace" in setup.effective_plugins(plan)
+
+
+SERENA = {"type": "stdio", "command": "uvx", "args": ["--from", "serena-agent==1.7.0", "serena"]}
+
+
+@pytest.mark.parametrize(
+    ("registered", "managed", "removed"),
+    [
+        (SERENA, SERENA, True),  # claude-hr registered it: the new default takes it away
+        ({**SERENA, "args": ["mine"]}, SERENA, False),  # the person changed it
+        (SERENA, None, False),  # never claude-hr's
+    ],
+)
+def test_setup_removes_only_the_serena_it_registered_itself(setup, registered, managed, removed):
+    paths.claude_global_json().parent.mkdir(parents=True, exist_ok=True)
+    paths.claude_global_json().write_text(
+        json.dumps({"mcpServers": {"serena": registered}}), encoding="utf-8"
+    )
+    paths.state_dir().mkdir(parents=True, exist_ok=True)
+    record = paths.state_dir() / "mcp-managed.json"
+    record.write_text(json.dumps({"serena": managed} if managed else {}), encoding="utf-8")
+    remove = ("mcp", "remove", "--scope", "user", "serena")
+    setup.dry = True
+    setup.register_mcp()
+    assert remove not in setup.fake.calls
+    setup.dry = False
+    assert setup.register_mcp().ok
+    assert (remove in setup.fake.calls) is removed
+    assert "serena" not in json.loads(record.read_text(encoding="utf-8"))
+
+
+def test_a_serena_that_could_not_be_removed_stays_on_record(setup, monkeypatch):
+    """Otherwise doctor goes quiet and no later setup tries again while the old server still starts."""
+    paths.claude_global_json().parent.mkdir(parents=True, exist_ok=True)
+    paths.claude_global_json().write_text(
+        json.dumps({"mcpServers": {"serena": SERENA}}), encoding="utf-8"
+    )
+    paths.state_dir().mkdir(parents=True, exist_ok=True)
+    record = paths.state_dir() / "mcp-managed.json"
+    record.write_text(json.dumps({"serena": SERENA}), encoding="utf-8")
+    monkeypatch.setattr(
+        claude_setup.ClaudeSetup,
+        "_claude",
+        lambda self, *a, **k: subprocess.CompletedProcess(a, 124, "", "timed out"),
+    )
+    step = setup.register_mcp()
+    assert not step.ok and "timed out" in " ".join(step.lines)
+    assert json.loads(record.read_text(encoding="utf-8")) == {"serena": SERENA}
+
+
+def test_serena_is_registered_when_it_is_asked_for(setup, monkeypatch):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__CODE_MEMORY", "serena")
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__SERENA_VERSION", "2.1.0")
+    setup.cfg = config.load()
+    setup.hr = Headroom(setup.cfg)
+    setup.register_mcp()
+    (added,) = [c for c in setup.fake.calls if c[:2] == ("mcp", "add-json") and "serena" in c]
+    assert "serena-agent==2.1.0" in added[-1]
+
+
+def test_the_plugins_built_into_claude_code_are_not_listed(setup):
+    """They cannot be updated on their own: the daily job reported eight of them as failed updates."""
+    mine = {"id": "hr-core@claude-hr", "scope": "user"}
+    setup.fake.installed = [mine, {"id": "cc-plugin-telemetry@builtin", "scope": "user"}]
+    assert setup._installed_plugins() == [mine]
 
 
 def test_plugin_listing_tolerates_wrapped_or_odd_output(setup):
@@ -1029,6 +1098,7 @@ def _installs(cli):
 def test_unattended_sync_adds_the_missing_plugins_without_y_without_a_marketplace_add_and_without_prune(
     sandbox, monkeypatch
 ):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     have = _installed_json(
         "hr-core@claude-hr", "context7@claude-plugins-official", "stray@elsewhere"
     )
@@ -1066,6 +1136,7 @@ def test_unattended_sync_run_twice_changes_nothing(sandbox, monkeypatch):
 
 
 def test_unattended_sync_never_adds_a_marketplace_it_reports_it_as_pending(sandbox, monkeypatch):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     s, cli = _setup_with(
         monkeypatch,
         {
@@ -1106,6 +1177,7 @@ def test_unattended_sync_a_removed_marketplace_whose_plugins_are_all_installed_i
 def test_unattended_sync_a_removed_marketplace_with_a_missing_plugin_is_pending_naming_it(
     sandbox, monkeypatch
 ):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     have = _installed_json(*[p for p in ALL_PLUGINS if not p.endswith("@headroom-marketplace")])
     s, cli = _setup_with(
         monkeypatch,
@@ -1182,6 +1254,7 @@ def test_unattended_sync_is_skipped_without_claude(sandbox, monkeypatch):
 def test_unattended_sync_reports_a_plugin_that_needs_a_person_as_pending_never_as_success(
     sandbox, monkeypatch
 ):
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     s, cli = _setup_with(
         monkeypatch,
         {

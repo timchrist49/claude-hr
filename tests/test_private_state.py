@@ -135,6 +135,20 @@ def test_proxy_log_is_owner_only_even_if_an_older_version_made_it_world_readable
     assert log.read_bytes() == b"oldline\n"  # appended, not truncated
 
 
+def test_a_large_proxy_log_is_set_aside_when_the_proxy_starts(sandbox, monkeypatch):
+    paths.ensure_dirs()
+    log = paths.logs_dir() / "headroom-proxy.log"
+    monkeypatch.setattr("claude_hr.headroom.LOG_ROTATE_BYTES", 10)
+    log.write_bytes(b"small")
+    with Headroom._open_log() as fh:
+        fh.write(b"-and-more")
+    assert log.read_bytes() == b"small-and-more"  # under the limit: appended
+    with Headroom._open_log() as fh:
+        fh.write(b"new")
+    assert log.read_bytes() == b"new"
+    assert log.with_suffix(".log.old").read_bytes() == b"small-and-more"
+
+
 @posix_only
 def test_proxy_log_is_not_opened_through_a_symlink(sandbox, tmp_path):
     paths.ensure_dirs()

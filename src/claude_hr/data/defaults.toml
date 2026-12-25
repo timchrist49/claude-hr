@@ -48,7 +48,7 @@ enabled = true
 mode = "persistent"
 version = ""                 # empty = latest release (subject to updates.cooldown_days); or pin e.g. "0.41.0"
 python = "3.13"              # interpreter of the isolated `uv tool` env
-extras = "all"               # pip extras of headroom-ai; "all" = proxy,code,ml,memory,relevance,image,mcp,...
+extras = "all"               # pip extras of headroom-ai; since Headroom 0.44 "all" no longer includes ml (PyTorch) and memory: "all,memory" if you turn memory on
 footprint = "auto"           # auto: machines with <8 GB RAM get a lite install (proxy,code,mcp)
 port = 8787
 host = "127.0.0.1"
@@ -57,9 +57,9 @@ proxy_mode = "cache"         # cache = preserve the provider prompt-cache prefix
 memory = false               # off: in proxy_mode "cache" Headroom's memory injects 5 tools (~2.5k tokens on EVERY request) and runs a lookup whose result is discarded; nothing was ever saved (measured). true = cross-session memory, one DB per project under ~/.claude-hr/headroom
 learn = false                # live traffic learning (implies memory). Off: use the scheduled batch `learn` report
 code_graph = true            # only effective in mode = "wrap" (it watches the launch directory)
-code_memory = "serena"       # "serena" | "none"
-code_memory_scope = "user"   # registered once at setup; Serena only starts when a session calls it
-serena_version = ""          # pin e.g. "2.0.0" to stop `uvx` pulling new releases unreviewed
+code_memory = "none"         # "none" | "serena" (symbol navigation MCP server). Off since 0.7.1: 2 calls in 34,000 tool calls measured, its start can exceed Claude Code's 30 s limit, and it writes .serena/ into the repositories it opens
+code_memory_scope = "user"   # registered once at setup (`claude-hr-ctl setup --only mcp` applies a change); Claude Code starts it with every session
+serena_version = ""          # pin e.g. "2.1.0"; empty = the release setup resolves once (never one before 2.0.0)
 mcp = true                   # register headroom_compress / headroom_retrieve / headroom_stats
 tool_search = "true"         # ENABLE_TOOL_SEARCH behind the proxy; without it every MCP tool schema is loaded eagerly
 one_m_context = false        # force the [1m] model selector (account must be eligible)
@@ -69,7 +69,7 @@ telemetry = false            # Headroom's anonymous beacon off
 update_check = false         # claude-hr's staged updater replaces Headroom's own daily check
 subscription_tracking = true # proxy polls your plan's usage windows (feeds the status line's 5h figure)
 offline_models = "auto"      # auto: offline once the model is cached (no HuggingFace round-trip at boot, saves ~10s)
-install_plugins = true       # headroom-snip (live savings band) from Headroom's marketplace
+install_plugins = false      # ONE plugin only, headroom-snip (a live savings band; the status line shows the savings anyway): every other plugin of the list installs whatever this says. Off since 0.7.1: it is a Claude Code mod (code that runs unsandboxed with your permissions) from a repository that is not pinned to a commit
 quiet_cli = true             # silence progress bars / banners / version nags in tool output
 start_wait_s = 90            # how long a launch waits for a cold proxy before failing open
 fail_open = true             # proxy unhealthy -> run plain `claude` (loudly) instead of failing

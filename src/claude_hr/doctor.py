@@ -789,6 +789,30 @@ def run(cfg: Config, cwd: Path, deep: bool = False) -> list[Check]:
                     )
                 )
 
+    # A Serena that claude-hr registered (one the person changed is theirs). The update job does not touch MCP servers.
+    serena = (reg.get("mcpServers") or {}).get("serena")
+    record = _read_user_json(paths.state_dir() / "mcp-managed.json", "mcp-managed.json", out)
+    if serena is not None and serena == record.get("serena"):
+        why = "a Serena before 2.0.0 can run code from a repository you open: GHSA-pp6p-xvxf-8hhx"
+        if cfg.get("headroom.code_memory") != "serena":
+            out.append(
+                Check(
+                    "serena MCP",
+                    WARN,
+                    f"still registered from an earlier claude-hr, now off by default ({why})",
+                    "claude-hr-ctl setup --only mcp   (to keep it: claude-hr-ctl config set headroom.code_memory serena)",
+                )
+            )
+        elif serena != hr.serena_spec():
+            out.append(
+                Check(
+                    "serena MCP",
+                    WARN,
+                    f"registered with another version than the settings ask for ({why})",
+                    "claude-hr-ctl setup --only mcp",
+                )
+            )
+
     # ---- config drift ---------------------------------------------------------------------
     out.append(_managed_settings_check(cfg, hr, claude))
     md = paths.claude_user_md()
@@ -818,6 +842,19 @@ def run(cfg: Config, cwd: Path, deep: bool = False) -> list[Check]:
         setup = ClaudeSetup(cfg, hr, claude)
         # the one `claude plugin list` call: the footprint check below reuses its answer
         listing = setup._installed_plugins()
+        if any(p["id"].startswith("headroom-snip@") for p in listing) and not cfg.flag(
+            "headroom.install_plugins", False
+        ):
+            out.append(
+                Check(
+                    "headroom-snip",
+                    INFO,
+                    "installed by an earlier claude-hr, opt-in since 0.7.1 (unsandboxed code from an unpinned repository, still "
+                    "updated daily)",
+                    "claude plugin uninstall headroom-snip@headroom-marketplace   (to keep it: claude-hr-ctl config set "
+                    "headroom.install_plugins true)",
+                )
+            )
         installed = {p["id"].split("@")[0] for p in listing if p.get("scope") == "user"}
         plan = setup.plugin_plan()
         try:
@@ -840,6 +877,19 @@ def run(cfg: Config, cwd: Path, deep: bool = False) -> list[Check]:
                 "so the daily update does not add them"
             )
         out.append(Check("plugins", OK if not missing else WARN, detail, fix))
+        pony = [
+            p["id"] for p in listing if p["id"].startswith("ponytail@") and p.get("enabled", True)
+        ]
+        if pony and not shutil.which("node"):
+            out.append(
+                Check(
+                    "node",
+                    WARN,
+                    "not on PATH: the hooks of the Ponytail plugin need it (without it every prompt shows a hook error and "
+                    "the plugin does nothing)",
+                    f"install Node.js, or: claude plugin disable {pony[0]}",
+                )
+            )
         fp_check = _footprint_check(cfg, listing)
         if fp_check:
             out.append(fp_check)

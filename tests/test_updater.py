@@ -907,6 +907,7 @@ def upgraded_machine(sandbox, monkeypatch):
 @pytest.fixture
 def upgraded_full_machine(sandbox, monkeypatch):
     """A machine on which `setup` applied settings, claude-md and plugins (every plugin of the list installed)."""
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     u = _machine(sandbox, monkeypatch, ["settings", "claude-md", "plugins"])
     assert [p["id"] for p in u.cli.installed] == ALL_PLUGINS
     return u
