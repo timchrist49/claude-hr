@@ -158,25 +158,26 @@ def has_transcripts(root: Path | None = None) -> bool:
 # token ledger
 # ---------------------------------------------------------------------------------------------
 # USD per million tokens: (input, output, cache write for the 5-minute TTL, cache read). List prices of the Anthropic
-# API (as of 2026-10), to ESTIMATE what the same traffic would cost there: a subscription is not billed per token.
+# API (as of 2026-12), to ESTIMATE what the same traffic would cost there: a subscription is not billed per token.
 # One flat price per model family: tiered (long-context) and batch prices are not modelled, and the report says so.
 # Fast mode is: a message whose usage block says speed "fast" on a model that has it costs twice the price in every
 # class (Opus 5.5 $8/$40 against $4/$20; the caching multipliers stack on the fast price). Cache hits cost 0.05x the
-# input price on Opus 5.5 and Sonnet 5.5, 0.1x on the others. The first row whose marker is in the model id wins; a
+# input price on Opus and Sonnet 5.5 and 5.6, 0.025x on Fable 5.1 and 5.2, 0.1x on the others. The first row whose marker is in the model id wins; a
 # model with no row is left out of every cost, counted, and shown as n/a.
 _PRICES: tuple[tuple[tuple[str, ...], tuple[float, float, float, float]], ...] = (
+    (("fable-5-2", "mythos-5-2"), (8.0, 40.0, 10.0, 0.20)),
     (("fable-5-1", "mythos-5-1"), (10.0, 50.0, 12.5, 0.25)),
     (("fable-5", "mythos-5"), (10.0, 50.0, 12.5, 1.0)),
-    (("opus-5-5",), (4.0, 20.0, 5.0, 0.20)),
+    (("opus-5-6", "opus-5-5"), (4.0, 20.0, 5.0, 0.20)),
     (("opus-5", "opus-4-8", "opus-4-7", "opus-4-6"), (5.0, 25.0, 6.25, 0.50)),
-    (("sonnet-5-5",), (2.0, 10.0, 2.5, 0.10)),
+    (("sonnet-5-6", "sonnet-5-5"), (2.0, 10.0, 2.5, 0.10)),
     (("sonnet-5",), (2.0, 10.0, 2.5, 0.20)),
     (("sonnet-4-6",), (3.0, 15.0, 3.75, 0.30)),
     (("haiku-5",), (0.10, 0.50, 0.125, 0.01)),
     (("haiku-4-5",), (1.0, 5.0, 1.25, 0.10)),
 )
 # the models that have fast mode ("opus-5" also matches Opus 5.5)
-_FAST_MODE = ("opus-5", "opus-4-8")
+_FAST_MODE = ("opus-5", "opus-4-8", "fable-5-2", "mythos-5-2")
 
 
 def _int(v: object) -> int:

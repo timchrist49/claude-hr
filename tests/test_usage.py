@@ -271,6 +271,12 @@ def test_the_cost_estimate_uses_api_list_prices():
     assert usage.estimate_cost("claude-sonnet-5", u) == pytest.approx(2.0 + 10.0 + 2.5 + 0.2)
     assert usage.estimate_cost("claude-opus-5-5", u) == pytest.approx(4.0 + 20.0 + 5.0 + 0.2)
     assert usage.estimate_cost("claude-haiku-5-5", u) == pytest.approx(0.1 + 0.5 + 0.125 + 0.01)
+    # a newer model must not fall through to the row of its family's first release
+    assert usage.estimate_cost("claude-opus-5-6", u) == pytest.approx(4.0 + 20.0 + 5.0 + 0.2)
+    assert usage.estimate_cost("claude-sonnet-5-6", u) == pytest.approx(2.0 + 10.0 + 2.5 + 0.1)
+    assert usage.estimate_cost("claude-fable-5-2", u) == pytest.approx(8.0 + 40.0 + 10.0 + 0.2)
+    assert usage.estimate_cost("claude-fable-5-1", u) == pytest.approx(10.0 + 50.0 + 12.5 + 0.25)
+    assert usage.estimate_cost("claude-fable-5-2", {**u, "speed": "fast"}) == pytest.approx(116.4)
     one_hour = {
         "cache_creation_input_tokens": 1_000_000,
         "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000},
