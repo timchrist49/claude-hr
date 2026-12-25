@@ -728,7 +728,7 @@ class Headroom:
 
     def serena_spec(self) -> dict:
         pin = self.serena_pin()
-        src = f"serena-agent=={pin}" if pin else "serena-agent"
+        src = f"serena-agent=={pin}" if pin else "serena-agent>=2.0.0"  # never a cached older one
         return {
             "type": "stdio",
             "command": "uvx",
