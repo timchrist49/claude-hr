@@ -40,6 +40,7 @@ def _loose_install():
         paths.logs_dir(),
         paths.backups_dir(),
         paths.cache_dir(),
+        paths.hr_home() / "headroom",
     ):
         d.mkdir(parents=True, exist_ok=True)
         d.chmod(0o775)  # what an install from a release that predates owner-only folders looks like
@@ -66,6 +67,7 @@ def test_any_ctl_command_tightens_an_upgraded_install(sandbox):
         paths.logs_dir(),
         paths.backups_dir(),
         paths.cache_dir(),
+        paths.hr_home() / "headroom",
     ):
         assert mode(d) == 0o700, d
 

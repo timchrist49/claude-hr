@@ -59,6 +59,7 @@
 
 **Fixes**
 - The daily update no longer tries to update the plugins built into Claude Code (`...@builtin`) and no longer reports them as failed.
+- Headroom's data folder (plaintext copies of tool output) is made owner-only on Linux and macOS; a new machine used to show a `doctor` warning about it.
 - `usage` knows the prices of Opus 5.6, Sonnet 5.6 and Fable 5.2 (they were counted at the higher price of older models).
 - The proxy log is set aside when the proxy starts and the file is over 50 MB (it had no limit: 331 MB in ten weeks on a busy PC). A proxy that runs for months still writes one growing file.
 - The v8 test map in ENGINEERING no longer names tests that do not cover the v8 assertion (the exact sender, add-on pinning, duplicate IDs).
