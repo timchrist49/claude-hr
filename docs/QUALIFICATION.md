@@ -14,11 +14,11 @@ file, and it is only as complete as the table below.
 | 0.5.2 | 2026-12-15 | #18 (3e0716e) merge aca5280 | `v0.5.2` (annotated), aca5280 | 4 | 7 of 7 jobs | not recorded | 25a52ccd |
 | 0.6.0 | 2026-12-15 | #19 (0c99380) merge 663fe6a | `v0.6.0` (annotated), 663fe6a | 6 | 7 of 7 jobs | not recorded | 7a2d8510 |
 | 0.7.0 | 2026-12-16 | #20 (8edeaaa) merge 76f8a6f | `v0.7.0` (annotated), 76f8a6f | 4 | 7 of 7 jobs | Windows, full suite: 6129 passed, 87 skipped. WSL: 5941 passed, 3 failed (WSL only: 2 are identical on 0.6.0, 1 is a timing flake) | 9b251f5e |
-| 0.7.1 | pending release | pending release | pending release | pending release | pending release | On the frozen code head b1d4aee, Windows, full suite: 7656 passed, 112 skipped, 0 failed (2 h 25 min). WSL, same head: 7498 passed, 268 skipped, 2 failed (WSL only: the same 2 tests fail on 0.7.0). Commits after that head (documentation, three small security-review fixes, CI and test-helper fixes): the files they touch were run again (448 passed on the five affected files) and CI runs the whole suite on each push. The changes made before the rollout (2026-12-25: safer defaults, prices, log rotation) had their own full Windows run: 7673 passed, 112 skipped, 0 failed (50 min, 8 workers); the small fixes after its review were covered by the four files they touch (291 passed) | pending release |
+| 0.7.1 | 2026-12-26 | #21 (0d1ec47) merge f86559b | `v0.7.1` (annotated), f86559b | 111 | 8 of 8 jobs, on the pull request and on the merge commit (there the two macOS jobs found no free runner at first and passed on the rerun) | On the frozen code head b1d4aee, Windows, full suite: 7656 passed, 112 skipped, 0 failed (2 h 25 min). WSL, same head: 7498 passed, 268 skipped, 2 failed (WSL only: the same 2 tests fail on 0.7.0). Commits after that head (documentation, three small security-review fixes, CI and test-helper fixes): the files they touch were run again (448 passed on the five affected files) and CI runs the whole suite on each push. The changes made before the rollout (2026-12-25: safer defaults, prices, log rotation) had their own full Windows run: 7673 passed, 112 skipped, 0 failed (50 min, 8 workers); the small fixes after its review were covered by the four files they touch (291 passed). After the tag, the public installer in a clean Linux home (WSL, no scheduled jobs, no login): exit 0 in 163 s, 7 of 7 plugins, Headroom 0.46.0 healthy, `doctor` exit 0 | ad3e1574 (built from the tag, not applied to a VM yet) |
 
 How to read it.
 - **Commits** are `git rev-list --count PREVIOUS_TAG..TAG`, merge commits included.
-- **CI** is the result of the seven jobs of the workflow at the head of each pull request, read from GitHub on 2026-12-17
+- **CI** is the result of the seven jobs of the workflow at the head of each pull request, read from GitHub on 2026-12-17 (0.7.1: 2026-12-26)
   (`gh pr view N --json statusCheckRollup`): `unit` on Ubuntu, Windows and macOS with Python 3.11 and 3.13, and `linux-e2e`
   (the fresh-VM test in Docker). The tag points at the merge commit of the last pull request of the release. From 0.7.1 the
   workflow has an eighth job, `pilot-e2e`, which builds the pilot package and installs it into a sandbox with the real
@@ -40,8 +40,7 @@ The release is built on branch `release/0.7.1`: seven work packages (migrate and
 lessons, completion and handoff, GitHub delivery, interruptions and sessions, pilot and CI proof) merged one by one, each after its
 builder ran the test files of its area green (most also showed, by undoing the fix in a copy, that the new tests fail without it). The
 full suite on the merged branch is in the row above (Windows and WSL, on the frozen code head). The pull request, the eight CI jobs,
-the tag and the digest of the pilot package are `pending release`: those cells are filled when the release is made, from the
-commands in the next section.
+the tag and the digest of the pilot package were filled in after the tag, from the commands in the next section.
 
 ## Commands that make a row
 
