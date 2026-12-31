@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -47,6 +48,62 @@ def test_split_hr_flags_only_strips_hr_switches():
     )
     assert opts == {"verbose": True, "wait": 5.0, "dry-run": True}
     assert rest == ["agents", "--dangerously-skip-permissions"]
+
+
+def _sign_in(monkeypatch, folder, name, kind="user_oauth", signed_in=True):
+    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(folder))
+    for sub in ("configs", "credentials"):
+        (folder / sub).mkdir(parents=True, exist_ok=True)
+    doc = json.dumps({"authentication": {"type": kind}})
+    (folder / "configs" / f"{name}.json").write_text(doc, encoding="utf-8")
+    if signed_in:
+        (folder / "credentials" / f"{name}.json").write_text("{}", encoding="utf-8")
+
+
+def test_hr_account_picks_a_sign_in_for_this_launch_only(sandbox, tmp_path, monkeypatch, capsys):
+    _sign_in(monkeypatch, tmp_path / "ant", "redteam")
+    _sign_in(monkeypatch, tmp_path / "ant", "soc", kind="oidc_federation", signed_in=False)
+    monkeypatch.setattr(launcher.procutil, "find_claude", lambda *_a, **_k: Path("claude"))
+    monkeypatch.setattr(launcher, "_cli_shape", lambda _real: None)
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "before")  # so monkeypatch puts the environment back
+    monkeypatch.setenv("CLAUDE_HR_HEADROOM__ENABLED", "false")
+    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.setenv(key, "not-a-real-one")
+    monkeypatch.delenv("CLAUDE_HR_SESSION", raising=False)
+
+    assert launcher.main(["--hr-account", "redteam", "--hr-dry-run", "hello"]) == 0
+    assert os.environ["ANTHROPIC_PROFILE"] == "redteam"
+    assert not {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & set(
+        os.environ
+    )
+    assert "redteam" in capsys.readouterr().err
+    assert launcher.main(["--hr-account=soc", "--hr-dry-run", "hello"]) == 0
+    assert os.environ["ANTHROPIC_PROFILE"] == "soc"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--hr-account"],
+        ["--hr-account="],
+        ["--hr-account", "--resume"],
+        ["--hr-account", "../x"],
+        ["--hr-account", "missing", "hello"],
+        ["--hr-account", "signed-out", "hello"],
+        ["--hr-account", "x", "agents"],
+        ["--hr-account", "x", "--bg", "do it"],
+    ],
+)
+def test_hr_account_never_starts_on_another_account_instead(sandbox, tmp_path, monkeypatch, argv):
+    _sign_in(monkeypatch, tmp_path / "ant", "x")
+    _sign_in(monkeypatch, tmp_path / "ant", "signed-out", signed_in=False)
+    monkeypatch.setattr(launcher.procutil, "find_claude", lambda *_a, **_k: Path("claude"))
+    monkeypatch.setattr(launcher, "_cli_shape", lambda _real: None)
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "before")
+    monkeypatch.delenv("CLAUDE_HR_SESSION", raising=False)
+    monkeypatch.setattr(launcher.os, "execve", lambda *_a: pytest.fail("started"))
+    monkeypatch.setattr(launcher, "_run_windows", lambda *_a, **_k: pytest.fail("started"))
+    assert launcher.main(argv) == 2
 
 
 def test_double_dash_passes_everything_after_to_claude():

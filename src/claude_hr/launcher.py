@@ -11,6 +11,7 @@ claude-hr-only switches (stripped before Claude sees the args):
     --hr-force       ignore the RAM / session limits    --hr-no-limits no admission/limits
     --hr-dry-run     print the plan and exit            --hr-verbose   explain decisions on stderr
     --hr-wait N      seconds to wait for a cold proxy   --hr-shim  (set by the `claude` shim script: "I was called claude")
+    --hr-account N   run this session on the sign-in `ant auth login --profile N` stored, not on your usual login
 Management lives in `claude-hr ctl ...` (same as the `claude-hr-ctl` command). `claude-hr update` updates the whole setup (same
 as `claude-hr-ctl update`); `claude-hr update --claude-only` is Claude Code's own `claude update`. Under the shim's name,
 `claude update` is the whole-setup update only for a person at a terminal and outside a claude-hr session: a script, an IDE, CI
@@ -113,6 +114,10 @@ def _split_hr_flags(argv: list[str]) -> tuple[dict, list[str]]:
                         pass  # ignore a malformed value rather than crash before claude starts
                     i += 2
                     continue
+            elif name == "account" and i + 1 < len(argv):
+                opts["account"] = argv[i + 1]
+                i += 2
+                continue
             elif "=" in name:
                 k, _, v = name.partition("=")
                 opts[k] = v
@@ -123,6 +128,41 @@ def _split_hr_flags(argv: list[str]) -> tuple[dict, list[str]]:
         rest.append(a)
         i += 1
     return opts, rest
+
+
+def _use_account(name: object) -> bool:
+    """`--hr-account NAME`: this launch signs in with the profile `ant auth login --profile NAME` stored. Claude Code reads
+    ANTHROPIC_PROFILE itself; a key or token in the environment would win over it, so those are taken out of this launch.
+    A missing or signed-out profile makes Claude Code use the usual login without a word, so that is checked first."""
+    import json
+    import re
+
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}", name):
+        _say("--hr-account needs a name (letters, digits, . _ -): claude-hr --hr-account NAME")
+        return False
+    base = os.environ.get("ANTHROPIC_CONFIG_DIR") or (
+        os.path.join(os.environ.get("APPDATA", ""), "Anthropic")
+        if paths.IS_WINDOWS
+        else str(paths.home() / ".config" / "anthropic")
+    )
+    try:
+        with open(os.path.join(base, "configs", f"{name}.json"), encoding="utf-8") as f:
+            sign_in = json.load(f)["authentication"]["type"]
+        ready = sign_in != "user_oauth" or os.path.isfile(
+            os.path.join(base, "credentials", f"{name}.json")
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        ready = False
+    if not ready:
+        _say(
+            f"no signed-in account named {name!r} on this machine. Create it once with: ant auth login --profile {name}"
+        )
+        return False
+    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        os.environ.pop(key, None)
+    os.environ["ANTHROPIC_PROFILE"] = name
+    _say(f"this session signs in as {name!r}; /status shows the account in use")
+    return True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -259,6 +299,7 @@ def _logged_in(env: dict[str, str]) -> bool:
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_PROFILE",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
@@ -507,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
         return ctl.main(argv[1:])
 
     opts, args = _split_hr_flags(argv)
+    if "account" in opts and not _use_account(opts["account"]):
+        return 2  # asked for by name: never start on another account instead
 
     upd = _update_at(args)
     if upd is not None:
@@ -561,6 +604,11 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
     kind = classify(args, shape)
+    if "account" in opts and kind in {"agents", "daemon"}:
+        _say(
+            "--hr-account works for a session you start yourself: background sessions share one service and its login"
+        )
+        return 2
 
     if kind == "passthrough" and not opts.get("dry-run") and not verbose:
         # Fast path (mcp / plugin / --version / ...): no routing, limits or session accounting needed.
