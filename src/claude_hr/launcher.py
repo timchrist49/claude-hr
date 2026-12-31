@@ -130,6 +130,46 @@ def _split_hr_flags(argv: list[str]) -> tuple[dict, list[str]]:
     return opts, rest
 
 
+# What Claude Code uses before the sign-in profile ANTHROPIC_PROFILE names (its authentication docs, checked with 2.1.358).
+_STRONGER_LOGINS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+)
+
+
+def _stored_login_in_the_way() -> str:
+    """A login kept in a file that would win over the named account ("" when there is none): the place, never the value.
+    The settings of the folder count too: with -p Claude Code applies a repository's `env` before anybody trusted it."""
+    from .jsonio import read_json
+
+    try:
+        if (read_json(paths.claude_global_json(), {}) or {}).get("primaryApiKey"):
+            return "an API key that /login saved (run /logout first)"
+        here = Path.cwd()
+        files = [paths.claude_settings()] + [
+            folder / ".claude" / name
+            for folder in (here, *here.parents)
+            for name in ("settings.json", "settings.local.json")
+        ]
+        for path in files:
+            doc = read_json(path, {}) or {}
+            if doc.get("apiKeyHelper"):
+                return f"apiKeyHelper in {path}"
+            for key in (*_STRONGER_LOGINS, "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR"):
+                if (doc.get("env") or {}).get(key):
+                    return f"env.{key} in {path}"
+    except (OSError, ValueError, AttributeError) as exc:
+        return f"a settings file that cannot be read ({type(exc).__name__})"
+    return ""
+
+
 def _use_account(name: object) -> bool:
     """`--hr-account NAME`: this launch signs in with the profile `ant auth login --profile NAME` stored. Claude Code reads
     ANTHROPIC_PROFILE itself; a key or token in the environment would win over it, so those are taken out of this launch.
@@ -158,10 +198,23 @@ def _use_account(name: object) -> bool:
             f"no signed-in account named {name!r} on this machine. Create it once with: ant auth login --profile {name}"
         )
         return False
-    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+    other = _stored_login_in_the_way()
+    if other:
+        _say(f"not starting: Claude Code would use {other} instead of the account {name!r}")
+        return False
+    for key in _STRONGER_LOGINS:
         os.environ.pop(key, None)
     os.environ["ANTHROPIC_PROFILE"] = name
     _say(f"this session signs in as {name!r}; /status shows the account in use")
+    return True
+
+
+def _account_in_background(opts: dict, kind: str) -> bool:
+    if "account" not in opts or kind not in {"agents", "daemon"}:
+        return False
+    _say(
+        "--hr-account is for a session you start yourself: background sessions share one service and its login"
+    )
     return True
 
 
@@ -579,6 +632,10 @@ def main(argv: list[str] | None = None) -> int:
         if real is None:
             _say("Claude Code was not found.")
             return 127
+        if "account" in opts and _account_in_background(
+            opts, classify(args, _best_effort(_cli_shape, real))
+        ):
+            return 2
         if paths.IS_WINDOWS:
             import subprocess
 
@@ -604,10 +661,7 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
     kind = classify(args, shape)
-    if "account" in opts and kind in {"agents", "daemon"}:
-        _say(
-            "--hr-account works for a session you start yourself: background sessions share one service and its login"
-        )
+    if _account_in_background(opts, kind):
         return 2
 
     if kind == "passthrough" and not opts.get("dry-run") and not verbose:
