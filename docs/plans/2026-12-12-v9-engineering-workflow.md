@@ -151,14 +151,14 @@ any VM rollout are not.
   guard, a tested claude.default_flags, docs) each passed every CI job, by name. 0.5.2 (pull request 18, tag v0.5.2), 0.6.0 (pull
   request 19, tag v0.6.0) and 0.7.0 (pull request 20, tag v0.7.0) are released too; the facts of each release are in
   [docs/QUALIFICATION.md](../QUALIFICATION.md). Release 0.7.1 (the audit fixes, decision records 0002 to 0006 and the v8-to-v9 map)
-  is built on `release/0.7.1` and not yet merged or tagged.
+  is merged (pull request 21) and tagged `v0.7.1`.
 - Still open: L1 to L7 (a live worker; not verifiable on this PC); S5, T1, P1, P2, P3, F1 and F2 name evidence that is reported out of
   band by design (suite counts, the package digest, the sandbox transcripts) and is recorded in no tracked file, so their rows were not
   closed in this refresh; the Headroom start-up stall (a new Headroom release does not become ready within the 150 s wait on some
   nights; the cause is unknown and the wait was not changed).
 
 ## Next action
-Release 0.7.1 is built and reviewed; next is CI and the owner's go to merge and tag (work item R071). Then: L1 to L7 need a live worker
+Release 0.7.1 is out (tag v0.7.1); next is the first new VM, checked with a reboot and a signed-in session. Then: L1 to L7 need a live worker
 (what each needs is in [docs/QUALIFICATION.md](../QUALIFICATION.md)); each release reaches a worker only through a new pilot package
 (workers do not follow tags); the Headroom start-up stall has no known cause (since 0.5.1 the update report names the stage that failed).
 
