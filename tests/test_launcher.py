@@ -63,7 +63,7 @@ def _sign_in(monkeypatch, folder, name, kind="user_oauth", signed_in=True):
 def test_hr_account_picks_a_sign_in_for_this_launch_only(sandbox, tmp_path, monkeypatch, capsys):
     _sign_in(monkeypatch, tmp_path / "ant", "redteam")
     _sign_in(monkeypatch, tmp_path / "ant", "soc", kind="oidc_federation", signed_in=False)
-    monkeypatch.setattr(launcher.procutil, "find_claude", lambda *_a, **_k: Path("claude"))
+    _fake_claude(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "_cli_shape", lambda _real: None)
     monkeypatch.setenv("ANTHROPIC_PROFILE", "before")  # so monkeypatch puts the environment back
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__ENABLED", "false")
@@ -106,7 +106,7 @@ def test_hr_account_picks_a_sign_in_for_this_launch_only(sandbox, tmp_path, monk
 def test_hr_account_never_starts_on_another_account_instead(sandbox, tmp_path, monkeypatch, argv):
     _sign_in(monkeypatch, tmp_path / "ant", "x")
     _sign_in(monkeypatch, tmp_path / "ant", "signed-out", signed_in=False)
-    monkeypatch.setattr(launcher.procutil, "find_claude", lambda *_a, **_k: Path("claude"))
+    _fake_claude(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "_cli_shape", lambda _real: None)
     monkeypatch.setenv("ANTHROPIC_PROFILE", "before")
     monkeypatch.delenv("CLAUDE_HR_SESSION", raising=False)
@@ -122,7 +122,7 @@ def test_hr_account_is_refused_in_the_background_inside_a_session_too(
     sandbox, tmp_path, monkeypatch, argv
 ):
     _sign_in(monkeypatch, tmp_path / "ant", "x")
-    monkeypatch.setattr(launcher.procutil, "find_claude", lambda *_a, **_k: Path("claude"))
+    _fake_claude(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "_cli_shape", lambda _real: None)
     monkeypatch.setenv("ANTHROPIC_PROFILE", "before")
     monkeypatch.setenv("CLAUDE_HR_SESSION", "1")
