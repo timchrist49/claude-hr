@@ -15,7 +15,7 @@ claude-hr-ctl doctor --deep     # also measures ~/.claude size (time-boxed)
 | Reinstall while sessions are open (Windows) | blocked on purpose: replacing the tool env under a running launcher breaks it. Close sessions, or `$env:CLAUDE_HR_FORCE_INSTALL=1` |
 | Run without Headroom routing | use `claude` (claude-hr never edits its binary; only the optional `shim` shadows it: `claude-hr-ctl shim remove`). Plain `claude` still reads the managed `settings.json`, the CLAUDE.md block, the plugins and the MCP servers: only the Headroom routing is skipped. To remove those too, run `claude-hr-ctl uninstall`. |
 | Stop scheduled jobs | `claude-hr-ctl schedule remove` |
-| Undo all managed config | `claude-hr-ctl uninstall` (removes the four plugins of the `claude-hr` marketplace, `hr-core`, `hr-gates`, `hr-engineering` and `ponytail`, and that marketplace; plugins from other marketplaces, your own settings and CLAUDE.md content stay; an unparsable `settings.json` or `~/.claude.json` is reported and that step skipped, everything else still runs, the exit status is 1 and the output says the uninstall is INCOMPLETE; with `--purge` the claude-hr home is kept in that case because it holds the ownership record: fix the file and run it again) |
+| Undo all managed config | `claude-hr-ctl uninstall` (removes the five plugins of the `claude-hr` marketplace, `hr-core`, `hr-gates`, `hr-engineering`, `hr-return` and `ponytail`, and that marketplace; plugins from other marketplaces, your own settings and CLAUDE.md content stay; an unparsable `settings.json` or `~/.claude.json` is reported and that step skipped, everything else still runs, the exit status is 1 and the output says the uninstall is INCOMPLETE; with `--purge` the claude-hr home is kept in that case because it holds the ownership record: fix the file and run it again) |
 | Also delete Headroom and `~/.claude-hr` | `claude-hr-ctl uninstall --purge` |
 
 ## The development loop (`hr-gates`, `verify`, `audit`, `init-repo`, `footprint`)
@@ -271,6 +271,37 @@ claude-hr-ctl config set claude.default_flags '[]' # none again
 - **They apply to headless runs too**, so a script or a scheduled job that calls `claude-hr -p` pays for them: `--effort ultracode` there lets Claude plan a multi-agent workflow for each substantial task, which can cost much more than a plain run. If you want it only in the sessions you type, start those with `claude-hr --effort ultracode` and leave the default empty.
 - **Quote it exactly as above.** Windows PowerShell 5.1 strips the double quotes of `'["--effort","ultracode"]'`, so the stored value is a plain string and not a list, and the launch breaks (`config get` then prints a quoted string instead of a list). The spelling above (TOML single quotes inside double quotes) gives the same list in bash, Windows PowerShell 5.1 and PowerShell 7.
 - `config set` rewrites `~/.claude-hr/config.toml` from its parsed content: **the comments you wrote in that file are lost** (the first line it writes says so). To keep them, edit the file by hand (`claude-hr-ctl config path`). There is no `config unset`: set a key back to its default value, or delete its line.
+
+## Security work: flagged messages and several accounts
+**What happens to a flagged message.** Anthropic's safety checks flag some legitimate security work. Claude Code then answers that message on the
+fallback model Anthropic names for it (Opus 5.6 goes to Opus 4.8, Sonnet 5.6 to Sonnet 5) and, by itself, stays there. Since 0.7.2:
+- `switchModelsOnFlag: true` is part of the managed settings, so a session never stops to ask. If you chose **Ask each time** in `/config`, that stays.
+- The plugin `hr-return` puts the session back on the model it was on when the flagged turn ends. You see a `/model` line in the transcript.
+- A conversation that still holds the flagged text is usually flagged again. Then the next return waits 2, 4 and at most 8 turns, because every
+  round trip re-reads the whole conversation. `/clear` and `/compact` return at once: the text is gone. One unflagged turn resets the wait.
+- A model you pick yourself stands. A session started on a model other than your saved default (`--model`) stays on the fallback and prints the
+  command to go back: Claude Code can only switch by saving a default, and yours is not changed for you.
+- A sub-agent that is flagged falls back alone; the main session keeps its model. Good for risky test cases, which then do not affect each other.
+- Off: `claude plugin disable hr-return@claude-hr`.
+
+**What claude-hr does not do.** It never sends a flagged request to another account, key or provider, and it does not change or avoid the check: every
+message is still checked. Anthropic's Usage Policy forbids using several accounts to get around its guardrails. If the fallback model declines
+too, the message stays declined.
+
+**The way to fewer flags is Anthropic's [Cyber Verification Program](https://support.claude.com/en/articles/14604842-cyber-verification-program)** (read 2026-12-31):
+Defense Access (detection, incident response, malware analysis) is open to Pro, Max, Team, Enterprise and API accounts; Red Team Access (penetration
+testing, offensive tools) only to Enterprise and API organizations. Each organization applies for itself, and a Claude plan and a Console account count as two. Approval
+covers internal use; a product or service for customers needs its own approval.
+
+**Several accounts, chosen by you.** For example a Max plan for daily work and a Console organization with Red Team Access for the tools that need it:
+```
+ant auth login --profile redteam       # once per account; needs Anthropic's ant CLI, stores a sign-in and no API key
+claude-hr --hr-account redteam         # this session only; everything else keeps your usual login
+```
+The name must exist and be signed in, or nothing starts: Claude Code itself would quietly use your usual login instead. An API key or token in the environment is
+left out of that session. An `apiKeyHelper` in `settings.json`, or an `ANTHROPIC_API_KEY` that `credentials.op_env_file` injects, still wins: `/status` shows the account in use.
+Not for `agents` and `--bg`, which share one background service. For a second claude.ai plan (a work login next to a personal one), Claude
+Code's own way is a second config folder: `CLAUDE_CONFIG_DIR=~/.claude-work claude-hr` (run `claude-hr-ctl setup` once with the same variable).
 
 ## Using your own gateway or router (not part of claude-hr)
 claude-hr ships no router and never writes `ANTHROPIC_BASE_URL`, a provider or a model into `settings.json`. If you want one anyway, keep it outside the

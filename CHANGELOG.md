@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.2 (2026-12-31)
+**For security work: a session that Claude Code moved to a fallback model because a message was flagged comes back to your model by itself, and one session can sign in with another account.**
+
+**What changes for you**
+- **Back to your model after a flagged message.** Claude Code answers a flagged message on a fallback model (Opus 5.6: Opus 4.8) and then stays there. The new plugin `hr-return` switches back when that turn ends. If the conversation is flagged again at once, the next return waits 2, 4 and at most 8 turns; `/clear` and `/compact` return at once. Your saved default model and a model you pick yourself are never changed. The daily update installs the plugin; off with `claude plugin disable hr-return@claude-hr`.
+- **No question first.** The managed settings now hold `switchModelsOnFlag: true` (Claude Code's own default without its one-time question). "Ask each time" in `/config` stays if you chose it.
+- **`claude-hr --hr-account NAME`** signs one session in with the account that `ant auth login --profile NAME` stored, for example a Console organization that has access your plan does not. It refuses to start when that account is missing or signed out, because Claude Code would use your usual login without saying so.
+- OPERATIONS has a new section, "Security work: flagged messages and several accounts", with Anthropic's Cyber Verification Program, the real way to fewer flags.
+
+**Limits**
+- Tested with real interactive Claude Code 2.1.358 sessions against a fake API that flags on command, also through Headroom 0.46.0; not with a message that Anthropic's own checks flagged.
+- A flagged request is never sent to another account, key or provider. If the fallback model declines too, it stays declined.
+- A session started with a `--model` other than your saved default does not return by itself; it prints the command.
+- Claude Code does not say why it switched. A switch within the same model family because a model is unavailable looks the same, so it is also tried again, at most every 8 turns.
+
 ## 0.7.1 (2026-12-25)
 **A patch release that closes the gaps an audit of 0.7.0 found against the v9 plan: private plans can move to a new machine, a review or an approval can no longer be claimed without an observed cause, every delegated agent is counted and bounded, an urgent request opens its own work item, and the completion, handoff and GitHub states say what they know.** An enrolled engineering project becomes stricter in several places, and the managed `ask` rules grow: read "What changes for you" first. A machine that does not use the engineering workflow sees only the new `ask` rules and the migrate and pilot changes.
 
