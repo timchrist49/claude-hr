@@ -30,6 +30,8 @@ SECRET_READ_DENY = [
     "Read(~/.gnupg/**)",
     "Read(~/.config/gh/**)",
     "Read(~/.claude/.credentials.json)",
+    "Read(~/.config/anthropic/credentials/**)",  # the sign-ins of `ant auth login` (claude-hr --hr-account)
+    "Read(~/AppData/Roaming/Anthropic/credentials/**)",
     "Read(~/.netrc)",
     "Read(~/.git-credentials)",
     "Read(~/.docker/config.json)",

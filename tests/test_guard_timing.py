@@ -185,6 +185,7 @@ _OLD_SECRET_FILE = (
     r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|[\w.-]*(?:key|priv|secret)[\w.-]*\.pem\b|\.p12\b|\.pfx\b|"
     r"\.aws[/\\]credentials|\.netrc|\.git-credentials|\.docker[/\\]config\.json|\.kube[/\\]config|"
     r"\.claude[/\\]\.credentials\.json|\.npmrc|\.config[/\\]gh[/\\]hosts\.yml|"
+    r"\banthropic[/\\]credentials[/\\]|"
     r"\.ssh[/\\](?!config\b|known_hosts|authorized_keys|[\w.-]*\.pub\b)[\w.-]+)"
 )
 _OLD_READERS = (
@@ -207,6 +208,7 @@ _OLD_RULES = [
     re.compile(r"(?is)\bgh\s+auth\s+status\b[^\n;&|]*(?:\s-t\b|--show-token\b)"),
     re.compile(r"(?is)\bop\s+(?:read|item\s+get)\b(?![^\n]*\|)"),
     re.compile(r"(?is)\bsecurity\s+find-(?:generic|internet)-password\b[^\n]*\s-w\b"),
+    re.compile(r"(?is)\bant\s+auth\s+print-credentials\b"),
 ]
 _OLD_NO_VERIFY = re.compile(
     r"(?ism)(?:^|[;&|(])\s*(?:\w+=\S+\s+)*(?:(?:sudo|command|time|nohup)\s+)*git\b[^\n;&|]*?\s--no-verify\b"
@@ -234,7 +236,7 @@ _SECRETS = [
     "~/.ssh/foo.pub", "~/.ssh/foo", ".ssh/", "server.pem", "my-private-key.pem", "secret.pem", "KEY.PEM", "keys.pem.bak",
     "a.key.pem", "key.pem.pub", "x-key.pemx", "secretkey.pem", "key a.pem", "key.pem", "-key.pem", "cert.p12", "x.pfx",
     "~/.aws/credentials", "C:\\Users\\a\\.aws\\credentials", ".netrc", ".git-credentials", ".docker/config.json",
-    ".kube/config", ".claude/.credentials.json", ".npmrc", ".config/gh/hosts.yml", "README.md", "docs/environment.md",
+    ".kube/config", ".claude/.credentials.json", ".npmrc", ".config/gh/hosts.yml", "~/.config/anthropic/credentials/x.json", "README.md", "docs/environment.md",
     "k" * 200 + "key.pem", "a" * 150 + "/.env", "dir/" * 40 + "private/id_rsa", "x" * 190 + ".pem",
 ]  # fmt: skip
 _ARGS = [
@@ -255,7 +257,7 @@ _COMMANDS = [
     "printenv GITHUB_TOKEN", "printenv\nTOKEN", "printenv  X_SECRET", "printenv\n\nAPI_KEY", "printenv NPM_PASSWORD",
     "$env:API_KEY", "$env:SECRET_X", "$env:TOKEN_", "$env:Token", "$env:CREDENTIAL\n", "$env:PASSWORD;", "$env:TOKEN)",
     "env FOO=1 x", "set -e", "env | grep x", "export\n-p", "$env:GITHUB_TOKEN",
-    "$env:HOME", "$env:TOKEN-x", " $env:PASSWORD ", "$env:TOKEN x", "$env:TOKEN>", "gh auth token", "gh auth status",
+    "$env:HOME", "$env:TOKEN-x", " $env:PASSWORD ", "$env:TOKEN x", "$env:TOKEN>", "gh auth token", "ant auth print-credentials --access-token", "ant auth status", "ant auth print-credentials", "ANT  auth\tprint-credentials -x", "gh auth status",
     "gh auth status -t", "gh auth status --show-token", "gh  auth\nstatus -t", "gh auth status\n-t", "gh auth status\n-tx",
     "gh auth status; echo -t", "gh auth status -tx", "gh auth status--show-token", "op read x", "op read x | jq",
     "op item get y", "op read a | b\nop read c", "op read a\nop read b | c", "op item\nget y | jq", "stop read x",
@@ -353,6 +355,7 @@ def test_the_reasons_and_their_order_are_those_of_the_old_rules():
         "prints the GitHub token",
         "prints a 1Password secret",
         "prints a keychain secret",
+        "prints the Anthropic sign-in token",
     ]
 
 
