@@ -185,7 +185,7 @@ _OLD_SECRET_FILE = (
     r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|[\w.-]*(?:key|priv|secret)[\w.-]*\.pem\b|\.p12\b|\.pfx\b|"
     r"\.aws[/\\]credentials|\.netrc|\.git-credentials|\.docker[/\\]config\.json|\.kube[/\\]config|"
     r"\.claude[/\\]\.credentials\.json|\.npmrc|\.config[/\\]gh[/\\]hosts\.yml|"
-    r"\banthropic[/\\]credentials[/\\]|"
+    r"\banthropic[/\\]credentials(?![\w.-])|"
     r"\.ssh[/\\](?!config\b|known_hosts|authorized_keys|[\w.-]*\.pub\b)[\w.-]+)"
 )
 _OLD_READERS = (
@@ -208,7 +208,7 @@ _OLD_RULES = [
     re.compile(r"(?is)\bgh\s+auth\s+status\b[^\n;&|]*(?:\s-t\b|--show-token\b)"),
     re.compile(r"(?is)\bop\s+(?:read|item\s+get)\b(?![^\n]*\|)"),
     re.compile(r"(?is)\bsecurity\s+find-(?:generic|internet)-password\b[^\n]*\s-w\b"),
-    re.compile(r"(?is)\bant\s+auth\s+print-credentials\b"),
+    re.compile(r"(?is)\bauth\s+print-credentials\b"),
 ]
 _OLD_NO_VERIFY = re.compile(
     r"(?ism)(?:^|[;&|(])\s*(?:\w+=\S+\s+)*(?:(?:sudo|command|time|nohup)\s+)*git\b[^\n;&|]*?\s--no-verify\b"
