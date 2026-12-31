@@ -80,8 +80,8 @@ feature-flag fetching (removing `/skill-doctor`, plugin sync and other flagged f
 Third-party plugins come only from Anthropic's catalog (external entries are pinned to a 40-character SHA; Anthropic's own follow its main branch), or
 from this repo (the single exception is `headroom-snip` from Headroom's own marketplace, installed when
 `headroom.install_plugins` is true, which is no longer the default since 0.7.1). `plugins sync` treats a plugin as installed if the same *name* is installed from any marketplace (no
-duplicate skills) and never removes anything without `--prune`. Since 0.7.0 there is one list of eight plugins and no profile
-(`hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip`, `hr-engineering`, the pinned
+duplicate skills) and never removes anything without `--prune`. Since 0.7.0 there is one list (nine plugins since 0.7.2) and no profile
+(`hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip`, `hr-engineering`, `hr-return`, the pinned
 `ponytail`): 0.2.0 to 0.6.0 had eight profiles (`minimal` to `complete`) that differed by a few plugins each; the owner replaced them
 with one list in 0.7.0, which `doctor` compares the machine with and the update job can converge to. Measured always-on cost with `claude plugin details` (0.1.x, with Superpowers): ≈ **1.3k tokens**/session
 (superpowers 703, hr-core 269, feature-dev 194, claude-md-management 116), plus about 0.8-1k tokens of Superpowers' SessionStart

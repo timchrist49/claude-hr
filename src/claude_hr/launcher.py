@@ -11,6 +11,7 @@ claude-hr-only switches (stripped before Claude sees the args):
     --hr-force       ignore the RAM / session limits    --hr-no-limits no admission/limits
     --hr-dry-run     print the plan and exit            --hr-verbose   explain decisions on stderr
     --hr-wait N      seconds to wait for a cold proxy   --hr-shim  (set by the `claude` shim script: "I was called claude")
+    --hr-account N   run this session on the sign-in `ant auth login --profile N` stored, not on your usual login
 Management lives in `claude-hr ctl ...` (same as the `claude-hr-ctl` command). `claude-hr update` updates the whole setup (same
 as `claude-hr-ctl update`); `claude-hr update --claude-only` is Claude Code's own `claude update`. Under the shim's name,
 `claude update` is the whole-setup update only for a person at a terminal and outside a claude-hr session: a script, an IDE, CI
@@ -113,6 +114,10 @@ def _split_hr_flags(argv: list[str]) -> tuple[dict, list[str]]:
                         pass  # ignore a malformed value rather than crash before claude starts
                     i += 2
                     continue
+            elif name == "account" and i + 1 < len(argv):
+                opts["account"] = argv[i + 1]
+                i += 2
+                continue
             elif "=" in name:
                 k, _, v = name.partition("=")
                 opts[k] = v
@@ -123,6 +128,92 @@ def _split_hr_flags(argv: list[str]) -> tuple[dict, list[str]]:
         rest.append(a)
         i += 1
     return opts, rest
+
+
+def _is_login_env(name: str) -> bool:
+    """Every variable that can choose the account, the key, the provider or the server; not the ones that name a model.
+    Windows ignores the case of a variable's name, so it is ignored here."""
+    n = name.upper()
+    if n.startswith(("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_", "ANTHROPIC_SMALL_FAST_MODEL")):
+        return False
+    return n.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH"))
+
+
+def _stored_login_in_the_way() -> str:
+    """A login kept in a file that would win over the named account ("" when there is none): the place, never the value.
+    The settings of the folder count too: with -p Claude Code applies a repository's `env` before anybody trusted it."""
+    from .jsonio import read_json
+
+    try:
+        if (read_json(paths.claude_global_json(), {}) or {}).get("primaryApiKey"):
+            return "an API key that /login saved (run /logout first)"
+        here = Path.cwd()
+        files = [paths.claude_settings()] + [
+            folder / ".claude" / name
+            for folder in (here, *here.parents)
+            for name in ("settings.json", "settings.local.json")
+        ]
+        for path in files:
+            doc = read_json(path, {}) or {}
+            if doc.get("apiKeyHelper"):
+                return f"apiKeyHelper in {path}"
+            for key in (
+                doc.get("env") or {}
+            ):  # an empty value counts too: it cancels what the launch sets
+                if _is_login_env(key):
+                    return f"env.{key} in {path}"
+    except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+        return f"a settings file that cannot be read ({type(exc).__name__})"
+    return ""
+
+
+def _use_account(name: object) -> bool:
+    """`--hr-account NAME`: this launch signs in with the profile `ant auth login --profile NAME` stored. Claude Code reads
+    ANTHROPIC_PROFILE itself; a key, a provider or a gateway in the environment would win or receive that sign-in, so those are
+    taken out of this launch.
+    A missing or signed-out profile makes Claude Code use the usual login without a word, so that is checked first."""
+    import json
+    import re
+
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}", name):
+        _say("--hr-account needs a name (letters, digits, . _ -): claude-hr --hr-account NAME")
+        return False
+    base = os.environ.get("ANTHROPIC_CONFIG_DIR") or (
+        os.path.join(os.environ.get("APPDATA", ""), "Anthropic")
+        if paths.IS_WINDOWS
+        else str(paths.home() / ".config" / "anthropic")
+    )
+    try:
+        with open(os.path.join(base, "configs", f"{name}.json"), encoding="utf-8") as f:
+            sign_in = json.load(f)["authentication"]["type"]
+        ready = sign_in != "user_oauth" or os.path.isfile(
+            os.path.join(base, "credentials", f"{name}.json")
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        ready = False
+    if not ready:
+        _say(
+            f"no signed-in account named {name!r} on this machine. Create it once with: ant auth login --profile {name}"
+        )
+        return False
+    other = _stored_login_in_the_way()
+    if other:
+        _say(f"not starting: Claude Code would use {other} instead of the account {name!r}")
+        return False
+    for key in [k for k in os.environ if _is_login_env(k) and k.upper() != "ANTHROPIC_CONFIG_DIR"]:
+        del os.environ[key]
+    os.environ["ANTHROPIC_PROFILE"] = name
+    _say(f"this session signs in as {name!r}; /status shows the account in use")
+    return True
+
+
+def _account_not_for(opts: dict, kind: str) -> bool:
+    if "account" not in opts or kind in {"session", "headless"}:
+        return False
+    _say(
+        "--hr-account is for a session you start yourself; background sessions share one service and its login"
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -259,6 +350,7 @@ def _logged_in(env: dict[str, str]) -> bool:
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_PROFILE",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
@@ -507,6 +599,8 @@ def main(argv: list[str] | None = None) -> int:
         return ctl.main(argv[1:])
 
     opts, args = _split_hr_flags(argv)
+    if "account" in opts and not _use_account(opts["account"]):
+        return 2  # asked for by name: never start on another account instead
 
     upd = _update_at(args)
     if upd is not None:
@@ -536,6 +630,10 @@ def main(argv: list[str] | None = None) -> int:
         if real is None:
             _say("Claude Code was not found.")
             return 127
+        if "account" in opts and _account_not_for(
+            opts, classify(args, _best_effort(_cli_shape, real))
+        ):
+            return 2
         if paths.IS_WINDOWS:
             import subprocess
 
@@ -561,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
     kind = classify(args, shape)
+    if _account_not_for(opts, kind):
+        return 2
 
     if kind == "passthrough" and not opts.get("dry-run") and not verbose:
         # Fast path (mcp / plugin / --version / ...): no routing, limits or session accounting needed.

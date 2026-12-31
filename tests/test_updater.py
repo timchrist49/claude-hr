@@ -820,6 +820,7 @@ ALL_PLUGINS = [
     "context7@claude-plugins-official",
     "headroom-snip@headroom-marketplace",
     "hr-engineering@claude-hr",
+    "hr-return@claude-hr",
     "ponytail@claude-hr",
 ]
 

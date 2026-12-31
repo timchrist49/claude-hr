@@ -21,6 +21,7 @@ _SECRET_FILE = re.compile(
     r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.p12\b|\.pfx\b|"
     r"\.aws[/\\]credentials|\.netrc|\.git-credentials|\.docker[/\\]config\.json|\.kube[/\\]config|"
     r"\.claude[/\\]\.credentials\.json|\.npmrc|\.config[/\\]gh[/\\]hosts\.yml|"
+    r"\banthropic[/\\]credentials(?![\w.-])|"
     r"\.ssh[/\\](?!config\b|known_hosts|authorized_keys|[\w.-]*\.pub\b)[\w.-]+)"
 )
 # `[\w.-]*(?:key|priv|secret)[\w.-]*\.pem\b` as one pattern costs the square of a long file name (every `key` of
@@ -170,6 +171,7 @@ RULES = [
         _Gap(_ends(_FIND_PASSWORD), _tail(_SHOW_PASSWORD, _REACH), _LINE_END),
         "prints a keychain secret",
     ),
+    (re.compile(r"(?is)\bauth\s+print-credentials\b"), "prints the Anthropic sign-in token"),
 ]
 
 

@@ -415,6 +415,7 @@ PLUGIN_LIST_WITHOUT_HEADROOM = (
     "security-guidance",
     "context7",
     "hr-engineering",
+    "hr-return",
     "ponytail",
 )
 
@@ -434,10 +435,10 @@ def test_plugins_check_does_not_ask_for_a_plugin_that_sync_will_not_install(
     )
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "false")
     got = checks()["plugins"]
-    assert got.status == "ok" and "7/7" in got.detail and not got.fix
+    assert got.status == "ok" and "8/8" in got.detail and not got.fix
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__INSTALL_PLUGINS", "true")
     got = checks()["plugins"]
-    assert got.status == "warn" and "headroom-snip" in got.fix and "7/8" in got.detail
+    assert got.status == "warn" and "headroom-snip" in got.fix and "8/9" in got.detail
     assert "profile" not in got.detail  # one list, no profile to name
     assert got.fix.startswith("claude-hr-ctl plugins sync")
 
