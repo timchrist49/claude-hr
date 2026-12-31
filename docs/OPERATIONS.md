@@ -304,11 +304,12 @@ claude-hr --hr-account redteam         # this session only
 - **`ant auth login --profile` also makes that profile the active one of the machine.** A claude.ai login that works stays ahead of it, but a plain
   `claude` can use it once that login has expired, and `ant` uses it from then on. If you had another one (`ant profile list`), switch back with
   `ant profile activate NAME`.
-- **It never starts on another account instead.** It refuses when the name is missing or signed out, when `/login` saved an API key, and when your settings
-  or the folder's `.claude/settings.json` name another login (a cloned repository can do that). Keys, tokens and cloud-provider switches in the environment
-  are left out of the session. What it cannot see: a key that `/login` saved in the macOS keychain, and an `ANTHROPIC_API_KEY` that
-  `credentials.op_env_file` injects. `/status` shows the account in use.
-- Not for `agents` and `--bg`, which share one background service.
+- **It refuses rather than start on another account:** when the name is missing or signed out, when `/login` saved an API key, and when your settings or the
+  folder's `.claude/settings.json` set anything that chooses a login, a provider or a server (a cloned repository can do that). The same settings in
+  the environment, a gateway in `ANTHROPIC_BASE_URL` included, are left out of the session.
+- **What it cannot see:** a key that `/login` saved in the macOS keychain, an `ANTHROPIC_API_KEY` that `credentials.op_env_file` injects, a file you
+  pass with `--settings`, your organization's managed settings and a company gateway sign-in. `/status` shows the account in use.
+- Only for a session you start yourself, not for `agents`, `--bg` and the other background commands, which share one service.
 - A second claude.ai plan (a work login next to a personal one) needs its own config folder: `CLAUDE_CONFIG_DIR=~/.claude-work claude`. claude-hr manages one
   config folder per machine: do not run `claude-hr-ctl setup` for the second one, or the daily job stops looking after the first.
 

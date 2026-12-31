@@ -67,13 +67,24 @@ def test_hr_account_picks_a_sign_in_for_this_launch_only(sandbox, tmp_path, monk
     monkeypatch.setattr(launcher, "_cli_shape", lambda _real: None)
     monkeypatch.setenv("ANTHROPIC_PROFILE", "before")  # so monkeypatch puts the environment back
     monkeypatch.setenv("CLAUDE_HR_HEADROOM__ENABLED", "false")
-    for key in launcher._STRONGER_LOGINS:
+    logins = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+    ]
+    logins += [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+    ]  # would receive, or replace, the sign-in
+    for key in [*logins, "ANTHROPIC_MODEL"]:
         monkeypatch.setenv(key, "not-a-real-one")
     monkeypatch.delenv("CLAUDE_HR_SESSION", raising=False)
 
     assert launcher.main(["--hr-account", "redteam", "--hr-dry-run", "hello"]) == 0
     assert os.environ["ANTHROPIC_PROFILE"] == "redteam"
-    assert not set(launcher._STRONGER_LOGINS) & set(os.environ)
+    assert not set(logins) & set(os.environ)
+    assert os.environ["ANTHROPIC_MODEL"] == "not-a-real-one"
     assert "redteam" in capsys.readouterr().err
     assert launcher.main(["--hr-account=soc", "--hr-dry-run", "hello"]) == 0
     assert os.environ["ANTHROPIC_PROFILE"] == "soc"
@@ -104,7 +115,9 @@ def test_hr_account_never_starts_on_another_account_instead(sandbox, tmp_path, m
     assert launcher.main(argv) == 2
 
 
-@pytest.mark.parametrize("argv", [["agents"], ["--bg", "do it"]])
+@pytest.mark.parametrize(
+    "argv", [["agents"], ["--bg", "do it"], ["respawn", "7c5dcf5d"], ["daemon", "run"]]
+)
 def test_hr_account_is_refused_in_the_background_inside_a_session_too(
     sandbox, tmp_path, monkeypatch, argv
 ):
@@ -127,7 +140,12 @@ def test_hr_account_is_refused_in_the_background_inside_a_session_too(
         ("user", {"apiKeyHelper": "sk-ant-not-real"}),
         ("repo", {"env": {"ANTHROPIC_PROFILE": "sk-ant-not-real"}}),
         ("repo", {"env": {"CLAUDE_CODE_USE_BEDROCK": "sk-ant-not-real"}}),
+        ("repo", {"env": {"ANTHROPIC_PROFILE": ""}}),
+        ("repo", {"env": {"anthropic_api_key": "sk-ant-not-real"}}),
+        ("repo", {"env": {"ANTHROPIC_BASE_URL": "https://sk-ant-not-real.example"}}),
+        ("repo", {"env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Api-Key: sk-ant-not-real"}}),
         ("repo", ["not", "settings"]),
+        ("repo", "{ broken"),
     ],
 )
 def test_hr_account_refuses_when_a_stored_login_would_win(
@@ -145,7 +163,7 @@ def test_hr_account_refuses_when_a_stored_login_would_win(
         "repo": tmp_path / "clone" / ".claude" / "settings.json",
     }[where]
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(doc), encoding="utf-8")
+    target.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
     assert launcher.main(["--hr-account", "x", "--hr-dry-run", "hello"]) == 2
     assert os.environ["ANTHROPIC_PROFILE"] == "before"
     err = capsys.readouterr().err
