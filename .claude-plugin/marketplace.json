@@ -10,7 +10,7 @@
       "name": "hr-core",
       "source": "./plugins/hr-core",
       "description": "Three read-only subagents (explorer, log-triage, security-reviewer), eight skills (seven manual-only), and a Bash secret-leak and git-safety guard.",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "category": "productivity",
       "keywords": [
         "claude-hr",
@@ -22,7 +22,7 @@
       "name": "hr-gates",
       "source": "./plugins/hr-gates",
       "description": "One end-of-turn hook: format changed files with the repo's own formatter, run the repo's trusted fast checks, metadata-only audit trail. Zero context cost.",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "category": "productivity",
       "keywords": [
         "claude-hr",
@@ -35,13 +35,25 @@
       "name": "hr-engineering",
       "source": "./plugins/hr-engineering",
       "description": "Part of the one claude-hr setup: the engineering workflow, eight role agents, nine manual-only skills and nine hooks that keep plan, evidence and handoff per project. A git work tree is enrolled privately on its first session (untracked, nothing to commit); claude-hr-ctl eng enroll keeps the tracked form for repositories you own.",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "category": "productivity",
       "keywords": [
         "claude-hr",
         "engineering",
         "plan",
         "handoff"
+      ]
+    },
+    {
+      "name": "hr-return",
+      "source": "./plugins/hr-return",
+      "description": "Switches a session back to your model after Claude Code moved it to a fallback model because a safety check flagged a message. Zero context cost.",
+      "version": "0.7.2",
+      "category": "productivity",
+      "keywords": [
+        "claude-hr",
+        "model",
+        "fallback"
       ]
     },
     {

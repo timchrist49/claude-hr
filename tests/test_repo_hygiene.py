@@ -529,7 +529,7 @@ def test_hr_gates_is_one_silent_stop_hook_and_nothing_else():
 # Changed on purpose for the hr-engineering plugin (docs/decisions/0001): this pin used to say that none of our hooks adds
 # context. hr-engineering's SessionStart (`eng start`) and UserPromptSubmit (`eng prompt`) hooks do, in a project that is
 # enrolled (privately, since 0.7.0, or through .claude/hr-eng.toml) and nowhere else, and only a bounded text. Since 0.7.0 the
-# plugin is part of the one list (the next test pins that list to the eight known plugins). Until footprint.py learned those two commands, `_OWN_HOOK` called
+# plugin is part of the one list (the next test pins that list to the nine known plugins). Until footprint.py learned those two commands, `_OWN_HOOK` called
 # every `claude-hr-hook` command silent, so the old pin could not have noticed an injecting hook. Extend this set only
 # through a reviewed decision.
 CONTEXT_INJECTING_PLUGINS = {"hr-engineering"}
@@ -554,7 +554,7 @@ def test_only_the_opt_in_engineering_plugin_adds_context_and_hr_gates_costs_noth
     )
 
 
-def test_the_one_plugin_list_is_the_eight_known_plugins_and_has_no_profiles():
+def test_the_one_plugin_list_is_the_nine_known_plugins_and_has_no_profiles():
     """Since 0.7.0 claude-hr has one setup: the standard plugin set + hr-engineering + the pinned Ponytail. Adding a plugin to
     the list is a decision (admission rules in docs/ADDONS.md), so a change here is made on purpose with this test."""
     import tomllib
@@ -571,6 +571,7 @@ def test_the_one_plugin_list_is_the_eight_known_plugins_and_has_no_profiles():
         "context7@claude-plugins-official",
         "headroom-snip@headroom-marketplace",
         "hr-engineering@claude-hr",
+        "hr-return@claude-hr",
         "ponytail@claude-hr",
     ]
     own = {p.name for p in (ROOT / "plugins").iterdir() if p.is_dir()}
@@ -584,6 +585,20 @@ def test_the_one_plugin_list_is_the_eight_known_plugins_and_has_no_profiles():
     )
     assert "plugins" not in defaults, "the [plugins] profile key was removed in 0.7.0"
     assert defaults["engineering"]["auto_enroll"] is True
+
+
+def test_hr_return_only_reads_the_model_and_runs_the_model_command():
+    """hr-return is a mod: unsandboxed code in every session. What it may call is pinned here, so more is a decision."""
+    code = (ROOT / "plugins" / "hr-return" / "hooks" / "register.ts").read_text(encoding="utf-8")
+    assert set(re.findall(r"\$\.([a-z]+\.[A-Za-z]+)\(", code)) == {
+        "clock.after",
+        "command.run",
+        "session.model",
+        "settings.read",
+        "state.get",
+        "state.set",
+    }
+    assert re.findall(r"command\.run\((.*?)\)", code) == ["{ command: 'model', args: asked }"]
 
 
 def test_the_hook_binary_is_called_by_name_with_no_shell_in_hr_gates():

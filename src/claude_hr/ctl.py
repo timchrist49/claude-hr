@@ -262,11 +262,12 @@ def cmd_uninstall(a, cfg) -> int:
         # whatever else happens below: the machine is no longer "set up", so no later update run re-applies the baseline
         claude_setup.clear_setup_markers()
     if claude and not a.dry_run:
-        # every plugin of the claude-hr marketplace (the one setup installs all four); the others come from other marketplaces
+        # every plugin of the claude-hr marketplace (the one setup installs all five); the others come from other marketplaces
         for pid in (
             "hr-core@claude-hr",
             "hr-gates@claude-hr",
             "hr-engineering@claude-hr",
+            "hr-return@claude-hr",
             "ponytail@claude-hr",
         ):
             procutil.run(

@@ -16,6 +16,7 @@ plugins = [
   "context7@claude-plugins-official",               # current library docs (MCP, deferred by tool search)
   "headroom-snip@headroom-marketplace",             # live token-savings band + status line (left out when headroom.install_plugins is false)
   "hr-engineering@claude-hr",                       # the engineering workflow: 8 roles, 9 manual skills, 9 hooks (docs/ENGINEERING.md)
+  "hr-return@claude-hr",                            # a mod: back to your model after Claude Code's automatic switch on a flagged message (no context cost)
   "ponytail@claude-hr",                             # third-party, vendored at the reviewed commit 84740e3 in this repo's marketplace.json (never re-pin to v5.3+ without reading docs/ADDONS.md); it changes how the model writes code
 ]
 

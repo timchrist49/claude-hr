@@ -225,6 +225,11 @@ def build(
     if days != 30 and days >= 1:  # 30 is Claude's own default; only write a deliberate change
         doc["cleanupPeriodDays"] = days
 
+    # A message that a safety check flags goes to the fallback model Anthropic names for it, without a question first. This is
+    # Claude Code's own default; written so that a session nobody watches never stops at its one-time question. A person who
+    # chose "Ask each time" keeps it (the merge never overwrites a value that is there). The way back is plugin hr-return.
+    doc["switchModelsOnFlag"] = True
+
     if statusline_command and bool(c.get("statusline", True)):
         doc["statusLine"] = {"type": "command", "command": statusline_command, "padding": 0}
 

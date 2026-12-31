@@ -1,0 +1,10 @@
+{
+  "name": "hr-return",
+  "displayName": "claude-hr Return",
+  "version": "0.7.2",
+  "description": "After Claude Code moves a session to a fallback model because a safety check flagged a message, this switches it back to the model you were on. It never picks a model for a flagged request and never touches the check itself.",
+  "author": { "name": "timchrist49" },
+  "license": "MIT",
+  "keywords": ["claude-hr", "model", "fallback"],
+  "types": "./types/index.d.ts"
+}

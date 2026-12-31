@@ -127,6 +127,22 @@ def test_baseline_has_no_quality_or_routing_overrides(sandbox):
     )  # --dangerously-skip-permissions stays usable by default
 
 
+def test_a_flagged_message_switches_models_without_asking_unless_the_person_chose_to_be_asked(
+    setup, sandbox
+):
+    target = paths.claude_settings()
+    assert setup.apply_settings().ok
+    assert json.loads(target.read_text(encoding="utf-8"))["switchModelsOnFlag"] is True
+    setup.revert_settings()
+    assert "switchModelsOnFlag" not in json.loads(target.read_text(encoding="utf-8") or "{}")
+
+    target.write_text(
+        '{"switchModelsOnFlag": false}', encoding="utf-8"
+    )  # "Ask each time" in /config
+    assert setup.apply_settings().ok
+    assert json.loads(target.read_text(encoding="utf-8"))["switchModelsOnFlag"] is False
+
+
 def test_strict_profile_adds_hardening(sandbox, monkeypatch):
     from claude_hr import baseline
 
@@ -146,6 +162,7 @@ ALL_PLUGINS = [
     "context7@claude-plugins-official",
     "headroom-snip@headroom-marketplace",
     "hr-engineering@claude-hr",
+    "hr-return@claude-hr",
     "ponytail@claude-hr",
 ]
 ALL_MARKETPLACES = ["claude-hr", "claude-plugins-official", "headroom-marketplace"]
@@ -714,6 +731,7 @@ def test_uninstall_removes_all_four_plugins_of_the_claude_hr_marketplace_and_the
         "hr-core@claude-hr",
         "hr-engineering@claude-hr",
         "hr-gates@claude-hr",
+        "hr-return@claude-hr",
         "ponytail@claude-hr",
     ]
     assert ["claude", "plugin", "marketplace", "remove", "claude-hr"] in calls

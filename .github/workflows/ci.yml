@@ -44,6 +44,8 @@ jobs:
           claude plugin validate plugins/hr-core
           claude plugin validate plugins/hr-gates
           claude plugin validate plugins/hr-engineering
+          claude plugin validate plugins/hr-return
+          claude plugin test plugins/hr-return
           claude plugin validate .
 
   linux-e2e:
