@@ -119,7 +119,7 @@ claude-hr itself updates to the newest `vX.Y.Z` tag (`self.update_ref`); cut a r
 **After a self-update:** the post steps (the daily `update` job and a full `claude-hr update`, not `--check` or `--only`) bring the machine in line with the new release, once per release. They re-apply the managed settings baseline and the CLAUDE.md block (reversible, ownership-tracked merges) and, since 0.7.0, add the plugins of the one list in `plugins.toml` that are missing (the next section). They never pass `-y`, never add a marketplace and never prune. Each step is re-applied only if `setup` recorded it in `state/applied-version.json` (`{settings, claude-md, plugins, config_dir, ts}`) for an older claude-hr version than the one that runs: a step you skipped with `--skip` or `--only` stays skipped (a later `setup --skip plugins` keeps an earlier `plugins` entry, so it does not switch the convergence off), and the step runs only when the job resolves the same Claude config directory that setup applied it to, because a scheduled job does not inherit the `CLAUDE_CONFIG_DIR` of your shell; otherwise it logs one `deferred` `baseline` row a day in `logs/update.jsonl` / `job-update.log`, and `doctor` says to run `claude-hr-ctl setup`. A machine set up before 0.2.0 has no per-step record yet, so run `claude-hr-ctl setup` once. `uninstall` removes `state/install.json` and the applied-version record.
 
 ### Plugins after an update (convergence, 0.7.0)
-The list in `src/claude_hr/data/plugins.toml` is the same on every machine: `hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip` (only when `headroom.install_plugins` is true; off since 0.7.1), `hr-engineering` and `ponytail`. Before 0.7.0 an unattended update never installed a plugin, so a plugin a release added waited for a person to run `plugins sync`. Now the baseline step also installs what is missing, under these rules:
+The list in `src/claude_hr/data/plugins.toml` is the same on every machine: `hr-core`, `hr-gates`, `claude-md-management`, `security-guidance`, `context7`, `headroom-snip` (only when `headroom.install_plugins` is true; off since 0.7.1), `hr-engineering`, `hr-return` (since 0.7.2) and `ponytail`. Before 0.7.0 an unattended update never installed a plugin, so a plugin a release added waited for a person to run `plugins sync`. Now the baseline step also installs what is missing, under these rules:
 - **What it runs.** For each plugin of the list that is not installed at user scope (by name, from any marketplace) it runs `claude plugin install <id> --scope user`, with no `-y`, stdin closed and a limit of 120 s per plugin, after refreshing the local `claude-hr` marketplace. Every one of these `claude plugin` calls runs with claude-hr's state folder (`~/.claude-hr/state`) as its working directory, so `claude-hr-ctl update` started inside a cloned repository does not make claude read that repository's `.claude/settings.json`; claude's own environment is passed on unchanged. Tested for real with Claude Code 2.1.347 on Windows (a throwaway config folder, stdin from `/dev/null`): all eight plugins install without `-y` and without a prompt, in 1.5 to 2.2 s each (adding the official marketplace took 13 s). Claude Code asks for `-y` only for a plugin installed by a command that its marketplace declares; none of the eight is, and for such a plugin claude refuses instead of asking.
 - **What it never does.** It never adds a marketplace (a plugin whose marketplace `setup` did not register is reported as `pending: marketplace X not registered, run setup`; a marketplace counts as pending only when a plugin of the list that is missing belongs to it, so one removed by hand whose plugins are all installed holds nothing up), never passes `-y`, never prunes and never uninstalls.
 - **When.** Only when the claude-hr version changed since `setup` recorded the `plugins` step, and only on a machine that has that record. A machine set up before 0.2.0, with `setup --skip plugins` or with `--only` steps that left out `plugins` has no record and is not touched: `doctor` says `the applied-version record has no plugins entry (set up before 0.7.0, or with --skip plugins/--only), so the daily update does not add them` when a plugin is missing. `claude-hr-ctl plugins sync` installs everything at once, and `claude-hr-ctl setup --only plugins` also records the step. Machines set up by 0.2.0 or later with the plugins step (every machine set up the normal way) converge at the first update to 0.7.0.
@@ -279,6 +279,7 @@ fallback model Anthropic names for it (Opus 5.6 goes to Opus 4.8, Sonnet 5.6 to 
 - The plugin `hr-return` puts the session back on the model it was on when the flagged turn ends. You see a `/model` line in the transcript.
 - A conversation that still holds the flagged text is usually flagged again. Then the next return waits 2, 4 and at most 8 turns, because every
   round trip re-reads the whole conversation. `/clear` and `/compact` return at once: the text is gone. One unflagged turn resets the wait.
+- Esc on a flagged answer: either Claude Code takes the message back and returns to your model itself, or the return waits for the end of your next turn.
 - A model you pick yourself stands. A session started on a model other than your saved default (`--model`) stays on the fallback and prints the
   command to go back: Claude Code can only switch by saving a default, and yours is not changed for you.
 - A sub-agent that is flagged falls back alone; the main session keeps its model. Good for risky test cases, which then do not affect each other.
@@ -296,12 +297,20 @@ covers internal use; a product or service for customers needs its own approval.
 **Several accounts, chosen by you.** For example a Max plan for daily work and a Console organization with Red Team Access for the tools that need it:
 ```
 ant auth login --profile redteam       # once per account; needs Anthropic's ant CLI, stores a sign-in and no API key
-claude-hr --hr-account redteam         # this session only; everything else keeps your usual login
+claude-hr --hr-account redteam         # this session only
 ```
-The name must exist and be signed in, or nothing starts: Claude Code itself would quietly use your usual login instead. An API key or token in the environment is
-left out of that session. An `apiKeyHelper` in `settings.json`, or an `ANTHROPIC_API_KEY` that `credentials.op_env_file` injects, still wins: `/status` shows the account in use.
-Not for `agents` and `--bg`, which share one background service. For a second claude.ai plan (a work login next to a personal one), Claude
-Code's own way is a second config folder: `CLAUDE_CONFIG_DIR=~/.claude-work claude-hr` (run `claude-hr-ctl setup` once with the same variable).
+- **Pick the right workspace in the browser.** Access from the Cyber Verification Program is switched on per Console workspace and never for the Default
+  one, and the profile keeps the workspace of its first sign-in.
+- **`ant auth login --profile` also makes that profile the active one of the machine.** A claude.ai login that works stays ahead of it, but a plain
+  `claude` can use it once that login has expired, and `ant` uses it from then on. If you had another one (`ant profile list`), switch back with
+  `ant profile activate NAME`.
+- **It never starts on another account instead.** It refuses when the name is missing or signed out, when `/login` saved an API key, and when your settings
+  or the folder's `.claude/settings.json` name another login (a cloned repository can do that). Keys, tokens and cloud-provider switches in the environment
+  are left out of the session. What it cannot see: a key that `/login` saved in the macOS keychain, and an `ANTHROPIC_API_KEY` that
+  `credentials.op_env_file` injects. `/status` shows the account in use.
+- Not for `agents` and `--bg`, which share one background service.
+- A second claude.ai plan (a work login next to a personal one) needs its own config folder: `CLAUDE_CONFIG_DIR=~/.claude-work claude`. claude-hr manages one
+  config folder per machine: do not run `claude-hr-ctl setup` for the second one, or the daily job stops looking after the first.
 
 ## Using your own gateway or router (not part of claude-hr)
 claude-hr ships no router and never writes `ANTHROPIC_BASE_URL`, a provider or a model into `settings.json`. If you want one anyway, keep it outside the

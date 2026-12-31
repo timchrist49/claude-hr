@@ -6,7 +6,8 @@
 **What changes for you**
 - **Back to your model after a flagged message.** Claude Code answers a flagged message on a fallback model (Opus 5.6: Opus 4.8) and then stays there. The new plugin `hr-return` switches back when that turn ends. If the conversation is flagged again at once, the next return waits 2, 4 and at most 8 turns; `/clear` and `/compact` return at once. Your saved default model and a model you pick yourself are never changed. The daily update installs the plugin; off with `claude plugin disable hr-return@claude-hr`.
 - **No question first.** The managed settings now hold `switchModelsOnFlag: true` (Claude Code's own default without its one-time question). "Ask each time" in `/config` stays if you chose it.
-- **`claude-hr --hr-account NAME`** signs one session in with the account that `ant auth login --profile NAME` stored, for example a Console organization that has access your plan does not. It refuses to start when that account is missing or signed out, because Claude Code would use your usual login without saying so.
+- **`claude-hr --hr-account NAME`** signs one session in with the account that `ant auth login --profile NAME` stored, for example a Console organization that has access your plan does not. It refuses to start when that account is missing or signed out, or when another stored login would win, because Claude Code would use that one without saying so.
+- The rules that keep credentials out of a session also cover the sign-ins `ant auth login` stores and `ant auth print-credentials`.
 - OPERATIONS has a new section, "Security work: flagged messages and several accounts", with Anthropic's Cyber Verification Program, the real way to fewer flags.
 
 **Limits**
